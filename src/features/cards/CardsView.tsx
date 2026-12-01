@@ -1,10 +1,30 @@
 import { useCallback, useEffect, useState } from 'react';
-import { MessageSquarePlus, Search, Sparkles, X } from 'lucide-react';
+import {
+  Copy,
+  Download,
+  FileText,
+  MessageSquarePlus,
+  Search,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { db } from '../../db/schema';
 import { saveSnapshotDetail } from '../../db/repository';
 import { summarizeDailyThought } from '../../services/ai';
 import { useAppStore } from '../../store/useAppStore';
-import type { DailyThoughtSnapshot } from '../../types/domino';
+import type { DailyThoughtSnapshot, HighlightColor } from '../../types/domino';
+import {
+  allSnapshotsToMarkdown,
+  downloadMarkdownFile,
+  snapshotToMarkdown,
+} from '../../utils/markdown';
+
+const HL_BORDER_COLOR: Record<HighlightColor, string> = {
+  amber: '#c7a87b',
+  sage: '#7fa88c',
+  sky: '#789ebe',
+  rose: '#c48686',
+};
 
 export function CardsView() {
   const { aiConfig, setContinuationQuote, setTab, showToast } = useAppStore();
@@ -100,19 +120,35 @@ export function CardsView() {
             每天的阅读字数、摘录与 AI 对话快照永久留在本地，点击可离线回顾或续聊
           </p>
         </div>
-        <div className="relative w-full sm:w-64">
-          <Search
-            className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-            style={{ color: 'var(--text-muted)' }}
-          />
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索标题、摘录或复盘..."
-            className="input-field pl-8 pr-3 py-2 rounded-xl text-xs w-full"
-            style={{ backgroundColor: 'var(--surface)' }}
-          />
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          <div className="relative flex-1 sm:w-60">
+            <Search
+              className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              style={{ color: 'var(--text-muted)' }}
+            />
+            <input
+              type="search"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索标题、摘录或复盘..."
+              className="input-field pl-8 pr-3 py-2 rounded-xl text-xs w-full"
+              style={{ backgroundColor: 'var(--surface)' }}
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              downloadMarkdownFile(
+                `domino-read-cards-${new Date().toISOString().slice(0, 10)}.md`,
+                allSnapshotsToMarkdown(filtered),
+              );
+              showToast(`已导出 ${filtered.length} 张卡片为 Markdown`);
+            }}
+            className="btn-ghost px-3 py-2 rounded-xl text-xs inline-flex items-center gap-1.5 shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>导出 MD</span>
+          </button>
         </div>
       </div>
 
@@ -269,7 +305,7 @@ export function CardsView() {
                       key={h.id}
                       className="text-xs pl-3 py-2 rounded-r-xl leading-relaxed"
                       style={{
-                        borderLeft: '2px solid var(--accent)',
+                        borderLeft: `2px solid ${HL_BORDER_COLOR[h.color || 'amber']}`,
                         backgroundColor: 'var(--surface-2)',
                       }}
                     >
@@ -305,27 +341,71 @@ export function CardsView() {
             </div>
 
             <div
-              className="px-5 py-3.5 border-t flex items-center justify-between gap-2"
+              className="px-5 py-3.5 border-t flex flex-wrap items-center justify-between gap-2"
               style={{
                 borderColor: 'var(--border)',
                 backgroundColor: 'var(--surface-2)',
               }}
             >
-              <button
-                type="button"
-                onClick={() => {
-                  setContinuationQuote(
-                    `回顾 ${selected.dateKey}「${headline}」：${summary || reflection}`,
-                  );
-                  setSelected(null);
-                  setTab('reader');
-                }}
-                className="btn-ghost px-3 py-2 rounded-xl text-xs inline-flex items-center gap-1.5"
-                style={{ backgroundColor: 'var(--surface)' }}
-              >
-                <MessageSquarePlus className="w-3.5 h-3.5" />
-                <span>基于此日开启新对话</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContinuationQuote(
+                      `回顾 ${selected.dateKey}「${headline}」：${summary || reflection}`,
+                    );
+                    setSelected(null);
+                    setTab('reader');
+                  }}
+                  className="btn-ghost px-3 py-2 rounded-xl text-xs inline-flex items-center gap-1.5"
+                  style={{ backgroundColor: 'var(--surface)' }}
+                >
+                  <MessageSquarePlus className="w-3.5 h-3.5" />
+                  <span>续聊</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const md = snapshotToMarkdown({
+                      ...selected,
+                      headline: headline.trim() || selected.headline,
+                      aiSummary: summary,
+                      userReflection: reflection,
+                    });
+                    try {
+                      await navigator.clipboard.writeText(md);
+                      showToast('已复制 Markdown 到剪贴板');
+                    } catch {
+                      downloadMarkdownFile(`card-${selected.dateKey}.md`, md);
+                      showToast('已下载单卡 Markdown');
+                    }
+                  }}
+                  className="btn-ghost px-2.5 py-2 rounded-xl text-xs inline-flex items-center gap-1"
+                  style={{ backgroundColor: 'var(--surface)' }}
+                  title="复制 Markdown（兼容 Obsidian / Notion）"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>复制 MD</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const md = snapshotToMarkdown({
+                      ...selected,
+                      headline: headline.trim() || selected.headline,
+                      aiSummary: summary,
+                      userReflection: reflection,
+                    });
+                    downloadMarkdownFile(`card-${selected.dateKey}.md`, md);
+                    showToast(`已导出 ${selected.dateKey} Markdown`);
+                  }}
+                  className="btn-ghost p-2 rounded-xl text-xs"
+                  style={{ backgroundColor: 'var(--surface)' }}
+                  title="下载单卡 .md 文件"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={() => void handleSave()}

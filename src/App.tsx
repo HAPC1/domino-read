@@ -131,7 +131,9 @@ export default function App() {
           <ReaderView onWordsUpdated={refreshTodayWords} />
         )}
         {ready && tab === 'cards' && <CardsView />}
-        {ready && tab === 'settings' && <SettingsView />}
+        {ready && tab === 'settings' && (
+          <SettingsView onDataChanged={refreshTodayWords} />
+        )}
       </main>
 
       <div

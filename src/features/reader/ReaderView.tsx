@@ -1,27 +1,112 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Check,
   ChevronLeft,
   Highlighter,
+  List,
   Sparkles,
+  Square,
+  Trash2,
   X,
 } from 'lucide-react';
 import { db } from '../../db/schema';
 import {
   appendChatTurns,
   appendHighlight,
+  type BookHighlightEntry,
+  getHighlightsByBook,
   getOrCreateTodaySnapshot,
   recordReadingWords,
+  removeHighlightFromSnapshot,
 } from '../../db/repository';
-import { requestChatCompletion } from '../../services/ai';
+import { requestChatCompletionStream } from '../../services/ai';
 import { useAppStore } from '../../store/useAppStore';
-import type { BookRecord, ChatTurnSnapshot } from '../../types/domino';
+import type {
+  BookRecord,
+  ChatTurnSnapshot,
+  HighlightColor,
+} from '../../types/domino';
 import { createId } from '../../utils/date';
 
 interface ReaderViewProps {
   onWordsUpdated: () => Promise<void>;
+}
+
+const HIGHLIGHT_COLORS: Array<{
+  key: HighlightColor;
+  label: string;
+  swatch: string;
+}> = [
+  { key: 'amber', label: '砂金', swatch: '#c7a87b' },
+  { key: 'sage', label: '鼠尾草', swatch: '#7fa88c' },
+  { key: 'sky', label: '雾蓝', swatch: '#789ebe' },
+  { key: 'rose', label: '枯玫瑰', swatch: '#c48686' },
+];
+
+function renderParagraphWithHighlights(
+  paragraph: string,
+  highlights: BookHighlightEntry[],
+  onClickHighlight: (entry: BookHighlightEntry) => void,
+): React.ReactNode {
+  if (highlights.length === 0) return paragraph;
+
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  let keyIdx = 0;
+
+  while (cursor < paragraph.length) {
+    let bestMatch: {
+      start: number;
+      end: number;
+      entry: BookHighlightEntry;
+    } | null = null;
+
+    for (const h of highlights) {
+      if (!h.text || h.text.length < 2) continue;
+      const idx = paragraph.indexOf(h.text, cursor);
+      if (idx !== -1) {
+        if (
+          !bestMatch ||
+          idx < bestMatch.start ||
+          (idx === bestMatch.start && h.text.length > bestMatch.entry.text.length)
+        ) {
+          bestMatch = { start: idx, end: idx + h.text.length, entry: h };
+        }
+      }
+    }
+
+    if (!bestMatch) {
+      nodes.push(paragraph.slice(cursor));
+      break;
+    }
+
+    if (bestMatch.start > cursor) {
+      nodes.push(paragraph.slice(cursor, bestMatch.start));
+    }
+
+    const matchedEntry = bestMatch.entry;
+    const colorClass = `hl-${matchedEntry.color || 'amber'}`;
+    nodes.push(
+      <mark
+        key={`hl-${keyIdx++}-${matchedEntry.id}`}
+        className={`hl-mark ${colorClass}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onClickHighlight(matchedEntry);
+        }}
+        title="点击查看或管理此高亮"
+      >
+        {paragraph.slice(bestMatch.start, bestMatch.end)}
+      </mark>,
+    );
+
+    cursor = bestMatch.end;
+  }
+
+  return nodes;
 }
 
 export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
@@ -34,18 +119,28 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     fontStyle,
     toggleFontStyle,
     aiConfig,
+    readingSkills,
     continuationQuote,
     setContinuationQuote,
     showToast,
   } = useAppStore();
 
   const [book, setBook] = useState<BookRecord | null>(null);
+  const [bookHighlights, setBookHighlights] = useState<BookHighlightEntry[]>([]);
   const [selectedQuote, setSelectedQuote] = useState('');
+  const [highlightColor, setHighlightColor] = useState<HighlightColor>('amber');
+  const [inspectedHighlight, setInspectedHighlight] =
+    useState<BookHighlightEntry | null>(null);
+  const [showToc, setShowToc] = useState(false);
+
   const [activeQuoteForAI, setActiveQuoteForAI] = useState('');
   const [showMobileAI, setShowMobileAI] = useState(false);
   const [chatHistory, setChatHistory] = useState<ChatTurnSnapshot[]>([]);
+  const [streamingContent, setStreamingContent] = useState('');
   const [chatInput, setChatInput] = useState('');
   const [sending, setSending] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const loadBookAndTodayChat = useCallback(async () => {
     const target = activeBookId
@@ -54,6 +149,11 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     if (target) {
       setBook(target);
       if (target.id !== activeBookId) setActiveBookId(target.id);
+      const hls = await getHighlightsByBook(target.id);
+      setBookHighlights(hls);
+    } else {
+      setBook(null);
+      setBookHighlights([]);
     }
     const todaySnap = await getOrCreateTodaySnapshot();
     setChatHistory(todaySnap.aiChatSnapshot);
@@ -71,6 +171,28 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     }
   }, [continuationQuote, setContinuationQuote]);
 
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [chatHistory, streamingContent]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const chapterIndex = book
+    ? Math.max(0, Math.min(book.chapters.length - 1, book.lastChapterIndex || 0))
+    : 0;
+  const currentChapter = book?.chapters[chapterIndex];
+
+  const chapterHighlights = useMemo(() => {
+    if (!currentChapter) return [];
+    return bookHighlights.filter(
+      (h) => !h.chapterId || h.chapterId === currentChapter.id,
+    );
+  }, [bookHighlights, currentChapter]);
+
   if (!book) {
     return (
       <div className="panel rounded-2xl p-10 text-center space-y-3">
@@ -86,11 +208,6 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     );
   }
 
-  const chapterIndex = Math.max(
-    0,
-    Math.min(book.chapters.length - 1, book.lastChapterIndex || 0),
-  );
-  const currentChapter = book.chapters[chapterIndex];
   const progressPct = Math.round(
     ((chapterIndex + 1) / Math.max(1, book.chapters.length)) * 100,
   );
@@ -111,73 +228,139 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       readChunkIds: nextChunks,
       updatedAt: Date.now(),
     });
+    setSelectedQuote('');
+    setInspectedHighlight(null);
+    setShowToc(false);
     await loadBookAndTodayChat();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
   function handleSelection() {
     const txt = window.getSelection()?.toString().trim() ?? '';
-    if (txt.length >= 2) setSelectedQuote(txt);
+    if (txt.length >= 2) {
+      setSelectedQuote(txt);
+      setInspectedHighlight(null);
+    }
   }
 
-  async function handleSaveHighlight() {
-    if (!selectedQuote || !book) return;
+  async function handleSaveHighlight(colorOverride?: HighlightColor) {
+    if (!selectedQuote || !book || !currentChapter) return;
+    const chosenColor = colorOverride ?? highlightColor;
     await appendHighlight({
       id: createId('hl'),
       bookId: book.id,
       bookTitle: book.title,
+      chapterId: currentChapter.id,
+      color: chosenColor,
       text: selectedQuote,
       createdAt: Date.now(),
     });
     setSelectedQuote('');
-    showToast('已保存到今日思考卡片摘录');
+    window.getSelection()?.removeAllRanges();
+    await loadBookAndTodayChat();
+    showToast('已高亮并保存到今日思考卡片');
   }
 
-  async function handleSendAI(e: React.FormEvent) {
-    e.preventDefault();
-    const q = chatInput.trim();
+  async function handleDeleteHighlight(entry: BookHighlightEntry) {
+    await removeHighlightFromSnapshot(entry.snapshotId, entry.id);
+    setInspectedHighlight(null);
+    await loadBookAndTodayChat();
+    showToast('已移除该条高亮');
+  }
+
+  async function sendAIMessage(promptText: string, displayLabel?: string) {
+    const q = promptText.trim();
     if (!q || sending || !book) return;
+
+    const userContent = activeQuoteForAI
+      ? `【引用原文】${activeQuoteForAI}\n\n【${displayLabel || '提问'}】${q}`
+      : displayLabel
+        ? `【${displayLabel} · ${currentChapter?.title ?? ''}】${q}`
+        : q;
 
     const userTurn: ChatTurnSnapshot = {
       role: 'user',
-      content: activeQuoteForAI ? `【引用原文】${activeQuoteForAI}\n\n【提问】${q}` : q,
+      content: userContent,
       timestamp: Date.now(),
     };
 
     const nextHistory = [...chatHistory, userTurn];
     setChatHistory(nextHistory);
-    setChatInput('');
+    if (!displayLabel) setChatInput('');
     setActiveQuoteForAI('');
     setSending(true);
+    setStreamingContent('');
 
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    const chapterExcerpt = (currentChapter?.paragraphs.join('\n') ?? '').slice(
+      0,
+      1200,
+    );
+    const systemPrompt = [
+      `你正在陪用户精读《${book.title}》，当前位于「${currentChapter?.title ?? '正文'}」。`,
+      '请给出克制、敏锐且有启发性的回答，优先结合用户引用或当前章节语境分析。',
+      chapterExcerpt ? `\n【当前章节参考上下文】\n${chapterExcerpt}` : '',
+    ].join('');
+
+    let accumulated = '';
     try {
-      const liveReply = await requestChatCompletion(aiConfig, [
+      const liveReply = await requestChatCompletionStream(
+        aiConfig,
+        [
+          { role: 'system', content: systemPrompt },
+          ...nextHistory.slice(-10).map((t) => ({ role: t.role, content: t.content })),
+        ],
         {
-          role: 'system',
-          content: `你正在陪用户精读《${book.title}》，请给出克制、敏锐且有启发性的回答。`,
+          signal: controller.signal,
+          onDelta: (delta) => {
+            accumulated += delta;
+            setStreamingContent(accumulated);
+          },
         },
-        ...nextHistory.map((t) => ({ role: t.role, content: t.content })),
-      ]);
+      );
+
+      const finalText =
+        liveReply !== null
+          ? liveReply || accumulated || '（模型返回内容为空）'
+          : '（本地体验回复）这段内容的核心张力在于“被动接收”与“主动重构”——可以把刚才的追问写进今日思考卡片，或在「设置备份」填入 API Key 接入真实模型。';
 
       const assistantTurn: ChatTurnSnapshot = {
         role: 'assistant',
-        content:
-          liveReply ??
-          '（本地体验回复）这段内容的核心张力在于“被动接收”与“主动重构”——可以把刚才的追问写进今日思考卡片，或在「设置备份」填入 API Key 接入真实模型。',
+        content: finalText,
         timestamp: Date.now(),
       };
       setChatHistory((prev) => [...prev, assistantTurn]);
+      setStreamingContent('');
       await appendChatTurns([userTurn, assistantTurn]);
     } catch (err) {
-      const errTurn: ChatTurnSnapshot = {
-        role: 'assistant',
-        content: err instanceof Error ? err.message : '请求失败',
-        timestamp: Date.now(),
-      };
-      setChatHistory((prev) => [...prev, errTurn]);
+      if (accumulated.trim().length > 0) {
+        const partialTurn: ChatTurnSnapshot = {
+          role: 'assistant',
+          content: `${accumulated.trim()}\n\n[已中断]`,
+          timestamp: Date.now(),
+        };
+        setChatHistory((prev) => [...prev, partialTurn]);
+        await appendChatTurns([userTurn, partialTurn]);
+      } else {
+        const errTurn: ChatTurnSnapshot = {
+          role: 'assistant',
+          content: err instanceof Error ? err.message : '请求失败',
+          timestamp: Date.now(),
+        };
+        setChatHistory((prev) => [...prev, errTurn]);
+      }
+      setStreamingContent('');
     } finally {
+      abortRef.current = null;
       setSending(false);
     }
+  }
+
+  function handleFormSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    void sendAIMessage(chatInput);
   }
 
   return (
@@ -203,17 +386,16 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           </div>
 
           <div className="flex items-center gap-1.5 flex-wrap">
-            <select
-              value={chapterIndex}
-              onChange={(e) => void navigateChapter(Number(e.target.value) || 0)}
-              className="input-field max-w-[140px] sm:max-w-[180px] px-2.5 py-1.5 rounded-lg text-xs"
+            <button
+              type="button"
+              onClick={() => setShowToc(true)}
+              className="btn-ghost px-2.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5"
             >
-              {book.chapters.map((ch, i) => (
-                <option key={ch.id} value={i}>
-                  {ch.title}
-                </option>
-              ))}
-            </select>
+              <List className="w-3.5 h-3.5" />
+              <span>
+                目录 ({chapterIndex + 1}/{book.chapters.length})
+              </span>
+            </button>
             <button
               type="button"
               onClick={toggleFontStyle}
@@ -259,19 +441,48 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         {/* Selection Bar */}
         {selectedQuote && (
           <div
-            className="sticky top-16 z-20 panel rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3"
+            className="sticky top-16 z-20 panel rounded-xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
             style={{ borderColor: 'var(--accent-border)' }}
           >
             <p
-              className="text-xs truncate flex-1"
+              className="text-xs truncate min-w-0 sm:flex-1"
               style={{ color: 'var(--text-muted)' }}
             >
               已选：{selectedQuote}
             </p>
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center justify-between sm:justify-end gap-1.5 flex-wrap shrink-0">
+              <div
+                className="flex items-center gap-1 px-1.5 py-1 rounded-lg border"
+                style={{
+                  borderColor: 'var(--border)',
+                  backgroundColor: 'var(--surface-2)',
+                }}
+              >
+                {HIGHLIGHT_COLORS.map((c) => (
+                  <button
+                    key={c.key}
+                    type="button"
+                    aria-label={`选择${c.label}高亮`}
+                    title={`${c.label}高亮`}
+                    onClick={() => {
+                      setHighlightColor(c.key);
+                      void handleSaveHighlight(c.key);
+                    }}
+                    className="w-4 h-4 rounded-full transition-transform hover:scale-110"
+                    style={{
+                      backgroundColor: c.swatch,
+                      outline:
+                        highlightColor === c.key
+                          ? '2px solid var(--text)'
+                          : 'none',
+                      outlineOffset: '1px',
+                    }}
+                  />
+                ))}
+              </div>
               <button
                 type="button"
-                onClick={handleSaveHighlight}
+                onClick={() => void handleSaveHighlight()}
                 className="btn-primary px-2.5 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1"
               >
                 <Highlighter className="w-3.5 h-3.5" />
@@ -293,6 +504,53 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
               <button
                 type="button"
                 onClick={() => setSelectedQuote('')}
+                className="p-1.5 rounded-lg text-xs hover:opacity-80"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Inspected Inline Highlight Action Bar */}
+        {inspectedHighlight && !selectedQuote && (
+          <div
+            className="sticky top-16 z-20 panel rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2.5"
+            style={{ borderColor: 'var(--accent-border)' }}
+          >
+            <p
+              className="text-xs truncate flex-1"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              摘录（{inspectedHighlight.dateKey}）：{inspectedHighlight.text}
+            </p>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveQuoteForAI(inspectedHighlight.text);
+                  setInspectedHighlight(null);
+                  setShowMobileAI(true);
+                }}
+                className="btn-ghost px-2.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1"
+                style={{ color: 'var(--accent)', borderColor: 'var(--accent-border)' }}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>追问</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDeleteHighlight(inspectedHighlight)}
+                className="btn-ghost px-2 py-1.5 rounded-lg text-xs inline-flex items-center gap-1"
+                style={{ color: '#d47a7a' }}
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>删除</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setInspectedHighlight(null)}
                 className="p-1.5 rounded-lg text-xs hover:opacity-80"
                 style={{ color: 'var(--text-muted)' }}
               >
@@ -339,7 +597,11 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
             >
               {currentChapter?.paragraphs.map((p, idx) => (
                 <p key={idx} className="indent-7">
-                  {p}
+                  {renderParagraphWithHighlights(
+                    p,
+                    chapterHighlights,
+                    setInspectedHighlight,
+                  )}
                 </p>
               ))}
             </div>
@@ -406,7 +668,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 style={{ color: 'var(--text-muted)' }}
               >
                 {aiConfig.apiKey
-                  ? `已接入 ${aiConfig.model} · 自动存快照`
+                  ? `${aiConfig.model} · 流式直连 · 自动存快照`
                   : '本地体验模式 · 可在设置填入 API Key'}
               </p>
             </div>
@@ -446,7 +708,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         )}
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3.5 text-xs leading-relaxed">
-          {chatHistory.length === 0 ? (
+          {chatHistory.length === 0 && !streamingContent ? (
             <div
               className="p-4 rounded-xl border border-dashed text-xs leading-relaxed"
               style={{
@@ -454,43 +716,74 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 color: 'var(--text-muted)',
               }}
             >
-              划选左侧任意段落点击「问 AI」，或在下方直接输入思考。每轮对话会自动沉淀进今天的思考卡片。
+              划选左侧任意段落点击「问 AI」，或点击下方快捷阅读技能直接提问。每轮对话会自动沉淀进今天的思考卡片。
             </div>
           ) : (
-            chatHistory.map((turn, idx) => (
-              <div
-                key={idx}
-                className={
-                  turn.role === 'user'
-                    ? 'ml-7 px-3.5 py-2.5 rounded-2xl rounded-br-md font-medium whitespace-pre-wrap'
-                    : 'mr-4 px-3.5 py-2.5 rounded-2xl rounded-bl-md whitespace-pre-wrap'
-                }
-                style={
-                  turn.role === 'user'
-                    ? {
-                        backgroundColor: 'var(--accent-soft)',
-                        border: '1px solid var(--accent-border)',
-                      }
-                    : {
-                        backgroundColor: 'var(--surface-2)',
-                        border: '1px solid var(--border)',
-                        color: 'var(--text-reading)',
-                      }
-                }
-              >
-                {turn.content}
-              </div>
-            ))
+            <>
+              {chatHistory.map((turn, idx) => (
+                <div
+                  key={idx}
+                  className={
+                    turn.role === 'user'
+                      ? 'ml-7 px-3.5 py-2.5 rounded-2xl rounded-br-md font-medium whitespace-pre-wrap'
+                      : 'mr-4 px-3.5 py-2.5 rounded-2xl rounded-bl-md whitespace-pre-wrap'
+                  }
+                  style={
+                    turn.role === 'user'
+                      ? {
+                          backgroundColor: 'var(--accent-soft)',
+                          border: '1px solid var(--accent-border)',
+                        }
+                      : {
+                          backgroundColor: 'var(--surface-2)',
+                          border: '1px solid var(--border)',
+                          color: 'var(--text-reading)',
+                        }
+                  }
+                >
+                  {turn.content}
+                </div>
+              ))}
+              {sending && (
+                <div
+                  className="mr-4 px-3.5 py-2.5 rounded-2xl rounded-bl-md whitespace-pre-wrap"
+                  style={{
+                    backgroundColor: 'var(--surface-2)',
+                    border: '1px solid var(--accent-border)',
+                    color: 'var(--text-reading)',
+                  }}
+                >
+                  {streamingContent || '正在思考...'}
+                </div>
+              )}
+              <div ref={chatEndRef} />
+            </>
           )}
         </div>
 
+        {/* Reading Skills Bar */}
+        <div
+          className="px-3 pt-2.5 pb-1 border-t flex items-center gap-1.5 overflow-x-auto"
+          style={{ borderColor: 'var(--border)' }}
+        >
+          {readingSkills.map((skill) => (
+            <button
+              key={skill.id}
+              type="button"
+              disabled={sending}
+              onClick={() => void sendAIMessage(skill.prompt, skill.name)}
+              className="btn-ghost px-2.5 py-1 rounded-full text-[11px] shrink-0 disabled:opacity-45"
+              title={skill.prompt}
+            >
+              {skill.name}
+            </button>
+          ))}
+        </div>
+
         <form
-          onSubmit={handleSendAI}
-          className="p-3 border-t flex items-center gap-2"
-          style={{
-            borderColor: 'var(--border)',
-            backgroundColor: 'var(--surface-2)',
-          }}
+          onSubmit={handleFormSubmit}
+          className="p-3 pt-2 flex items-center gap-2"
+          style={{ backgroundColor: 'var(--surface-2)' }}
         >
           <input
             value={chatInput}
@@ -499,15 +792,118 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
             className="input-field flex-1 px-3 py-2 rounded-xl text-xs"
             style={{ backgroundColor: 'var(--surface)' }}
           />
-          <button
-            type="submit"
-            disabled={sending}
-            className="btn-primary p-2 rounded-xl shrink-0 disabled:opacity-50"
-          >
-            <ArrowUp className="w-4 h-4" />
-          </button>
+          {sending ? (
+            <button
+              type="button"
+              onClick={() => abortRef.current?.abort()}
+              className="btn-ghost p-2 rounded-xl shrink-0"
+              style={{ color: 'var(--accent)', borderColor: 'var(--accent-border)' }}
+              title="停止生成"
+            >
+              <Square className="w-4 h-4" />
+            </button>
+          ) : (
+            <button
+              type="submit"
+              className="btn-primary p-2 rounded-xl shrink-0"
+              title="发送"
+            >
+              <ArrowUp className="w-4 h-4" />
+            </button>
+          )}
         </form>
       </aside>
+
+      {/* TOC Drawer */}
+      {showToc && (
+        <div
+          className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={() => setShowToc(false)}
+        >
+          <div
+            className="panel w-full sm:max-w-md max-h-[80vh] rounded-t-2xl sm:rounded-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="px-5 py-4 border-b flex items-center justify-between gap-3"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold truncate">{book.title}</h3>
+                <p
+                  className="text-xs mt-0.5 font-mono"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  共 {book.chapters.length} 节 · 已读 {book.readChunkIds.length} 节
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowToc(false)}
+                className="btn-ghost p-1.5 rounded-lg shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-3 space-y-1">
+              {book.chapters.map((ch, idx) => {
+                const isCurrent = idx === chapterIndex;
+                const isRead = book.readChunkIds.includes(ch.id);
+                return (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    onClick={() => void navigateChapter(idx)}
+                    className="w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between gap-3 transition"
+                    style={
+                      isCurrent
+                        ? {
+                            backgroundColor: 'var(--accent-soft)',
+                            border: '1px solid var(--accent-border)',
+                          }
+                        : {
+                            backgroundColor: 'transparent',
+                          }
+                    }
+                  >
+                    <div className="min-w-0 flex items-center gap-2">
+                      <span
+                        className="text-xs font-mono shrink-0 w-6"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {idx + 1}.
+                      </span>
+                      <span
+                        className="text-xs truncate"
+                        style={{
+                          fontWeight: isCurrent ? 600 : 400,
+                          color: isCurrent ? 'var(--accent)' : 'var(--text)',
+                        }}
+                      >
+                        {ch.title}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span
+                        className="text-[11px] font-mono"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {ch.charCount} 字
+                      </span>
+                      {isRead && (
+                        <Check
+                          className="w-3.5 h-3.5"
+                          style={{ color: 'var(--sage)' }}
+                        />
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

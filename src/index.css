@@ -128,6 +128,33 @@ body {
   background-color: var(--highlight-bg);
 }
 
+.hl-mark {
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 2px;
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+.hl-mark:hover {
+  opacity: 0.85;
+}
+.hl-amber {
+  background-color: rgba(199, 168, 123, 0.24);
+  border-bottom: 1.5px solid rgba(199, 168, 123, 0.65);
+}
+.hl-sage {
+  background-color: rgba(127, 168, 140, 0.22);
+  border-bottom: 1.5px solid rgba(127, 168, 140, 0.65);
+}
+.hl-sky {
+  background-color: rgba(120, 158, 190, 0.22);
+  border-bottom: 1.5px solid rgba(120, 158, 190, 0.65);
+}
+.hl-rose {
+  background-color: rgba(196, 134, 134, 0.22);
+  border-bottom: 1.5px solid rgba(196, 134, 134, 0.65);
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
