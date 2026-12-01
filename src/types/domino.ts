@@ -59,13 +59,24 @@ export interface DominoTile {
   updatedAt: number;
 }
 
+export type HighlightColor = 'amber' | 'sage' | 'sky' | 'rose';
+
 export interface HighlightItem {
   id: string;
   bookId: string;
   bookTitle: string;
+  chapterId?: string;
+  color?: HighlightColor;
   text: string;
   note?: string;
   createdAt: number;
+}
+
+export interface ReadingSkill {
+  id: string;
+  name: string;
+  prompt: string;
+  isBuiltin?: boolean;
 }
 
 export interface ChatTurnSnapshot {
@@ -105,4 +116,5 @@ export interface BackupPayload {
   readingPlans: ReadingPlan[];
   dominoTiles: DominoTile[];
   dailyThoughtSnapshots: DailyThoughtSnapshot[];
+  readingSkills?: ReadingSkill[];
 }

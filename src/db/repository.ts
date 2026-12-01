@@ -209,3 +209,57 @@ export async function saveSnapshotDetail(
     updatedAt: Date.now(),
   });
 }
+
+export interface BookHighlightEntry extends HighlightItem {
+  snapshotId: string;
+  dateKey: string;
+}
+
+export async function getHighlightsByBook(
+  bookId: string,
+): Promise<BookHighlightEntry[]> {
+  const snapshots = await db.dailyThoughtSnapshots.toArray();
+  const list: BookHighlightEntry[] = [];
+  for (const snap of snapshots) {
+    for (const h of snap.highlights) {
+      if (h.bookId === bookId) {
+        list.push({
+          ...h,
+          snapshotId: snap.id,
+          dateKey: snap.dateKey,
+        });
+      }
+    }
+  }
+  return list.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export async function removeHighlightFromSnapshot(
+  snapshotId: string,
+  highlightId: string,
+): Promise<void> {
+  const snap = await db.dailyThoughtSnapshots.get(snapshotId);
+  if (!snap) return;
+  await db.dailyThoughtSnapshots.update(snapshotId, {
+    highlights: snap.highlights.filter((h) => h.id !== highlightId),
+    updatedAt: Date.now(),
+  });
+}
+
+export async function clearAllLocalData(): Promise<void> {
+  await db.transaction(
+    'rw',
+    db.books,
+    db.readingPlans,
+    db.dominoTiles,
+    db.dailyThoughtSnapshots,
+    async () => {
+      await Promise.all([
+        db.books.clear(),
+        db.readingPlans.clear(),
+        db.dominoTiles.clear(),
+        db.dailyThoughtSnapshots.clear(),
+      ]);
+    },
+  );
+}
