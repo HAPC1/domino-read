@@ -1,0 +1,11 @@
+{
+  "name": "DominoRead",
+  "short_name": "DominoRead",
+  "description": "Local-first PWA e-book reader with AI thinking cards and local backup.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d0d0c",
+  "theme_color": "#0d0d0c",
+  "orientation": "any",
+  "icons": []
+}
