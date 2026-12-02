@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   BookOpen,
   BookOpenText,
+  Grid2x2,
   Layers,
   Library,
   Moon,
@@ -10,6 +11,7 @@ import {
 } from 'lucide-react';
 import { ensureSeedData, getOrCreateTodaySnapshot } from './db/repository';
 import { CardsView } from './features/cards/CardsView';
+import { DominoView } from './features/domino/DominoView';
 import { BookshelfView } from './features/reader/BookshelfView';
 import { ReaderView } from './features/reader/ReaderView';
 import { SettingsView } from './features/settings/SettingsView';
@@ -47,7 +49,8 @@ export default function App() {
   const navItems: Array<{ key: TabKey; label: string; icon: typeof Library }> = [
     { key: 'bookshelf', label: '书架', icon: Library },
     { key: 'reader', label: '阅读', icon: BookOpen },
-    { key: 'cards', label: '思考卡片', icon: Layers },
+    { key: 'domino', label: '多米诺', icon: Grid2x2 },
+    { key: 'cards', label: '思考胶囊', icon: Layers },
     { key: 'settings', label: '设置备份', icon: SlidersHorizontal },
   ];
 
@@ -130,6 +133,7 @@ export default function App() {
         {ready && tab === 'reader' && (
           <ReaderView onWordsUpdated={refreshTodayWords} />
         )}
+        {ready && tab === 'domino' && <DominoView />}
         {ready && tab === 'cards' && <CardsView />}
         {ready && tab === 'settings' && (
           <SettingsView onDataChanged={refreshTodayWords} />
@@ -141,7 +145,7 @@ export default function App() {
         style={{ paddingBottom: 'var(--safe-bottom)' }}
       >
         <nav
-          className="pointer-events-auto w-full sm:w-auto sm:min-w-[360px] sm:rounded-2xl border-t sm:border backdrop-blur-xl grid grid-cols-4 px-2 py-1.5"
+          className="pointer-events-auto w-full sm:w-auto sm:min-w-[420px] sm:rounded-2xl border-t sm:border backdrop-blur-xl grid grid-cols-5 px-1.5 py-1.5"
           style={{
             backgroundColor: 'color-mix(in srgb, var(--surface) 86%, transparent)',
             borderColor: 'var(--border-strong)',

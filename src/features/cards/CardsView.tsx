@@ -1,18 +1,29 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  BookOpenCheck,
   Copy,
   Download,
   FileText,
+  Layers,
   MessageSquarePlus,
+  Puzzle as PuzzleIcon,
   Search,
   Sparkles,
   X,
 } from 'lucide-react';
 import { db } from '../../db/schema';
 import { saveSnapshotDetail } from '../../db/repository';
-import { summarizeDailyThought } from '../../services/ai';
+import {
+  generateBookSummaryFromPuzzles,
+  summarizeDailyThought,
+} from '../../services/ai';
 import { useAppStore } from '../../store/useAppStore';
-import type { DailyThoughtSnapshot, HighlightColor } from '../../types/domino';
+import type {
+  BookRecord,
+  DailyThoughtSnapshot,
+  HighlightColor,
+  Puzzle,
+} from '../../types/domino';
 import {
   allSnapshotsToMarkdown,
   downloadMarkdownFile,
@@ -28,6 +39,9 @@ const HL_BORDER_COLOR: Record<HighlightColor, string> = {
 
 export function CardsView() {
   const { aiConfig, setContinuationQuote, setTab, showToast } = useAppStore();
+  const [viewMode, setViewMode] = useState<'daily' | 'puzzles'>('daily');
+
+  // Daily snapshots state
   const [cards, setCards] = useState<DailyThoughtSnapshot[]>([]);
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<DailyThoughtSnapshot | null>(null);
@@ -36,17 +50,38 @@ export function CardsView() {
   const [reflection, setReflection] = useState('');
   const [digesting, setDigesting] = useState(false);
 
-  const loadCards = useCallback(async () => {
-    const list = await db.dailyThoughtSnapshots
-      .orderBy('dateKey')
-      .reverse()
-      .toArray();
-    setCards(list);
+  // Puzzles & Book Summary state
+  const [books, setBooks] = useState<BookRecord[]>([]);
+  const [puzzles, setPuzzles] = useState<Puzzle[]>([]);
+  const [filterBookId, setFilterBookId] = useState<string>('all');
+  const [selectedPuzzle, setSelectedPuzzle] = useState<Puzzle | null>(null);
+  const [bookSummaryDraft, setBookSummaryDraft] = useState('');
+  const [generatingBookSummary, setGeneratingBookSummary] = useState(false);
+
+  const loadAll = useCallback(async () => {
+    const [cardList, bookList, puzzleList] = await Promise.all([
+      db.dailyThoughtSnapshots.orderBy('dateKey').reverse().toArray(),
+      db.books.toArray(),
+      db.puzzles.orderBy('createdAt').reverse().toArray(),
+    ]);
+    setCards(cardList);
+    const activeBooks = bookList.filter((b) => !b.deletedAt);
+    setBooks(activeBooks);
+    setPuzzles(puzzleList);
   }, []);
 
   useEffect(() => {
-    void loadCards();
-  }, [loadCards]);
+    void loadAll();
+  }, [loadAll]);
+
+  useEffect(() => {
+    if (filterBookId === 'all') {
+      setBookSummaryDraft('');
+    } else {
+      const b = books.find((item) => item.id === filterBookId);
+      setBookSummaryDraft(b?.bookSummary ?? '');
+    }
+  }, [filterBookId, books]);
 
   function openDetail(card: DailyThoughtSnapshot) {
     setSelected(card);
@@ -92,11 +127,42 @@ export function CardsView() {
       sealed: true,
     });
     setSelected(null);
-    await loadCards();
+    await loadAll();
     showToast('今日思考卡片已封存');
   }
 
-  const filtered = cards.filter((c) => {
+  async function handleGenerateBookSummary() {
+    if (filterBookId === 'all') return;
+    const book = books.find((b) => b.id === filterBookId);
+    if (!book) return;
+    const bookPuzzles = puzzles.filter((p) => p.bookId === book.id);
+    setGeneratingBookSummary(true);
+    try {
+      const res = await generateBookSummaryFromPuzzles(
+        aiConfig,
+        book.title,
+        bookPuzzles,
+      );
+      setBookSummaryDraft(res);
+      showToast('已聚类生成书末大总结，可编辑后保存');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '生成失败');
+    } finally {
+      setGeneratingBookSummary(false);
+    }
+  }
+
+  async function handleSaveBookSummary() {
+    if (filterBookId === 'all') return;
+    await db.books.update(filterBookId, {
+      bookSummary: bookSummaryDraft,
+      updatedAt: Date.now(),
+    });
+    await loadAll();
+    showToast('书末总结已保存至本地书库');
+  }
+
+  const filteredCards = cards.filter((c) => {
     if (!query.trim()) return true;
     const q = query.toLowerCase();
     const hay = [
@@ -111,17 +177,81 @@ export function CardsView() {
     return hay.includes(q);
   });
 
+  const filteredPuzzles = puzzles.filter((p) => {
+    if (filterBookId !== 'all' && p.bookId !== filterBookId) return false;
+    if (!query.trim()) return true;
+    const q = query.toLowerCase();
+    return [
+      p.topicTitle,
+      p.bookTitle,
+      p.aiSummary,
+      p.userAnchorQuote,
+      ...p.insights,
+      ...p.tags,
+    ]
+      .join(' ')
+      .toLowerCase()
+      .includes(q);
+  });
+
   return (
     <section className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
-        <div className="space-y-1">
-          <h2 className="text-lg font-semibold tracking-tight">每日思考卡片</h2>
+        <div className="space-y-2">
+          <div className="flex items-center gap-2">
+            <h2 className="text-lg font-semibold tracking-tight">思考胶囊</h2>
+            <div
+              className="inline-flex rounded-xl p-0.5 border"
+              style={{
+                backgroundColor: 'var(--surface-2)',
+                borderColor: 'var(--border)',
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setViewMode('daily')}
+                className="px-2.5 py-1 rounded-lg text-xs inline-flex items-center gap-1 transition"
+                style={
+                  viewMode === 'daily'
+                    ? {
+                        backgroundColor: 'var(--surface)',
+                        color: 'var(--accent)',
+                        fontWeight: 600,
+                      }
+                    : { color: 'var(--text-muted)' }
+                }
+              >
+                <Layers className="w-3 h-3" />
+                <span>每日卡片</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('puzzles')}
+                className="px-2.5 py-1 rounded-lg text-xs inline-flex items-center gap-1 transition"
+                style={
+                  viewMode === 'puzzles'
+                    ? {
+                        backgroundColor: 'var(--surface)',
+                        color: 'var(--accent)',
+                        fontWeight: 600,
+                      }
+                    : { color: 'var(--text-muted)' }
+                }
+              >
+                <PuzzleIcon className="w-3 h-3" />
+                <span>书拼图 ({puzzles.length})</span>
+              </button>
+            </div>
+          </div>
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            每天的阅读字数、摘录与 AI 对话快照永久留在本地，点击可离线回顾或续聊
+            {viewMode === 'daily'
+              ? '每天的阅读字数、摘录与 AI 对话快照永久留在本地，点击可离线回顾或续聊'
+              : '围绕书籍主题凝聚的思考拼图单元，支持聚类生成可编辑的书末大总结'}
           </p>
         </div>
+
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-          <div className="relative flex-1 sm:w-60">
+          <div className="relative flex-1 sm:w-56">
             <Search
               className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
               style={{ color: 'var(--text-muted)' }}
@@ -130,84 +260,254 @@ export function CardsView() {
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索标题、摘录或复盘..."
+              placeholder="搜索标题、摘录或主题..."
               className="input-field pl-8 pr-3 py-2 rounded-xl text-xs w-full"
               style={{ backgroundColor: 'var(--surface)' }}
             />
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              downloadMarkdownFile(
-                `domino-read-cards-${new Date().toISOString().slice(0, 10)}.md`,
-                allSnapshotsToMarkdown(filtered),
-              );
-              showToast(`已导出 ${filtered.length} 张卡片为 Markdown`);
-            }}
-            className="btn-ghost px-3 py-2 rounded-xl text-xs inline-flex items-center gap-1.5 shrink-0"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>导出 MD</span>
-          </button>
+          {viewMode === 'daily' && (
+            <button
+              type="button"
+              onClick={() => {
+                downloadMarkdownFile(
+                  `domino-read-cards-${new Date().toISOString().slice(0, 10)}.md`,
+                  allSnapshotsToMarkdown(filteredCards),
+                );
+                showToast(`已导出 ${filteredCards.length} 张卡片为 Markdown`);
+              }}
+              className="btn-ghost px-3 py-2 rounded-xl text-xs inline-flex items-center gap-1.5 shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>导出 MD</span>
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {filtered.map((card) => (
-          <button
-            key={card.id}
-            type="button"
-            onClick={() => openDetail(card)}
-            className="panel rounded-2xl p-5 text-left space-y-3 transition hover:-translate-y-0.5"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span
-                className="text-xs font-mono font-medium"
-                style={{ color: 'var(--accent)' }}
+      {viewMode === 'daily' ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {filteredCards.map((card) => (
+            <button
+              key={card.id}
+              type="button"
+              onClick={() => openDetail(card)}
+              className="panel rounded-2xl p-5 text-left space-y-3 transition hover:-translate-y-0.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className="text-xs font-mono font-medium"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  {card.dateKey}
+                </span>
+                <span
+                  className="text-[11px] px-2.5 py-0.5 rounded-full font-medium"
+                  style={
+                    card.sealed
+                      ? {
+                          backgroundColor: 'var(--sage-soft)',
+                          color: 'var(--sage)',
+                        }
+                      : {
+                          backgroundColor: 'var(--accent-soft)',
+                          color: 'var(--accent)',
+                        }
+                  }
+                >
+                  {card.sealed ? '已封存' : '记录中'}
+                </span>
+              </div>
+
+              <h3 className="text-sm font-semibold line-clamp-1">
+                {card.headline || '未命名思考卡片'}
+              </h3>
+              <p
+                className="text-xs line-clamp-2 leading-relaxed"
+                style={{ color: 'var(--text-muted)' }}
               >
-                {card.dateKey}
-              </span>
-              <span
-                className="text-[11px] px-2.5 py-0.5 rounded-full font-medium"
+                {card.aiSummary ||
+                  card.userReflection ||
+                  '点击查看当日摘录与 AI 对话快照...'}
+              </p>
+              <div
+                className="flex items-center gap-4 text-[11px] font-mono pt-2 border-t"
+                style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+              >
+                <span>{card.readingWords} 字</span>
+                <span>摘录 {card.highlights.length}</span>
+                <span>对话 {Math.floor(card.aiChatSnapshot.length / 2)} 轮</span>
+              </div>
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="space-y-5">
+          {/* Book Filter */}
+          <div className="flex items-center gap-2 overflow-x-auto pb-1">
+            <button
+              type="button"
+              onClick={() => setFilterBookId('all')}
+              className="px-3 py-1.5 rounded-xl text-xs shrink-0 border transition"
+              style={
+                filterBookId === 'all'
+                  ? {
+                      backgroundColor: 'var(--accent-soft)',
+                      borderColor: 'var(--accent-border)',
+                      color: 'var(--accent)',
+                      fontWeight: 600,
+                    }
+                  : {
+                      backgroundColor: 'var(--surface)',
+                      borderColor: 'var(--border)',
+                      color: 'var(--text-muted)',
+                    }
+              }
+            >
+              全部书籍
+            </button>
+            {books.map((b) => (
+              <button
+                key={b.id}
+                type="button"
+                onClick={() => setFilterBookId(b.id)}
+                className="px-3 py-1.5 rounded-xl text-xs shrink-0 border transition max-w-[180px] truncate"
                 style={
-                  card.sealed
+                  filterBookId === b.id
                     ? {
-                        backgroundColor: 'var(--sage-soft)',
-                        color: 'var(--sage)',
+                        backgroundColor: 'var(--accent-soft)',
+                        borderColor: 'var(--accent-border)',
+                        color: 'var(--accent)',
+                        fontWeight: 600,
                       }
                     : {
-                        backgroundColor: 'var(--accent-soft)',
-                        color: 'var(--accent)',
+                        backgroundColor: 'var(--surface)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text-muted)',
                       }
                 }
               >
-                {card.sealed ? '已封存' : '记录中'}
-              </span>
-            </div>
+                {b.title}
+              </button>
+            ))}
+          </div>
 
-            <h3 className="text-sm font-semibold line-clamp-1">
-              {card.headline || '未命名思考卡片'}
-            </h3>
-            <p
-              className="text-xs line-clamp-2 leading-relaxed"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              {card.aiSummary ||
-                card.userReflection ||
-                '点击查看当日摘录与 AI 对话快照...'}
-            </p>
-            <div
-              className="flex items-center gap-4 text-[11px] font-mono pt-2 border-t"
-              style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-            >
-              <span>{card.readingWords} 字</span>
-              <span>摘录 {card.highlights.length}</span>
-              <span>对话 {Math.floor(card.aiChatSnapshot.length / 2)} 轮</span>
+          {/* End-of-book Summary Panel when a book is selected */}
+          {filterBookId !== 'all' && (
+            <div className="panel rounded-2xl p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <BookOpenCheck className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+                  <h3 className="text-sm font-semibold">书末大总结（终章 · 可编辑）</h3>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={generatingBookSummary}
+                    onClick={() => void handleGenerateBookSummary()}
+                    className="btn-primary px-3 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>
+                      {generatingBookSummary ? '聚类生成中...' : 'AI 聚类生成'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveBookSummary()}
+                    className="btn-ghost px-3 py-1.5 rounded-xl text-xs"
+                  >
+                    保存总结
+                  </button>
+                  {bookSummaryDraft.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const b = books.find((item) => item.id === filterBookId);
+                        downloadMarkdownFile(
+                          `${b?.title || 'book'}-summary.md`,
+                          bookSummaryDraft,
+                        );
+                        showToast('已导出书末总结 Markdown');
+                      }}
+                      className="btn-ghost p-1.5 rounded-xl text-xs"
+                      title="导出书末总结 MD"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+              <textarea
+                rows={4}
+                value={bookSummaryDraft}
+                onChange={(e) => setBookSummaryDraft(e.target.value)}
+                placeholder="点击「AI 聚类生成」，将本书所有思考拼图汇整为可编辑的书末大总结..."
+                className="input-field w-full px-3 py-2.5 rounded-xl text-xs leading-relaxed"
+              />
             </div>
-          </button>
-        ))}
-      </div>
+          )}
 
+          {filteredPuzzles.length === 0 ? (
+            <div className="panel rounded-2xl p-10 text-center space-y-2">
+              <p className="text-sm font-medium">暂无思考拼图</p>
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                在阅读器 AI 面板完成一轮讨论后，点击右上角「存为拼图」即可在此按书聚类查看。
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {filteredPuzzles.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setSelectedPuzzle(p)}
+                  className="panel rounded-2xl p-5 text-left space-y-2.5 transition hover:-translate-y-0.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className="text-[11px] font-medium truncate"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      《{p.bookTitle}》
+                    </span>
+                    <span
+                      className="text-[11px] font-mono shrink-0"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      {p.dateKey}
+                    </span>
+                  </div>
+                  <h3 className="text-sm font-semibold line-clamp-1">{p.topicTitle}</h3>
+                  <p
+                    className="text-xs line-clamp-2 leading-relaxed"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {p.aiSummary}
+                  </p>
+                  {p.tags.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      {p.tags.map((tag) => (
+                        <span
+                          key={tag}
+                          className="text-[10px] px-2 py-0.5 rounded-full"
+                          style={{
+                            backgroundColor: 'var(--surface-2)',
+                            color: 'var(--text-muted)',
+                          }}
+                        >
+                          #{tag}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Daily Snapshot Detail Modal */}
       {selected && (
         <div className="fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex items-end md:items-center justify-center p-0 md:p-4">
           <div className="panel w-full md:max-w-xl max-h-[88vh] rounded-t-2xl md:rounded-2xl flex flex-col overflow-hidden">
@@ -382,7 +682,6 @@ export function CardsView() {
                   }}
                   className="btn-ghost px-2.5 py-2 rounded-xl text-xs inline-flex items-center gap-1"
                   style={{ backgroundColor: 'var(--surface)' }}
-                  title="复制 Markdown（兼容 Obsidian / Notion）"
                 >
                   <Copy className="w-3.5 h-3.5" />
                   <span>复制 MD</span>
@@ -413,6 +712,86 @@ export function CardsView() {
               >
                 保存并封存
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Puzzle Detail Modal */}
+      {selectedPuzzle && (
+        <div
+          className="fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex items-end md:items-center justify-center p-0 md:p-4"
+          onClick={() => setSelectedPuzzle(null)}
+        >
+          <div
+            className="panel w-full md:max-w-xl max-h-[88vh] rounded-t-2xl md:rounded-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="px-5 py-4 border-b flex items-center justify-between gap-2"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold truncate">
+                  {selectedPuzzle.topicTitle}
+                </h3>
+                <p
+                  className="text-xs mt-0.5 truncate"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  《{selectedPuzzle.bookTitle}》 · {selectedPuzzle.dateKey}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedPuzzle(null)}
+                className="btn-ghost p-1.5 rounded-lg shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs leading-relaxed">
+              <div className="space-y-1">
+                <div className="font-medium" style={{ color: 'var(--text-muted)' }}>
+                  拼图摘要
+                </div>
+                <p>{selectedPuzzle.aiSummary}</p>
+              </div>
+
+              {selectedPuzzle.insights.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="font-medium" style={{ color: 'var(--text-muted)' }}>
+                    关键洞察
+                  </div>
+                  <ul className="space-y-1 list-disc pl-4">
+                    {selectedPuzzle.insights.map((ins, i) => (
+                      <li key={i}>{ins}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {selectedPuzzle.rawChatTurns.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="font-medium" style={{ color: 'var(--text-muted)' }}>
+                    原始对话记录（防压缩丢失）
+                  </div>
+                  <div className="panel-subtle rounded-xl p-3.5 space-y-2 max-h-48 overflow-y-auto">
+                    {selectedPuzzle.rawChatTurns.map((t, i) => (
+                      <div key={i}>
+                        <span
+                          className="font-semibold"
+                          style={{ color: 'var(--accent)' }}
+                        >
+                          {t.role === 'user' ? '我：' : 'AI：'}
+                        </span>
+                        <span className="whitespace-pre-wrap">{t.content}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

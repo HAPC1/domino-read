@@ -1,22 +1,37 @@
 import { db } from '../db/schema';
-import type { BackupPayload, BookRecord, ReadingSkill } from '../types/domino';
+import type {
+  BackupPayload,
+  BookRecord,
+  ReadingSkill,
+} from '../types/domino';
 import { formatDateKey } from './date';
 
-export const BACKUP_SCHEMA_VERSION = 2;
-const SUPPORTED_VERSIONS = new Set([1, 2]);
+export const BACKUP_SCHEMA_VERSION = 3;
+const SUPPORTED_VERSIONS = new Set([1, 2, 3]);
 
 export async function exportLocalBackup(
   readingSkills?: ReadingSkill[],
 ): Promise<BackupPayload> {
-  const [books, readingPlans, dominoTiles, dailyThoughtSnapshots] =
-    await Promise.all([
-      db.books.toArray(),
-      db.readingPlans.toArray(),
-      db.dominoTiles.toArray(),
-      db.dailyThoughtSnapshots.toArray(),
-    ]);
+  const [
+    books,
+    readingPlans,
+    dominoTiles,
+    dailyThoughtSnapshots,
+    puzzles,
+    userMemories,
+  ] = await Promise.all([
+    db.books.toArray(),
+    db.readingPlans.toArray(),
+    db.dominoTiles.toArray(),
+    db.dailyThoughtSnapshots.toArray(),
+    db.puzzles.toArray(),
+    db.userMemories.toArray(),
+  ]);
 
-  const booksMeta = books.map(({ fileBlob: _omit, ...meta }) => meta);
+  const booksMeta = books.map(({ fileBlob: _omit, ...meta }) => ({
+    ...meta,
+    ragStatus: meta.ragStatus === 'ready' ? 'pending' : meta.ragStatus,
+  }));
 
   return {
     schemaVersion: BACKUP_SCHEMA_VERSION,
@@ -25,6 +40,8 @@ export async function exportLocalBackup(
     readingPlans,
     dominoTiles,
     dailyThoughtSnapshots,
+    puzzles,
+    userMemories,
     ...(readingSkills ? { readingSkills } : {}),
   };
 }
@@ -51,14 +68,22 @@ export async function importLocalBackup(
 
   await db.transaction(
     'rw',
-    db.books,
-    db.readingPlans,
-    db.dominoTiles,
-    db.dailyThoughtSnapshots,
+    [
+      db.books,
+      db.bookChunks,
+      db.puzzles,
+      db.userMemories,
+      db.readingPlans,
+      db.dominoTiles,
+      db.dailyThoughtSnapshots,
+    ],
     async () => {
       if (mode === 'replace') {
         await Promise.all([
           db.books.clear(),
+          db.bookChunks.clear(),
+          db.puzzles.clear(),
+          db.userMemories.clear(),
           db.readingPlans.clear(),
           db.dominoTiles.clear(),
           db.dailyThoughtSnapshots.clear(),
@@ -90,6 +115,12 @@ export async function importLocalBackup(
       }
       if (payload.dailyThoughtSnapshots?.length) {
         await db.dailyThoughtSnapshots.bulkPut(payload.dailyThoughtSnapshots);
+      }
+      if (payload.puzzles?.length) {
+        await db.puzzles.bulkPut(payload.puzzles);
+      }
+      if (payload.userMemories?.length) {
+        await db.userMemories.bulkPut(payload.userMemories);
       }
     },
   );

@@ -1,7 +1,8 @@
 export type BookFormat = 'epub' | 'txt';
 export type PlanRevealMode = 'puzzle_image' | 'custom_per_tile';
 export type PlanStatus = 'active' | 'completed';
-export type TileStatus = 'locked' | 'missed' | 'draft' | 'sealed';
+export type TileStatus = 'locked' | 'rest' | 'missed' | 'draft' | 'lit' | 'sealed';
+export type RagStatus = 'pending' | 'indexing' | 'ready' | 'error';
 
 export interface BookChapter {
   id: string;
@@ -21,9 +22,58 @@ export interface BookRecord {
   totalChars: number;
   lastChapterIndex: number;
   readChunkIds: string[];
+  ragStatus?: RagStatus;
+  bookSummary?: string;
   createdAt: number;
   updatedAt: number;
   deletedAt?: number | null;
+}
+
+export interface BookChunk {
+  id: string;
+  bookId: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  paragraphIndex: number;
+  text: string;
+  anchor: string;
+  tokens: string[];
+}
+
+export interface PuzzleCitation {
+  bookId: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  paragraphIndex: number;
+  quote: string;
+  anchor: string;
+  sourceType?: 'book' | 'puzzle';
+}
+
+export interface Puzzle {
+  id: string;
+  bookId: string;
+  bookTitle: string;
+  dateKey: string;
+  chapterIndex: number;
+  topicTitle: string;
+  userAnchorQuote: string;
+  aiSummary: string;
+  insights: string[];
+  citations: PuzzleCitation[];
+  tags: string[];
+  rawChatTurns: ChatTurnSnapshot[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface UserMemory {
+  id: string;
+  category: 'preference' | 'insight' | 'topic';
+  content: string;
+  sourcePuzzleIds: string[];
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface ReadingPlan {
@@ -32,6 +82,8 @@ export interface ReadingPlan {
   gridRows: number;
   gridCols: number;
   totalTiles: number;
+  totalDays?: number;
+  allowRestDays?: boolean;
   revealMode: PlanRevealMode;
   coverImageDataUrl?: string;
   dailyWordThreshold: number;
@@ -52,6 +104,11 @@ export interface DominoTile {
   dateKey: string;
   status: TileStatus;
   completedDimensions: string[];
+  puzzleIds?: string[];
+  readingWords?: number;
+  readingSeconds?: number;
+  dailyDigest?: string;
+  isToppled?: boolean;
   customBgColor?: string;
   customImageDataUrl?: string;
   isFlipped: boolean;
@@ -83,6 +140,8 @@ export interface ChatTurnSnapshot {
   role: 'user' | 'assistant';
   content: string;
   timestamp: number;
+  citations?: PuzzleCitation[];
+  memorySources?: Array<{ puzzleId: string; topicTitle: string; dateKey: string }>;
 }
 
 export interface DailyThoughtSnapshot {
@@ -116,5 +175,7 @@ export interface BackupPayload {
   readingPlans: ReadingPlan[];
   dominoTiles: DominoTile[];
   dailyThoughtSnapshots: DailyThoughtSnapshot[];
+  puzzles?: Puzzle[];
+  userMemories?: UserMemory[];
   readingSkills?: ReadingSkill[];
 }

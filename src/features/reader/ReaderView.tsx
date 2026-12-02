@@ -3,10 +3,12 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  BookMarked,
   Check,
   ChevronLeft,
   Highlighter,
   List,
+  Puzzle as PuzzleIcon,
   Sparkles,
   Square,
   Trash2,
@@ -21,15 +23,21 @@ import {
   getOrCreateTodaySnapshot,
   recordReadingWords,
   removeHighlightFromSnapshot,
+  savePuzzleAndLinkDomino,
 } from '../../db/repository';
-import { requestChatCompletionStream } from '../../services/ai';
+import {
+  distillPuzzleFromChat,
+  requestChatCompletionStream,
+} from '../../services/ai';
+import { indexBookInBackground, routeAndRetrieve } from '../../services/rag';
 import { useAppStore } from '../../store/useAppStore';
 import type {
   BookRecord,
   ChatTurnSnapshot,
   HighlightColor,
+  PuzzleCitation,
 } from '../../types/domino';
-import { createId } from '../../utils/date';
+import { createId, formatDateKey } from '../../utils/date';
 
 interface ReaderViewProps {
   onWordsUpdated: () => Promise<void>;
@@ -139,6 +147,8 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   const [streamingContent, setStreamingContent] = useState('');
   const [chatInput, setChatInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [savingPuzzle, setSavingPuzzle] = useState(false);
+  const [pendingScrollPara, setPendingScrollPara] = useState<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -151,6 +161,12 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       if (target.id !== activeBookId) setActiveBookId(target.id);
       const hls = await getHighlightsByBook(target.id);
       setBookHighlights(hls);
+      if (target.ragStatus !== 'ready' && target.ragStatus !== 'indexing') {
+        void indexBookInBackground(target).then(async () => {
+          const updated = await db.books.get(target.id);
+          if (updated) setBook(updated);
+        });
+      }
     } else {
       setBook(null);
       setBookHighlights([]);
@@ -193,6 +209,15 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     );
   }, [bookHighlights, currentChapter]);
 
+  useEffect(() => {
+    if (pendingScrollPara === null) return;
+    const el = document.getElementById(`para-${pendingScrollPara}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setPendingScrollPara(null);
+    }
+  }, [pendingScrollPara, chapterIndex]);
+
   if (!book) {
     return (
       <div className="panel rounded-2xl p-10 text-center space-y-3">
@@ -232,7 +257,21 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     setInspectedHighlight(null);
     setShowToc(false);
     await loadBookAndTodayChat();
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (pendingScrollPara === null) {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }
+
+  async function jumpToCitation(c: PuzzleCitation) {
+    setShowMobileAI(false);
+    if (c.chapterIndex !== chapterIndex) {
+      setPendingScrollPara(c.paragraphIndex);
+      await navigateChapter(c.chapterIndex);
+    } else {
+      const el = document.getElementById(`para-${c.paragraphIndex}`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    showToast(`已定位到「${c.chapterTitle}」`);
   }
 
   function handleSelection() {
@@ -294,15 +333,35 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     const controller = new AbortController();
     abortRef.current = controller;
 
+    const retrieval = await routeAndRetrieve(book.id, q);
     const chapterExcerpt = (currentChapter?.paragraphs.join('\n') ?? '').slice(
       0,
-      1200,
+      900,
     );
+    const ragBookBlock = retrieval.bookHits
+      .map(
+        (h, i) =>
+          `[原文#${i + 1} · ${h.chapterTitle}] ${h.text.slice(0, 260)}`,
+      )
+      .join('\n');
+    const ragPuzzleBlock = retrieval.puzzleHits
+      .map(
+        (p, i) =>
+          `[过去思考#${i + 1} · ${p.dateKey} · ${p.topicTitle}] ${p.aiSummary}`,
+      )
+      .join('\n');
+    const userMemBlock = retrieval.userMemories
+      .map((m) => `- ${m.content}`)
+      .join('\n');
+
     const systemPrompt = [
       `你正在陪用户精读《${book.title}》，当前位于「${currentChapter?.title ?? '正文'}」。`,
-      '请给出克制、敏锐且有启发性的回答，优先结合用户引用或当前章节语境分析。',
-      chapterExcerpt ? `\n【当前章节参考上下文】\n${chapterExcerpt}` : '',
-    ].join('');
+      '请给出克制、敏锐且有启发性的回答。若引用书中内容请标注「来自原文」，若结合用户过往拼图请标注「来自你过去的想法」，严禁把个人偏好当成书内事实。',
+      ragBookBlock ? `\n【书 RAG 召回原文】\n${ragBookBlock}` : '',
+      ragPuzzleBlock ? `\n【对话记忆 RAG 召回】\n${ragPuzzleBlock}` : '',
+      userMemBlock ? `\n【用户阅读画像（仅作启发参考）】\n${userMemBlock}` : '',
+      chapterExcerpt ? `\n【当前章节片段】\n${chapterExcerpt}` : '',
+    ].join('\n');
 
     let accumulated = '';
     try {
@@ -321,15 +380,30 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         },
       );
 
+      const topQuote = retrieval.bookHits[0]?.text.slice(0, 80);
       const finalText =
         liveReply !== null
           ? liveReply || accumulated || '（模型返回内容为空）'
-          : '（本地体验回复）这段内容的核心张力在于“被动接收”与“主动重构”——可以把刚才的追问写进今日思考卡片，或在「设置备份」填入 API Key 接入真实模型。';
+          : [
+              '（本地 RAG 体验回复）',
+              topQuote
+                ? `已从书内检索到相关原文（${retrieval.bookHits[0].chapterTitle}）：“${topQuote}…”`
+                : '这段内容的核心张力在于“被动接收”与“主动重构”。',
+              retrieval.puzzleHits[0]
+                ? `关联到你过去的思考「${retrieval.puzzleHits[0].topicTitle}」（${retrieval.puzzleHits[0].dateKey}）。`
+                : '对话结束后可点击右上角「存为拼图」沉淀到本书知识拼图墙，或在「设置备份」填入 API Key 接入真实大模型。',
+            ].join('\n\n');
 
       const assistantTurn: ChatTurnSnapshot = {
         role: 'assistant',
         content: finalText,
         timestamp: Date.now(),
+        citations: retrieval.citations.slice(0, 3),
+        memorySources: retrieval.puzzleHits.slice(0, 2).map((p) => ({
+          puzzleId: p.id,
+          topicTitle: p.topicTitle,
+          dateKey: p.dateKey,
+        })),
       };
       setChatHistory((prev) => [...prev, assistantTurn]);
       setStreamingContent('');
@@ -361,6 +435,54 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   function handleFormSubmit(e: React.FormEvent) {
     e.preventDefault();
     void sendAIMessage(chatInput);
+  }
+
+  async function handleSaveAsPuzzle() {
+    if (!book || chatHistory.length === 0 || savingPuzzle) return;
+    setSavingPuzzle(true);
+    try {
+      const recentTurns = chatHistory.slice(-6);
+      const distilled = await distillPuzzleFromChat(
+        aiConfig,
+        book.title,
+        currentChapter?.title ?? '正文',
+        recentTurns,
+      );
+      const collectedCitations: PuzzleCitation[] = [];
+      for (const turn of recentTurns) {
+        if (turn.citations) {
+          for (const c of turn.citations) {
+            if (!collectedCitations.some((x) => x.anchor === c.anchor)) {
+              collectedCitations.push(c);
+            }
+          }
+        }
+      }
+      const firstUserQuote =
+        recentTurns.find((t) => t.role === 'user')?.content.slice(0, 120) ?? '';
+      const now = Date.now();
+      await savePuzzleAndLinkDomino({
+        id: createId('puz'),
+        bookId: book.id,
+        bookTitle: book.title,
+        dateKey: formatDateKey(),
+        chapterIndex,
+        topicTitle: distilled.topicTitle,
+        userAnchorQuote: firstUserQuote,
+        aiSummary: distilled.aiSummary,
+        insights: distilled.insights,
+        citations: collectedCitations,
+        tags: distilled.tags,
+        rawChatTurns: recentTurns,
+        createdAt: now,
+        updatedAt: now,
+      });
+      showToast(`已保存拼图「${distilled.topicTitle}」并同步到今日骨牌`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '保存拼图失败');
+    } finally {
+      setSavingPuzzle(false);
+    }
   }
 
   return (
@@ -596,7 +718,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
               style={{ fontSize: `${fontSize}px` }}
             >
               {currentChapter?.paragraphs.map((p, idx) => (
-                <p key={idx} className="indent-7">
+                <p key={idx} id={`para-${idx}`} className="indent-7">
                   {renderParagraphWithHighlights(
                     p,
                     chapterHighlights,
@@ -662,24 +784,59 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
               <Sparkles className="w-3.5 h-3.5" />
             </span>
             <div className="min-w-0">
-              <h3 className="text-xs font-semibold">AI 思考伙伴</h3>
+              <div className="flex items-center gap-1.5">
+                <h3 className="text-xs font-semibold">AI 思考伙伴</h3>
+                <span
+                  className="text-[10px] px-1.5 py-0.5 rounded font-mono"
+                  style={{
+                    backgroundColor:
+                      book.ragStatus === 'ready'
+                        ? 'var(--sage-soft)'
+                        : 'var(--surface-2)',
+                    color:
+                      book.ragStatus === 'ready'
+                        ? 'var(--sage)'
+                        : 'var(--text-muted)',
+                  }}
+                >
+                  {book.ragStatus === 'ready' ? '书RAG就绪' : '索引中'}
+                </span>
+              </div>
               <p
                 className="text-[11px] truncate"
                 style={{ color: 'var(--text-muted)' }}
               >
                 {aiConfig.apiKey
-                  ? `${aiConfig.model} · 流式直连 · 自动存快照`
-                  : '本地体验模式 · 可在设置填入 API Key'}
+                  ? `${aiConfig.model} · 流式直连`
+                  : '本地 RAG 体验模式'}
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowMobileAI(false)}
-            className="lg:hidden btn-ghost p-1.5 rounded-lg text-xs"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {chatHistory.length > 0 && (
+              <button
+                type="button"
+                disabled={savingPuzzle || sending}
+                onClick={() => void handleSaveAsPuzzle()}
+                className="btn-ghost px-2.5 py-1.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-45"
+                style={{
+                  color: 'var(--accent)',
+                  borderColor: 'var(--accent-border)',
+                }}
+                title="将当前话题提炼保存为一颗拼图（Puzzle）"
+              >
+                <PuzzleIcon className="w-3 h-3" />
+                <span>{savingPuzzle ? '提炼中...' : '存为拼图'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowMobileAI(false)}
+              className="lg:hidden btn-ghost p-1.5 rounded-lg text-xs"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
 
         {activeQuoteForAI && (
@@ -741,7 +898,47 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                         }
                   }
                 >
-                  {turn.content}
+                  <div>{turn.content}</div>
+                  {turn.role === 'assistant' &&
+                    ((turn.citations?.length ?? 0) > 0 ||
+                      (turn.memorySources?.length ?? 0) > 0) && (
+                      <div
+                        className="mt-2.5 pt-2 border-t flex flex-wrap gap-1.5"
+                        style={{ borderColor: 'var(--border)' }}
+                      >
+                        {turn.citations?.map((c) => (
+                          <button
+                            key={c.anchor}
+                            type="button"
+                            onClick={() => void jumpToCitation(c)}
+                            className="px-2 py-0.5 rounded-md text-[10px] inline-flex items-center gap-1 transition hover:opacity-80"
+                            style={{
+                              backgroundColor: 'var(--accent-soft)',
+                              color: 'var(--accent)',
+                              border: '1px solid var(--accent-border)',
+                            }}
+                            title={`跳转原文：${c.quote}`}
+                          >
+                            <BookMarked className="w-2.5 h-2.5" />
+                            <span>来自原文 · {c.chapterTitle.slice(0, 14)}</span>
+                          </button>
+                        ))}
+                        {turn.memorySources?.map((m) => (
+                          <span
+                            key={m.puzzleId}
+                            className="px-2 py-0.5 rounded-md text-[10px] inline-flex items-center gap-1"
+                            style={{
+                              backgroundColor: 'var(--sage-soft)',
+                              color: 'var(--sage)',
+                            }}
+                          >
+                            <span>
+                              来自你过去的想法 · {m.topicTitle.slice(0, 12)}
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
                 </div>
               ))}
               {sending && (
