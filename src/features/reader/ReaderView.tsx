@@ -32,7 +32,12 @@ import {
   requestEmbeddings,
 } from '../../services/ai';
 import { indexBookInBackground, routeAndRetrieve } from '../../services/rag';
-import { useAppStore } from '../../store/useAppStore';
+import { playPageTurnSound } from '../../services/sound';
+import {
+  type PageMode,
+  type PaperTheme,
+  useAppStore,
+} from '../../store/useAppStore';
 import type {
   BookRecord,
   ChatTurnSnapshot,
@@ -56,6 +61,33 @@ const HIGHLIGHT_COLORS: Array<{
   { key: 'sky', label: '雾蓝', swatch: '#789ebe' },
   { key: 'rose', label: '枯玫瑰', swatch: '#c48686' },
 ];
+
+const PAPER_THEMES: Array<{
+  key: PaperTheme;
+  label: string;
+  bg: string;
+  fg: string;
+}> = [
+  { key: 'auto', label: '跟随', bg: 'var(--surface)', fg: 'var(--text)' },
+  { key: 'ink', label: '深墨', bg: '#0D0D0C', fg: '#DEDAD2' },
+  { key: 'parchment', label: '羊皮', bg: '#F4ECD8', fg: '#2B241C' },
+  { key: 'sage', label: '豆沙', bg: '#DCE6DC', fg: '#1F2B22' },
+  { key: 'snow', label: '极简', bg: '#FFFFFF', fg: '#1C1917' },
+];
+
+const PAGE_MODES: Array<{ key: PageMode; label: string }> = [
+  { key: 'curl', label: '拟真' },
+  { key: 'slide', label: '平移' },
+  { key: 'scroll', label: '滚动' },
+];
+
+const LINE_HEIGHTS: Array<{ value: number; label: string }> = [
+  { value: 1.65, label: '紧凑' },
+  { value: 1.9, label: '适中' },
+  { value: 2.2, label: '宽松' },
+];
+
+const PAGE_GAP = 32;
 
 function renderParagraphWithHighlights(
   paragraph: string,
@@ -129,6 +161,15 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     setFontSize,
     fontStyle,
     toggleFontStyle,
+    lineHeight,
+    setLineHeight,
+    pageMode,
+    setPageMode,
+    paperTheme,
+    setPaperTheme,
+    immersiveReader,
+    setImmersiveReader,
+    toggleImmersiveReader,
     aiConfig,
     readingSkills,
     continuationQuote,
@@ -144,6 +185,17 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     useState<BookHighlightEntry | null>(null);
   const [showToc, setShowToc] = useState(false);
   const [showTypography, setShowTypography] = useState(false);
+
+  // Pagination & 3D curl state
+  const [pageIndex, setPageIndex] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [pageWidth, setPageWidth] = useState(0);
+  const [curlAnim, setCurlAnim] = useState<'next' | 'prev' | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const awardedPagesRef = useRef<Set<string>>(new Set());
+  const pendingLastPageRef = useRef(false);
 
   const [activeQuoteForAI, setActiveQuoteForAI] = useState('');
   const [showMobileAI, setShowMobileAI] = useState(false);
@@ -224,6 +276,59 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     }
   }, [pendingScrollPara, chapterIndex]);
 
+  // Measure paginated viewport width via ResizeObserver
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || pageMode === 'scroll') return;
+
+    const updateWidth = () => {
+      const w = el.clientWidth;
+      if (w > 0) setPageWidth(w);
+    };
+    updateWidth();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(updateWidth);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', updateWidth);
+    return () => window.removeEventListener('resize', updateWidth);
+  }, [pageMode, immersiveReader, book?.id]);
+
+  // Recompute totalPages whenever content or typography changes
+  useEffect(() => {
+    if (pageMode === 'scroll' || !trackRef.current || pageWidth <= 0) {
+      setTotalPages(1);
+      setPageIndex(0);
+      return;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      const track = trackRef.current;
+      if (!track || pageWidth <= 0) return;
+      const computed = Math.max(
+        1,
+        Math.round((track.scrollWidth + PAGE_GAP) / (pageWidth + PAGE_GAP)),
+      );
+      setTotalPages(computed);
+      if (pendingLastPageRef.current) {
+        pendingLastPageRef.current = false;
+        setPageIndex(computed - 1);
+      } else {
+        setPageIndex((prev) => Math.min(prev, computed - 1));
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [
+    pageMode,
+    pageWidth,
+    currentChapter?.id,
+    fontSize,
+    fontStyle,
+    lineHeight,
+    chapterHighlights.length,
+  ]);
+
   if (!book) {
     return (
       <div className="panel rounded-2xl p-10 text-center space-y-3">
@@ -262,12 +367,122 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     setSelectedQuote('');
     setInspectedHighlight(null);
     setShowToc(false);
+    setPageIndex(0);
     if (unsavedTurns >= 2) {
       setDismissArchivePrompt(false);
     }
     await loadBookAndTodayChat();
     if (pendingScrollPara === null) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }
+
+  function triggerCurlAnimation(dir: 'next' | 'prev') {
+    if (pageMode !== 'curl') return;
+    setCurlAnim(dir);
+    window.setTimeout(() => {
+      setCurlAnim((cur) => (cur === dir ? null : cur));
+    }, 430);
+  }
+
+  async function awardCurrentPageWords(targetPageIdx: number) {
+    if (!book || !currentChapter || totalPages <= 0) return;
+    if (book.readChunkIds.includes(currentChapter.id)) return;
+    const key = `${currentChapter.id}_${targetPageIdx}`;
+    if (awardedPagesRef.current.has(key)) return;
+    awardedPagesRef.current.add(key);
+
+    const perPageWords = Math.max(
+      10,
+      Math.round(currentChapter.charCount / Math.max(1, totalPages)),
+    );
+    await recordReadingWords(book.id, perPageWords);
+    await onWordsUpdated();
+  }
+
+  async function turnPage(delta: 1 | -1) {
+    if (!book) return;
+    setSelectedQuote('');
+    setInspectedHighlight(null);
+
+    if (delta === 1) {
+      if (pageIndex < totalPages - 1) {
+        const nextPage = pageIndex + 1;
+        setPageIndex(nextPage);
+        triggerCurlAnimation('next');
+        playPageTurnSound();
+        void awardCurrentPageWords(nextPage);
+      } else if (chapterIndex < book.chapters.length - 1) {
+        triggerCurlAnimation('next');
+        playPageTurnSound();
+        await navigateChapter(chapterIndex + 1);
+      } else {
+        showToast('已是全书最后一页');
+      }
+      return;
+    }
+
+    if (pageIndex > 0) {
+      setPageIndex(pageIndex - 1);
+      triggerCurlAnimation('prev');
+      playPageTurnSound();
+    } else if (chapterIndex > 0) {
+      pendingLastPageRef.current = true;
+      triggerCurlAnimation('prev');
+      playPageTurnSound();
+      await navigateChapter(chapterIndex - 1);
+    } else {
+      showToast('已是全书第一页');
+    }
+  }
+
+  function handleArticleClick(e: React.MouseEvent<HTMLElement>) {
+    const sel = window.getSelection()?.toString().trim() ?? '';
+    if (sel.length >= 2) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, mark, a, input, select')) return;
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+
+    if (pageMode === 'scroll') {
+      if (relX >= 0.25 && relX <= 0.75) {
+        toggleImmersiveReader();
+      }
+      return;
+    }
+
+    if (relX < 0.28) {
+      void turnPage(-1);
+    } else if (relX > 0.72) {
+      void turnPage(1);
+    } else {
+      toggleImmersiveReader();
+    }
+  }
+
+  function handleTouchStart(e: React.TouchEvent<HTMLElement>) {
+    const touch = e.touches[0];
+    if (!touch) return;
+    touchStartRef.current = { x: touch.clientX, y: touch.clientY };
+  }
+
+  function handleTouchEnd(e: React.TouchEvent<HTMLElement>) {
+    handleSelection();
+    if (pageMode === 'scroll' || !touchStartRef.current) return;
+    const sel = window.getSelection()?.toString().trim() ?? '';
+    if (sel.length >= 2) {
+      touchStartRef.current = null;
+      return;
+    }
+    const touch = e.changedTouches[0];
+    if (!touch) return;
+    const dx = touch.clientX - touchStartRef.current.x;
+    const dy = touch.clientY - touchStartRef.current.y;
+    touchStartRef.current = null;
+
+    if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+      void turnPage(dx < 0 ? 1 : -1);
     }
   }
 
@@ -505,8 +720,9 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_368px] gap-5 items-start">
       <div className="space-y-3.5 min-w-0">
-        {/* Toolbar */}
-        <div className="panel rounded-2xl px-3.5 py-2.5 space-y-2">
+        {/* Toolbar (hidden in immersive mode until center tap) */}
+        {!immersiveReader && (
+        <div className="panel rounded-2xl px-3.5 py-2.5 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <button
@@ -537,12 +753,11 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 </span>
               </button>
 
-              {/* Mobile Typography Toggle */}
               <button
                 type="button"
-                aria-label="排版设置"
+                aria-label="排版与翻页设置"
                 onClick={() => setShowTypography((v) => !v)}
-                className="sm:hidden btn-ghost p-2 min-h-[38px] min-w-[38px] rounded-lg inline-flex items-center justify-center"
+                className="btn-ghost px-2.5 py-1.5 min-h-[38px] rounded-lg text-xs inline-flex items-center gap-1"
                 style={
                   showTypography
                     ? {
@@ -553,44 +768,8 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 }
               >
                 <Type className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">排版</span>
               </button>
-
-              {/* Tablet / Desktop Inline Typography Controls */}
-              <div className="hidden sm:flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={toggleFontStyle}
-                  className="btn-ghost px-2.5 py-1.5 min-h-[38px] rounded-lg text-xs"
-                >
-                  {fontStyle === 'serif' ? '宋体' : '黑体'}
-                </button>
-                <div
-                  className="inline-flex rounded-lg overflow-hidden border"
-                  style={{ borderColor: 'var(--border)' }}
-                >
-                  <button
-                    type="button"
-                    aria-label="减小字号"
-                    onClick={() => setFontSize(fontSize - 1)}
-                    className="px-2.5 py-1.5 min-h-[38px] text-xs hover:opacity-80"
-                    style={{ backgroundColor: 'var(--surface-2)' }}
-                  >
-                    A-
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="增大字号"
-                    onClick={() => setFontSize(fontSize + 1)}
-                    className="px-2.5 py-1.5 min-h-[38px] text-xs border-l hover:opacity-80"
-                    style={{
-                      backgroundColor: 'var(--surface-2)',
-                      borderColor: 'var(--border)',
-                    }}
-                  >
-                    A+
-                  </button>
-                </div>
-              </div>
 
               <button
                 type="button"
@@ -603,51 +782,153 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
             </div>
           </div>
 
-          {/* Mobile Expandable Typography Bar */}
+          {/* WeRead / Apple Books Style Typography, Paper & Page Mode Panel */}
           {showTypography && (
             <div
-              className="sm:hidden pt-2 border-t flex items-center justify-between gap-2"
+              className="pt-2.5 border-t space-y-3 text-xs"
               style={{ borderColor: 'var(--border)' }}
             >
-              <button
-                type="button"
-                onClick={toggleFontStyle}
-                className="btn-ghost px-3 py-1.5 min-h-[38px] rounded-lg text-xs"
-              >
-                字体：{fontStyle === 'serif' ? '宋体（衬线）' : '黑体（无衬线）'}
-              </button>
-              <div
-                className="inline-flex items-center rounded-lg overflow-hidden border"
-                style={{ borderColor: 'var(--border)' }}
-              >
-                <button
-                  type="button"
-                  aria-label="减小字号"
-                  onClick={() => setFontSize(fontSize - 1)}
-                  className="px-3 py-1.5 min-h-[38px] text-xs"
-                  style={{ backgroundColor: 'var(--surface-2)' }}
-                >
-                  A-
-                </button>
-                <span className="px-2.5 text-xs font-mono tabular-nums">
-                  {fontSize}
-                </span>
-                <button
-                  type="button"
-                  aria-label="增大字号"
-                  onClick={() => setFontSize(fontSize + 1)}
-                  className="px-3 py-1.5 min-h-[38px] text-xs border-l"
+              {/* Paper Theme Swatches */}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span style={{ color: 'var(--text-muted)' }}>纸张底色</span>
+                <div className="flex items-center gap-2">
+                  {PAPER_THEMES.map((pt) => (
+                    <button
+                      key={pt.key}
+                      type="button"
+                      onClick={() => setPaperTheme(pt.key)}
+                      className="px-2.5 py-1 rounded-full text-[11px] border transition"
+                      style={{
+                        backgroundColor: pt.bg,
+                        color: pt.fg,
+                        borderColor:
+                          paperTheme === pt.key
+                            ? 'var(--accent)'
+                            : 'var(--border-strong)',
+                        boxShadow:
+                          paperTheme === pt.key
+                            ? '0 0 0 1px var(--accent)'
+                            : 'none',
+                      }}
+                    >
+                      {pt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Page Turn Mode */}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span style={{ color: 'var(--text-muted)' }}>翻页方式</span>
+                <div
+                  className="inline-flex rounded-lg p-0.5 border"
                   style={{
                     backgroundColor: 'var(--surface-2)',
                     borderColor: 'var(--border)',
                   }}
                 >
-                  A+
-                </button>
+                  {PAGE_MODES.map((m) => (
+                    <button
+                      key={m.key}
+                      type="button"
+                      onClick={() => setPageMode(m.key)}
+                      className="px-3 py-1 rounded-md text-[11px] transition"
+                      style={
+                        pageMode === m.key
+                          ? {
+                              backgroundColor: 'var(--surface)',
+                              color: 'var(--accent)',
+                              fontWeight: 600,
+                            }
+                          : { color: 'var(--text-muted)' }
+                      }
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Font, Size & Line Height */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={toggleFontStyle}
+                    className="btn-ghost px-2.5 py-1.5 rounded-lg text-xs"
+                  >
+                    {fontStyle === 'serif' ? '宋体' : '黑体'}
+                  </button>
+                  <div
+                    className="inline-flex items-center rounded-lg overflow-hidden border"
+                    style={{ borderColor: 'var(--border)' }}
+                  >
+                    <button
+                      type="button"
+                      aria-label="减小字号"
+                      onClick={() => setFontSize(fontSize - 1)}
+                      className="px-2.5 py-1.5 text-xs"
+                      style={{ backgroundColor: 'var(--surface-2)' }}
+                    >
+                      A-
+                    </button>
+                    <span className="px-2 text-[11px] font-mono tabular-nums">
+                      {fontSize}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="增大字号"
+                      onClick={() => setFontSize(fontSize + 1)}
+                      className="px-2.5 py-1.5 text-xs border-l"
+                      style={{
+                        backgroundColor: 'var(--surface-2)',
+                        borderColor: 'var(--border)',
+                      }}
+                    >
+                      A+
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1">
+                  {LINE_HEIGHTS.map((lh) => (
+                    <button
+                      key={lh.value}
+                      type="button"
+                      onClick={() => setLineHeight(lh.value)}
+                      className="px-2 py-1 rounded-lg text-[11px] border"
+                      style={
+                        lineHeight === lh.value
+                          ? {
+                              backgroundColor: 'var(--accent-soft)',
+                              borderColor: 'var(--accent-border)',
+                              color: 'var(--accent)',
+                            }
+                          : {
+                              backgroundColor: 'var(--surface-2)',
+                              borderColor: 'var(--border)',
+                            }
+                      }
+                    >
+                      {lh.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowTypography(false);
+                      setImmersiveReader(true);
+                    }}
+                    className="btn-ghost px-2.5 py-1 rounded-lg text-[11px]"
+                  >
+                    沉浸
+                  </button>
+                </div>
               </div>
             </div>
           )}
         </div>
+        )}
 
         {/* Selection Bar (Bottom thumb-zone on mobile, sticky top on tablet+) */}
         {selectedQuote && (
@@ -771,11 +1052,24 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           </div>
         )}
 
-        {/* Reading Article */}
+        {/* Reading Article (Paginated Curl/Slide or Scroll Mode) */}
         <article
           onMouseUp={handleSelection}
-          onTouchEnd={handleSelection}
-          className="panel rounded-2xl overflow-hidden"
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
+          onClick={handleArticleClick}
+          className={`panel rounded-2xl overflow-hidden relative select-text ${
+            paperTheme !== 'auto' ? `paper-${paperTheme}` : ''
+          }`}
+          style={
+            paperTheme !== 'auto'
+              ? {
+                  backgroundColor: 'var(--paper-bg)',
+                  color: 'var(--paper-fg)',
+                  borderColor: 'var(--paper-border)',
+                }
+              : undefined
+          }
         >
           <div className="h-[2px] w-full" style={{ backgroundColor: 'var(--surface-2)' }}>
             <div
@@ -784,69 +1078,188 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
             />
           </div>
 
-          <div className="px-6 py-7 sm:px-10 sm:py-9 max-w-[66ch] mx-auto space-y-6">
-            <div
-              className="pb-4 border-b flex items-baseline justify-between gap-3"
-              style={{ borderColor: 'var(--border)' }}
-            >
-              <h2 className="text-lg sm:text-xl font-semibold tracking-tight leading-snug">
-                {currentChapter?.title}
-              </h2>
-              <span
-                className="text-[11px] font-mono shrink-0"
-                style={{ color: 'var(--text-muted)' }}
+          {pageMode === 'scroll' ? (
+            <div className="px-6 py-7 sm:px-10 sm:py-9 max-w-[66ch] mx-auto space-y-6">
+              <div
+                className="pb-4 border-b flex items-baseline justify-between gap-3"
+                style={{
+                  borderColor:
+                    paperTheme !== 'auto' ? 'var(--paper-border)' : 'var(--border)',
+                }}
               >
-                本节 {currentChapter?.charCount ?? 0} 字
-              </span>
-            </div>
+                <h2 className="text-lg sm:text-xl font-semibold tracking-tight leading-snug">
+                  {currentChapter?.title}
+                </h2>
+                <span
+                  className="text-[11px] font-mono shrink-0"
+                  style={{
+                    color:
+                      paperTheme !== 'auto' ? 'var(--paper-muted)' : 'var(--text-muted)',
+                  }}
+                >
+                  本节 {currentChapter?.charCount ?? 0} 字
+                </span>
+              </div>
 
-            <div
-              className={`reading-body space-y-5 leading-[1.95] ${
-                fontStyle === 'serif' ? 'font-serif-reading' : ''
-              }`}
-              style={{ fontSize: `${fontSize}px` }}
-            >
-              {currentChapter?.paragraphs.map((p, idx) => (
-                <p key={idx} id={`para-${idx}`} className="indent-7">
-                  {renderParagraphWithHighlights(
-                    p,
-                    chapterHighlights,
-                    setInspectedHighlight,
-                  )}
-                </p>
-              ))}
-            </div>
+              <div
+                className={`reading-body space-y-5 ${
+                  fontStyle === 'serif' ? 'font-serif-reading' : ''
+                }`}
+                style={{
+                  fontSize: `${fontSize}px`,
+                  lineHeight,
+                  color: paperTheme !== 'auto' ? 'var(--paper-fg)' : undefined,
+                }}
+              >
+                {currentChapter?.paragraphs.map((p, idx) => (
+                  <p key={idx} id={`para-${idx}`} className="indent-7">
+                    {renderParagraphWithHighlights(
+                      p,
+                      chapterHighlights,
+                      setInspectedHighlight,
+                    )}
+                  </p>
+                ))}
+              </div>
 
-            <div
-              className="pt-6 border-t flex items-center justify-between gap-2"
-              style={{ borderColor: 'var(--border)' }}
-            >
-              <button
-                type="button"
-                disabled={chapterIndex === 0}
-                onClick={() => void navigateChapter(chapterIndex - 1)}
-                className="btn-ghost px-3.5 py-2 rounded-xl text-xs inline-flex items-center gap-1 disabled:opacity-35"
+              <div
+                className="pt-6 border-t flex items-center justify-between gap-2"
+                style={{
+                  borderColor:
+                    paperTheme !== 'auto' ? 'var(--paper-border)' : 'var(--border)',
+                }}
               >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>上一节</span>
-              </button>
-              <span
-                className="text-xs font-mono"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                {chapterIndex + 1} / {book.chapters.length}
-              </span>
-              <button
-                type="button"
-                disabled={chapterIndex >= book.chapters.length - 1}
-                onClick={() => void navigateChapter(chapterIndex + 1)}
-                className="btn-primary px-4 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-35"
-              >
-                <span>读完本节 · 下一节</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
+                <button
+                  type="button"
+                  disabled={chapterIndex === 0}
+                  onClick={() => void navigateChapter(chapterIndex - 1)}
+                  className="btn-ghost px-3.5 py-2 rounded-xl text-xs inline-flex items-center gap-1 disabled:opacity-35"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>上一节</span>
+                </button>
+                <span
+                  className="text-xs font-mono tabular-nums"
+                  style={{
+                    color:
+                      paperTheme !== 'auto' ? 'var(--paper-muted)' : 'var(--text-muted)',
+                  }}
+                >
+                  {chapterIndex + 1} / {book.chapters.length}
+                </span>
+                <button
+                  type="button"
+                  disabled={chapterIndex >= book.chapters.length - 1}
+                  onClick={() => void navigateChapter(chapterIndex + 1)}
+                  className="btn-primary px-4 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-35"
+                >
+                  <span>读完本节 · 下一节</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="flex flex-col relative">
+              {/* Paginated Reading Viewport */}
+              <div
+                className={`px-5 sm:px-9 pt-5 pb-3 overflow-hidden relative ${
+                  immersiveReader
+                    ? 'h-[calc(100dvh-76px)]'
+                    : 'h-[calc(100dvh-276px)] min-h-[340px] lg:h-[calc(100dvh-268px)]'
+                }`}
+              >
+                <div ref={viewportRef} className="w-full h-full overflow-hidden">
+                  <div
+                    ref={trackRef}
+                    className={`reading-body h-full ${
+                      fontStyle === 'serif' ? 'font-serif-reading' : ''
+                    } transition-transform duration-300 ease-out`}
+                    style={{
+                      fontSize: `${fontSize}px`,
+                      lineHeight,
+                      color: paperTheme !== 'auto' ? 'var(--paper-fg)' : undefined,
+                      columnWidth: pageWidth > 0 ? `${pageWidth}px` : undefined,
+                      columnGap: `${PAGE_GAP}px`,
+                      columnFill: 'auto',
+                      transform: `translateX(-${pageIndex * (pageWidth + PAGE_GAP)}px)`,
+                    }}
+                  >
+                    <h2
+                      className="text-lg sm:text-xl font-semibold tracking-tight leading-snug mb-4 pb-2 border-b"
+                      style={{
+                        borderColor:
+                          paperTheme !== 'auto'
+                            ? 'var(--paper-border)'
+                            : 'var(--border)',
+                      }}
+                    >
+                      {currentChapter?.title}
+                    </h2>
+                    {currentChapter?.paragraphs.map((p, idx) => (
+                      <p key={idx} id={`para-${idx}`} className="indent-7 mb-4">
+                        {renderParagraphWithHighlights(
+                          p,
+                          chapterHighlights,
+                          setInspectedHighlight,
+                        )}
+                      </p>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 3D Realistic Page Curl Overlay */}
+                {pageMode === 'curl' && curlAnim && (
+                  <div
+                    className={`pointer-events-none absolute inset-0 z-10 ${
+                      curlAnim === 'next' ? 'page-curl-next' : 'page-curl-prev'
+                    }`}
+                    style={{
+                      background:
+                        paperTheme !== 'auto'
+                          ? 'linear-gradient(90deg, rgba(0,0,0,0.08) 0%, var(--paper-bg) 14%, var(--paper-bg) 88%, rgba(0,0,0,0.06) 100%)'
+                          : 'linear-gradient(90deg, rgba(0,0,0,0.18) 0%, var(--surface) 14%, var(--surface) 88%, rgba(0,0,0,0.12) 100%)',
+                    }}
+                  />
+                )}
+              </div>
+
+              {/* WeRead / Apple Books Footer Progress Bar */}
+              <div
+                className="px-5 sm:px-9 py-2.5 border-t flex items-center justify-between gap-2 text-[11px]"
+                style={{
+                  borderColor:
+                    paperTheme !== 'auto' ? 'var(--paper-border)' : 'var(--border)',
+                  color:
+                    paperTheme !== 'auto' ? 'var(--paper-muted)' : 'var(--text-muted)',
+                }}
+              >
+                <span className="truncate max-w-[45%]">
+                  {currentChapter?.title}
+                </span>
+                <div className="flex items-center gap-2 shrink-0 tabular-nums font-mono">
+                  <button
+                    type="button"
+                    aria-label="上一页"
+                    onClick={() => void turnPage(-1)}
+                    className="p-1 rounded hover:opacity-80"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <span>
+                    第 {pageIndex + 1}/{totalPages} 页 · {progressPct}%
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="下一页"
+                    onClick={() => void turnPage(1)}
+                    className="p-1 rounded hover:opacity-80"
+                  >
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </article>
       </div>
 
