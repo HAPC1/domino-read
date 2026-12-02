@@ -98,8 +98,25 @@ export async function searchPuzzles(
   return ranked.map((r) => r.item);
 }
 
-export async function getUserMemories(): Promise<UserMemory[]> {
-  return db.userMemories.orderBy('updatedAt').reverse().limit(8).toArray();
+export async function searchUserMemories(
+  query: string,
+  topK = 4,
+): Promise<UserMemory[]> {
+  const all = await db.userMemories.orderBy('updatedAt').reverse().toArray();
+  if (all.length === 0) return [];
+
+  // Always keep up to 2 explicit reading/reply preferences as stable persona anchors
+  const preferences = all.filter((m) => m.category === 'preference').slice(0, 2);
+  const pool = all.filter((m) => !preferences.some((p) => p.id === m.id));
+
+  const ranked = rankByBM25(
+    query,
+    pool,
+    (m) => tokenizeText(`${m.category} ${m.content}`),
+    Math.max(1, topK - preferences.length),
+  ).map((r) => r.item);
+
+  return [...preferences, ...ranked];
 }
 
 export interface RetrievalContext {
@@ -116,7 +133,7 @@ export async function routeAndRetrieve(
   const [bookHits, puzzleHits, userMemories] = await Promise.all([
     searchBookChunks(bookId, query, 4),
     searchPuzzles(query, 3),
-    getUserMemories(),
+    searchUserMemories(query, 5),
   ]);
 
   const citations: PuzzleCitation[] = bookHits.map((chunk) => ({
