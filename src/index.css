@@ -63,6 +63,47 @@ body {
   color: var(--text);
   font-family: 'Inter', 'Noto Sans SC', system-ui, -apple-system, sans-serif;
   transition: background-color 0.25s ease, color 0.25s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button,
+a,
+select,
+input,
+textarea,
+label {
+  touch-action: manipulation;
+}
+
+button:focus-visible,
+a:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.domino-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--domino-cols-mobile, 4), minmax(0, 1fr));
+}
+
+@media (min-width: 640px) {
+  .domino-grid {
+    grid-template-columns: repeat(var(--domino-cols-desktop, 7), minmax(0, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 .font-serif-reading {

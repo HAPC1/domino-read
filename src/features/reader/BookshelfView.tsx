@@ -72,24 +72,32 @@ export function BookshelfView() {
         </label>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-        {books.map((book) => {
-          const pct = Math.min(
-            100,
-            Math.round(
-              (book.readChunkIds.length / Math.max(1, book.chapters.length)) * 100,
-            ),
-          );
-          return (
-            <button
-              key={book.id}
-              type="button"
-              onClick={() => {
-                setActiveBookId(book.id);
-                setTab('reader');
-              }}
-              className="panel rounded-2xl p-5 text-left space-y-4 transition hover:-translate-y-0.5 relative overflow-hidden"
-            >
+      {books.length === 0 ? (
+        <div className="panel rounded-2xl p-10 text-center space-y-3">
+          <p className="text-sm font-medium">书架还是空的</p>
+          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+            点击右上角「导入 EPUB / TXT」添加电子书，或在「设置」中恢复内置示例书。
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {books.map((book) => {
+            const pct = Math.min(
+              100,
+              Math.round(
+                (book.readChunkIds.length / Math.max(1, book.chapters.length)) * 100,
+              ),
+            );
+            return (
+              <button
+                key={book.id}
+                type="button"
+                onClick={() => {
+                  setActiveBookId(book.id);
+                  setTab('reader');
+                }}
+                className="panel rounded-2xl p-5 text-left space-y-4 transition hover:-translate-y-0.5 active:scale-[0.99] relative overflow-hidden"
+              >
               <div
                 className="absolute left-0 top-0 bottom-0 w-1"
                 style={{ backgroundColor: 'var(--accent-border)' }}
@@ -136,10 +144,11 @@ export function BookshelfView() {
                   />
                 </div>
               </div>
-            </button>
-          );
-        })}
-      </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }

@@ -50,8 +50,8 @@ export default function App() {
     { key: 'bookshelf', label: '书架', icon: Library },
     { key: 'reader', label: '阅读', icon: BookOpen },
     { key: 'domino', label: '多米诺', icon: Grid2x2 },
-    { key: 'cards', label: '思考胶囊', icon: Layers },
-    { key: 'settings', label: '设置备份', icon: SlidersHorizontal },
+    { key: 'cards', label: '胶囊', icon: Layers },
+    { key: 'settings', label: '设置', icon: SlidersHorizontal },
   ];
 
   return (
@@ -91,26 +91,30 @@ export default function App() {
 
           <div className="flex items-center gap-2 shrink-0">
             <div
-              className="hidden sm:flex items-center gap-2 px-3 py-1 rounded-full text-xs border"
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] sm:text-xs border tabular-nums"
               style={{
                 backgroundColor: 'var(--surface)',
                 borderColor: 'var(--border)',
               }}
             >
               <span
-                className="w-1.5 h-1.5 rounded-full"
+                className="w-1.5 h-1.5 rounded-full shrink-0"
                 style={{ backgroundColor: 'var(--accent)' }}
               />
-              <span style={{ color: 'var(--text-muted)' }}>今日</span>
+              <span className="hidden sm:inline" style={{ color: 'var(--text-muted)' }}>
+                今日
+              </span>
               <span className="font-mono font-medium">
-                {todayWords} / {aiConfig.dailyGoal || 1500} 字
+                {todayWords} / {aiConfig.dailyGoal || 1500}
+                <span className="hidden sm:inline"> 字</span>
               </span>
             </div>
 
             <button
               type="button"
               onClick={toggleDarkMode}
-              className="btn-ghost px-2.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5"
+              aria-label={darkMode ? '切换为浅色模式' : '切换为暗黑模式'}
+              className="btn-ghost px-2.5 py-1.5 min-h-[36px] rounded-lg text-xs inline-flex items-center gap-1.5"
             >
               {darkMode ? (
                 <>
@@ -159,15 +163,16 @@ export default function App() {
               <button
                 key={item.key}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => setTab(item.key)}
-                className="py-2 px-3 rounded-xl text-[11px] flex flex-col items-center gap-1 transition"
+                className="min-h-[48px] py-1.5 px-2 rounded-xl text-[11px] flex flex-col items-center justify-center gap-1 transition active:scale-95 whitespace-nowrap"
                 style={{
                   color: active ? 'var(--accent)' : 'var(--text-muted)',
                   backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
                   fontWeight: active ? 600 : 400,
                 }}
               >
-                <Icon className="w-4 h-4" />
+                <Icon className="w-4 h-4 shrink-0" />
                 <span>{item.label}</span>
               </button>
             );

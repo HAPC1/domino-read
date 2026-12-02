@@ -12,6 +12,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Type,
   X,
 } from 'lucide-react';
 import { db } from '../../db/schema';
@@ -142,6 +143,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   const [inspectedHighlight, setInspectedHighlight] =
     useState<BookHighlightEntry | null>(null);
   const [showToc, setShowToc] = useState(false);
+  const [showTypography, setShowTypography] = useState(false);
 
   const [activeQuoteForAI, setActiveQuoteForAI] = useState('');
   const [showMobileAI, setShowMobileAI] = useState(false);
@@ -504,81 +506,153 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_368px] gap-5 items-start">
       <div className="space-y-3.5 min-w-0">
         {/* Toolbar */}
-        <div className="panel rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <button
-              type="button"
-              onClick={() => setTab('bookshelf')}
-              className="btn-ghost px-2.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1 shrink-0"
-            >
-              <ChevronLeft className="w-3.5 h-3.5" />
-              <span>书架</span>
-            </button>
-            <span
-              className="text-xs font-medium truncate"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              {book.title}
-            </span>
+        <div className="panel rounded-2xl px-3.5 py-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => setTab('bookshelf')}
+                className="btn-ghost px-2.5 py-1.5 min-h-[38px] rounded-lg text-xs inline-flex items-center gap-1 shrink-0"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>书架</span>
+              </button>
+              <span
+                className="text-xs font-medium truncate"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {book.title}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowToc(true)}
+                className="btn-ghost px-2.5 py-1.5 min-h-[38px] rounded-lg text-xs inline-flex items-center gap-1"
+              >
+                <List className="w-3.5 h-3.5" />
+                <span className="tabular-nums">
+                  {chapterIndex + 1}/{book.chapters.length}
+                </span>
+              </button>
+
+              {/* Mobile Typography Toggle */}
+              <button
+                type="button"
+                aria-label="排版设置"
+                onClick={() => setShowTypography((v) => !v)}
+                className="sm:hidden btn-ghost p-2 min-h-[38px] min-w-[38px] rounded-lg inline-flex items-center justify-center"
+                style={
+                  showTypography
+                    ? {
+                        color: 'var(--accent)',
+                        borderColor: 'var(--accent-border)',
+                      }
+                    : undefined
+                }
+              >
+                <Type className="w-3.5 h-3.5" />
+              </button>
+
+              {/* Tablet / Desktop Inline Typography Controls */}
+              <div className="hidden sm:flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={toggleFontStyle}
+                  className="btn-ghost px-2.5 py-1.5 min-h-[38px] rounded-lg text-xs"
+                >
+                  {fontStyle === 'serif' ? '宋体' : '黑体'}
+                </button>
+                <div
+                  className="inline-flex rounded-lg overflow-hidden border"
+                  style={{ borderColor: 'var(--border)' }}
+                >
+                  <button
+                    type="button"
+                    aria-label="减小字号"
+                    onClick={() => setFontSize(fontSize - 1)}
+                    className="px-2.5 py-1.5 min-h-[38px] text-xs hover:opacity-80"
+                    style={{ backgroundColor: 'var(--surface-2)' }}
+                  >
+                    A-
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="增大字号"
+                    onClick={() => setFontSize(fontSize + 1)}
+                    className="px-2.5 py-1.5 min-h-[38px] text-xs border-l hover:opacity-80"
+                    style={{
+                      backgroundColor: 'var(--surface-2)',
+                      borderColor: 'var(--border)',
+                    }}
+                  >
+                    A+
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowMobileAI(true)}
+                className="lg:hidden btn-primary px-2.5 py-1.5 min-h-[38px] rounded-lg text-xs font-medium inline-flex items-center gap-1"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>AI</span>
+              </button>
+            </div>
           </div>
 
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <button
-              type="button"
-              onClick={() => setShowToc(true)}
-              className="btn-ghost px-2.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5"
-            >
-              <List className="w-3.5 h-3.5" />
-              <span>
-                目录 ({chapterIndex + 1}/{book.chapters.length})
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={toggleFontStyle}
-              className="btn-ghost px-2.5 py-1.5 rounded-lg text-xs"
-            >
-              {fontStyle === 'serif' ? '宋体' : '黑体'}
-            </button>
+          {/* Mobile Expandable Typography Bar */}
+          {showTypography && (
             <div
-              className="inline-flex rounded-lg overflow-hidden border"
+              className="sm:hidden pt-2 border-t flex items-center justify-between gap-2"
               style={{ borderColor: 'var(--border)' }}
             >
               <button
                 type="button"
-                onClick={() => setFontSize(fontSize - 1)}
-                className="px-2 py-1.5 text-xs hover:opacity-80"
-                style={{ backgroundColor: 'var(--surface-2)' }}
+                onClick={toggleFontStyle}
+                className="btn-ghost px-3 py-1.5 min-h-[38px] rounded-lg text-xs"
               >
-                A-
+                字体：{fontStyle === 'serif' ? '宋体（衬线）' : '黑体（无衬线）'}
               </button>
-              <button
-                type="button"
-                onClick={() => setFontSize(fontSize + 1)}
-                className="px-2 py-1.5 text-xs border-l hover:opacity-80"
-                style={{
-                  backgroundColor: 'var(--surface-2)',
-                  borderColor: 'var(--border)',
-                }}
+              <div
+                className="inline-flex items-center rounded-lg overflow-hidden border"
+                style={{ borderColor: 'var(--border)' }}
               >
-                A+
-              </button>
+                <button
+                  type="button"
+                  aria-label="减小字号"
+                  onClick={() => setFontSize(fontSize - 1)}
+                  className="px-3 py-1.5 min-h-[38px] text-xs"
+                  style={{ backgroundColor: 'var(--surface-2)' }}
+                >
+                  A-
+                </button>
+                <span className="px-2.5 text-xs font-mono tabular-nums">
+                  {fontSize}
+                </span>
+                <button
+                  type="button"
+                  aria-label="增大字号"
+                  onClick={() => setFontSize(fontSize + 1)}
+                  className="px-3 py-1.5 min-h-[38px] text-xs border-l"
+                  style={{
+                    backgroundColor: 'var(--surface-2)',
+                    borderColor: 'var(--border)',
+                  }}
+                >
+                  A+
+                </button>
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowMobileAI(true)}
-              className="lg:hidden btn-primary px-2.5 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>AI</span>
-            </button>
-          </div>
+          )}
         </div>
 
-        {/* Selection Bar */}
+        {/* Selection Bar (Bottom thumb-zone on mobile, sticky top on tablet+) */}
         {selectedQuote && (
           <div
-            className="sticky top-16 z-20 panel rounded-xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+            className="fixed bottom-[78px] inset-x-3 z-30 sm:sticky sm:top-16 sm:bottom-auto sm:inset-x-auto panel rounded-xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
             style={{ borderColor: 'var(--accent-border)' }}
           >
             <p
@@ -653,7 +727,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         {/* Inspected Inline Highlight Action Bar */}
         {inspectedHighlight && !selectedQuote && (
           <div
-            className="sticky top-16 z-20 panel rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2.5"
+            className="fixed bottom-[78px] inset-x-3 z-30 sm:sticky sm:top-16 sm:bottom-auto sm:inset-x-auto panel rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2.5"
             style={{ borderColor: 'var(--accent-border)' }}
           >
             <p
@@ -776,14 +850,28 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         </article>
       </div>
 
-      {/* AI Panel */}
-      <aside
-        className={`${
+      {/* AI Panel (Bottom Sheet with Backdrop on Mobile, Sticky Split-Pane on Tablet+) */}
+      <div
+        className={
           showMobileAI
-            ? 'fixed inset-x-3 bottom-20 z-30 flex'
-            : 'hidden lg:flex'
-        } flex-col panel rounded-2xl overflow-hidden lg:sticky lg:top-20 h-[76vh]`}
+            ? 'fixed inset-0 z-40 bg-black/65 backdrop-blur-xs flex items-end lg:static lg:inset-auto lg:bg-transparent lg:backdrop-blur-none lg:block'
+            : 'hidden lg:block'
+        }
+        onClick={() => {
+          if (showMobileAI) setShowMobileAI(false);
+        }}
       >
+        <aside
+          onClick={(e) => e.stopPropagation()}
+          className="flex flex-col panel w-full rounded-t-2xl lg:rounded-2xl overflow-hidden lg:sticky lg:top-20 h-[84dvh] lg:h-[76vh]"
+          style={{ paddingBottom: 'var(--safe-bottom)' }}
+        >
+          <div className="lg:hidden flex justify-center pt-2 pb-0.5 shrink-0">
+            <span
+              className="w-9 h-1 rounded-full"
+              style={{ backgroundColor: 'var(--border-strong)' }}
+            />
+          </div>
         <div
           className="px-4 py-3.5 border-b flex items-center justify-between gap-2"
           style={{ borderColor: 'var(--border)' }}
@@ -1055,7 +1143,8 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
             </button>
           )}
         </form>
-      </aside>
+        </aside>
+      </div>
 
       {/* TOC Drawer */}
       {showToc && (

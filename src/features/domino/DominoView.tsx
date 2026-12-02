@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react';
 import { useCallback, useEffect, useState } from 'react';
 import {
   BookOpen,
@@ -395,12 +396,15 @@ export function DominoView() {
             </div>
           </div>
 
-          {/* Grid Wall */}
+          {/* Grid Wall (4 cols max on mobile for >=44px touch targets, 7 cols on tablet+) */}
           <div
-            className="grid gap-2 sm:gap-2.5"
-            style={{
-              gridTemplateColumns: `repeat(${Math.min(7, activePlan.gridCols)}, minmax(0, 1fr))`,
-            }}
+            className="domino-grid gap-2.5 sm:gap-3"
+            style={
+              {
+                '--domino-cols-mobile': Math.min(4, activePlan.gridCols),
+                '--domino-cols-desktop': Math.min(7, activePlan.gridCols),
+              } as CSSProperties
+            }
           >
             {tiles.map((tile) => (
               <DominoCard
