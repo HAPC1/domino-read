@@ -7,8 +7,10 @@ import {
   Check,
   ChevronLeft,
   Highlighter,
+  Image as ImageIcon,
   List,
   Puzzle as PuzzleIcon,
+  Search,
   Sparkles,
   Square,
   Trash2,
@@ -45,6 +47,7 @@ import type {
   PuzzleCitation,
 } from '../../types/domino';
 import { createId, formatDateKey } from '../../utils/date';
+import { exportQuoteSharePoster } from '../../utils/poster';
 import { tokenizeText } from '../../utils/tokenizer';
 
 interface ReaderViewProps {
@@ -185,6 +188,8 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     useState<BookHighlightEntry | null>(null);
   const [showToc, setShowToc] = useState(false);
   const [showTypography, setShowTypography] = useState(false);
+  const [showBookSearch, setShowBookSearch] = useState(false);
+  const [bookSearchQuery, setBookSearchQuery] = useState('');
 
   // Pagination & 3D curl state
   const [pageIndex, setPageIndex] = useState(0);
@@ -266,6 +271,36 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       (h) => !h.chapterId || h.chapterId === currentChapter.id,
     );
   }, [bookHighlights, currentChapter]);
+
+  const bookSearchHits = useMemo(() => {
+    const q = bookSearchQuery.trim().toLowerCase();
+    if (!book || q.length < 1) return [];
+    const hits: Array<{
+      chapterIndex: number;
+      chapterTitle: string;
+      paragraphIndex: number;
+      snippet: string;
+    }> = [];
+    for (let ci = 0; ci < book.chapters.length; ci++) {
+      const ch = book.chapters[ci];
+      for (let pi = 0; pi < ch.paragraphs.length; pi++) {
+        const text = ch.paragraphs[pi];
+        const idx = text.toLowerCase().indexOf(q);
+        if (idx !== -1) {
+          const start = Math.max(0, idx - 18);
+          const end = Math.min(text.length, idx + q.length + 42);
+          hits.push({
+            chapterIndex: ci,
+            chapterTitle: ch.title,
+            paragraphIndex: pi,
+            snippet: `${start > 0 ? '…' : ''}${text.slice(start, end)}${end < text.length ? '…' : ''}`,
+          });
+          if (hits.length >= 30) return hits;
+        }
+      }
+    }
+    return hits;
+  }, [book, bookSearchQuery]);
 
   useEffect(() => {
     if (pendingScrollPara === null) return;
@@ -744,6 +779,16 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
+                aria-label="书内关键词查找"
+                onClick={() => setShowBookSearch(true)}
+                className="btn-ghost p-2 min-h-[38px] min-w-[38px] rounded-lg inline-flex items-center justify-center"
+                title="书内查找"
+              >
+                <Search className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setShowToc(true)}
                 className="btn-ghost px-2.5 py-1.5 min-h-[38px] rounded-lg text-xs inline-flex items-center gap-1"
               >
@@ -1030,6 +1075,23 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>追问</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  exportQuoteSharePoster({
+                    quote: inspectedHighlight.text,
+                    bookTitle: book.title,
+                    dateKey: inspectedHighlight.dateKey,
+                    note: inspectedHighlight.note,
+                  });
+                  showToast('已生成并下载金句分享图 PNG');
+                }}
+                className="btn-ghost px-2 py-1.5 rounded-lg text-xs inline-flex items-center gap-1"
+                title="保存金句分享图 PNG"
+              >
+                <ImageIcon className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">分享图</span>
               </button>
               <button
                 type="button"
@@ -1558,6 +1620,87 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         </form>
         </aside>
       </div>
+
+      {/* In-Book Keyword Search Modal */}
+      {showBookSearch && (
+        <div
+          className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={() => setShowBookSearch(false)}
+        >
+          <div
+            className="panel w-full sm:max-w-lg max-h-[82vh] rounded-t-2xl sm:rounded-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="px-4 py-3.5 border-b flex items-center gap-2"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              <Search className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
+              <input
+                type="search"
+                value={bookSearchQuery}
+                onChange={(e) => setBookSearchQuery(e.target.value)}
+                placeholder={`在《${book.title}》全文中查找关键词...`}
+                className="flex-1 bg-transparent text-xs focus:outline-none"
+                autoFocus
+              />
+              <button
+                type="button"
+                onClick={() => setShowBookSearch(false)}
+                className="btn-ghost p-1.5 rounded-lg shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
+              {!bookSearchQuery.trim() ? (
+                <div
+                  className="p-6 text-center text-xs"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  输入人名、概念或原话关键词，快速定位全书章节与段落。
+                </div>
+              ) : bookSearchHits.length === 0 ? (
+                <div
+                  className="p-6 text-center text-xs"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  未找到包含「{bookSearchQuery}」的段落
+                </div>
+              ) : (
+                bookSearchHits.map((hit, i) => (
+                  <button
+                    key={`${hit.chapterIndex}-${hit.paragraphIndex}-${i}`}
+                    type="button"
+                    onClick={() => {
+                      setShowBookSearch(false);
+                      void jumpToCitation({
+                        bookId: book.id,
+                        chapterIndex: hit.chapterIndex,
+                        chapterTitle: hit.chapterTitle,
+                        paragraphIndex: hit.paragraphIndex,
+                        quote: hit.snippet,
+                        anchor: `ch_${hit.chapterIndex}_p_${hit.paragraphIndex}`,
+                      });
+                    }}
+                    className="w-full panel-subtle rounded-xl p-3 text-left space-y-1 transition hover:opacity-90"
+                  >
+                    <div
+                      className="text-[11px] font-medium truncate"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      {hit.chapterTitle}
+                    </div>
+                    <div className="text-xs leading-relaxed">
+                      {hit.snippet}
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* TOC Drawer */}
       {showToc && (
