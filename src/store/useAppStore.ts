@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import type { AIConfig, ReadingSkill } from '../types/domino';
 
-export type TabKey = 'bookshelf' | 'reader' | 'cards' | 'settings';
+export type TabKey = 'bookshelf' | 'reader' | 'domino' | 'cards' | 'settings';
 
 export const AI_CONFIG_KEY = 'domino_read_ai_config_v1';
 export const THEME_KEY = 'domino_read_theme_v1';

@@ -3,7 +3,10 @@ import type {
   BookRecord,
   ChatTurnSnapshot,
   DailyThoughtSnapshot,
+  DominoTile,
   HighlightItem,
+  Puzzle,
+  ReadingPlan,
 } from '../types/domino';
 import { addDaysToDateKey, createId, formatDateKey } from '../utils/date';
 
@@ -167,6 +170,168 @@ export async function recordReadingWords(
     readingWords: snap.readingWords + deltaWords,
     updatedAt: Date.now(),
   });
+
+  await syncReadingWordsToActiveDomino(deltaWords);
+}
+
+export async function syncReadingWordsToActiveDomino(
+  deltaWords: number,
+): Promise<void> {
+  if (deltaWords <= 0) return;
+  const today = formatDateKey();
+  const activePlans = await db.readingPlans
+    .where('status')
+    .equals('active')
+    .toArray();
+
+  for (const plan of activePlans) {
+    if (plan.deletedAt) continue;
+    const tile = await db.dominoTiles
+      .where('planId')
+      .equals(plan.id)
+      .and((t) => t.dateKey === today)
+      .first();
+    if (!tile) continue;
+
+    const prevWords = tile.readingWords ?? 0;
+    const nextWords = prevWords + deltaWords;
+    const threshold = plan.dailyWordThreshold || 1500;
+
+    let overflowDelta = 0;
+    if (prevWords >= threshold) {
+      overflowDelta = deltaWords;
+    } else if (nextWords > threshold) {
+      overflowDelta = nextWords - threshold;
+    }
+
+    const nextStatus =
+      tile.status === 'sealed'
+        ? 'sealed'
+        : nextWords >= threshold || (tile.puzzleIds?.length ?? 0) > 0
+          ? 'lit'
+          : tile.status === 'locked'
+            ? 'draft'
+            : tile.status;
+
+    await db.dominoTiles.update(tile.id, {
+      readingWords: nextWords,
+      status: nextStatus,
+      updatedAt: Date.now(),
+    });
+
+    if (overflowDelta > 0) {
+      await db.readingPlans.update(plan.id, {
+        makeupWordPool: (plan.makeupWordPool || 0) + overflowDelta,
+        updatedAt: Date.now(),
+      });
+    }
+  }
+}
+
+export async function savePuzzleAndLinkDomino(
+  puzzle: Puzzle,
+): Promise<void> {
+  await db.puzzles.put(puzzle);
+
+  if (puzzle.tags.length > 0) {
+    const now = Date.now();
+    await db.userMemories.put({
+      id: `mem_topic_${puzzle.bookId}_${puzzle.tags[0]}`,
+      category: 'topic',
+      content: `在《${puzzle.bookTitle}》中关注主题：${puzzle.tags.join('、')}（${puzzle.topicTitle}）`,
+      sourcePuzzleIds: [puzzle.id],
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+
+  const activePlans = await db.readingPlans
+    .where('status')
+    .equals('active')
+    .toArray();
+
+  for (const plan of activePlans) {
+    if (plan.deletedAt) continue;
+    const tile = await db.dominoTiles
+      .where('planId')
+      .equals(plan.id)
+      .and((t) => t.dateKey === puzzle.dateKey)
+      .first();
+    if (!tile) continue;
+
+    const nextPuzzleIds = Array.from(
+      new Set([...(tile.puzzleIds ?? []), puzzle.id]),
+    );
+    await db.dominoTiles.update(tile.id, {
+      puzzleIds: nextPuzzleIds,
+      status: tile.status === 'sealed' ? 'sealed' : 'lit',
+      updatedAt: Date.now(),
+    });
+  }
+}
+
+export async function createReadingPlanWithTiles(input: {
+  title: string;
+  totalDays: number;
+  gridRows?: number;
+  gridCols?: number;
+  dailyWordThreshold: number;
+  makeupWordThreshold?: number;
+  allowRestDays: boolean;
+  coverImageDataUrl?: string;
+}): Promise<ReadingPlan> {
+  const now = Date.now();
+  const totalDays = Math.max(3, Math.min(90, input.totalDays));
+  const cols = input.gridCols ?? (totalDays <= 7 ? totalDays : totalDays === 30 ? 6 : 7);
+  const rows = input.gridRows ?? Math.ceil(totalDays / cols);
+
+  const plan: ReadingPlan = {
+    id: createId('plan'),
+    title: input.title.trim() || `${totalDays} 天精读多米诺`,
+    gridRows: rows,
+    gridCols: cols,
+    totalTiles: totalDays,
+    totalDays,
+    allowRestDays: input.allowRestDays,
+    revealMode: input.coverImageDataUrl ? 'puzzle_image' : 'custom_per_tile',
+    coverImageDataUrl: input.coverImageDataUrl,
+    dailyWordThreshold: Math.max(100, input.dailyWordThreshold),
+    makeupWordThreshold: Math.max(300, input.makeupWordThreshold ?? input.dailyWordThreshold * 2),
+    makeupWordPool: 0,
+    dimensions: ['阅读字数', '思考拼图'],
+    status: 'active',
+    createdAt: now,
+    updatedAt: now,
+    completedAt: null,
+    deletedAt: null,
+  };
+
+  const baseDate = new Date();
+  const tiles: DominoTile[] = Array.from({ length: totalDays }, (_, idx) => {
+    const dateKey = addDaysToDateKey(baseDate, idx);
+    return {
+      id: createId('tile'),
+      planId: plan.id,
+      tileIndex: idx,
+      dateKey,
+      status: idx === 0 ? 'draft' : 'locked',
+      completedDimensions: [],
+      puzzleIds: [],
+      readingWords: 0,
+      readingSeconds: 0,
+      isToppled: false,
+      isFlipped: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+  });
+
+  await db.transaction('rw', db.readingPlans, db.dominoTiles, async () => {
+    await db.readingPlans.add(plan);
+    await db.dominoTiles.bulkAdd(tiles);
+  });
+
+  return plan;
 }
 
 export async function appendHighlight(highlight: HighlightItem): Promise<void> {
@@ -249,13 +414,21 @@ export async function removeHighlightFromSnapshot(
 export async function clearAllLocalData(): Promise<void> {
   await db.transaction(
     'rw',
-    db.books,
-    db.readingPlans,
-    db.dominoTiles,
-    db.dailyThoughtSnapshots,
+    [
+      db.books,
+      db.bookChunks,
+      db.puzzles,
+      db.userMemories,
+      db.readingPlans,
+      db.dominoTiles,
+      db.dailyThoughtSnapshots,
+    ],
     async () => {
       await Promise.all([
         db.books.clear(),
+        db.bookChunks.clear(),
+        db.puzzles.clear(),
+        db.userMemories.clear(),
         db.readingPlans.clear(),
         db.dominoTiles.clear(),
         db.dailyThoughtSnapshots.clear(),

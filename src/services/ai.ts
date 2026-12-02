@@ -287,3 +287,139 @@ export async function summarizeDailyThought(
     summary: lines.slice(1).join('\n') || raw,
   };
 }
+
+export interface DistilledPuzzleResult {
+  topicTitle: string;
+  aiSummary: string;
+  insights: string[];
+  tags: string[];
+}
+
+export async function distillPuzzleFromChat(
+  config: AIConfig,
+  bookTitle: string,
+  chapterTitle: string,
+  chatTurns: ChatTurnSnapshot[],
+): Promise<DistilledPuzzleResult> {
+  const firstUser = chatTurns.find((t) => t.role === 'user')?.content ?? '';
+  const fallbackTitle =
+    firstUser.replace(/【.*?】/g, '').trim().slice(0, 18) || `${chapterTitle} 思考拼图`;
+  const lastAssistant =
+    [...chatTurns].reverse().find((t) => t.role === 'assistant')?.content ?? '';
+
+  const fallback: DistilledPuzzleResult = {
+    topicTitle: fallbackTitle,
+    aiSummary: lastAssistant.slice(0, 180) || '围绕当前章节展开的一次精读思考对话。',
+    insights: [
+      `聚焦《${bookTitle}》「${chapterTitle}」的核心观点追问`,
+      `共沉淀 ${Math.max(1, Math.floor(chatTurns.length / 2))} 轮对话上下文与原文锚点`,
+    ],
+    tags: [chapterTitle.slice(0, 12)],
+  };
+
+  if (!config.baseUrl || !config.apiKey || !config.model) {
+    return fallback;
+  }
+
+  const prompt = [
+    `请把以下围绕《${bookTitle}》（${chapterTitle}）的阅读对话提炼为一个“思考拼图”：`,
+    '严格按以下格式输出（不要 Markdown 代码块）：',
+    '标题：<不超过18字的主题标题>',
+    '标签：<1到3个关键词，用逗号分隔>',
+    '摘要：<1到2句精炼总结>',
+    '洞察1：<核心洞察>',
+    '洞察2：<核心洞察（可选）>',
+    '',
+    '【对话记录】',
+    chatTurns
+      .slice(-8)
+      .map((t) => `${t.role === 'user' ? '我' : 'AI'}: ${t.content}`)
+      .join('\n'),
+  ].join('\n');
+
+  const raw = await requestChatCompletion(config, [
+    {
+      role: 'system',
+      content: '你是一位精炼的阅读笔记提炼助手。',
+    },
+    { role: 'user', content: prompt },
+  ]);
+
+  if (!raw) return fallback;
+
+  const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
+  let topicTitle = fallback.topicTitle;
+  let aiSummary = fallback.aiSummary;
+  const insights: string[] = [];
+  let tags: string[] = fallback.tags;
+
+  for (const line of lines) {
+    if (line.startsWith('标题：') || line.startsWith('标题:')) {
+      topicTitle = line.slice(3).trim() || topicTitle;
+    } else if (line.startsWith('标签：') || line.startsWith('标签:')) {
+      tags = line
+        .slice(3)
+        .split(/[,，、]/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 3);
+    } else if (line.startsWith('摘要：') || line.startsWith('摘要:')) {
+      aiSummary = line.slice(3).trim() || aiSummary;
+    } else if (/^洞察\d*[：:]/.test(line)) {
+      const val = line.replace(/^洞察\d*[：:]/, '').trim();
+      if (val) insights.push(val);
+    }
+  }
+
+  return {
+    topicTitle,
+    aiSummary,
+    insights: insights.length > 0 ? insights : fallback.insights,
+    tags: tags.length > 0 ? tags : fallback.tags,
+  };
+}
+
+export async function generateBookSummaryFromPuzzles(
+  config: AIConfig,
+  bookTitle: string,
+  puzzles: Array<{ topicTitle: string; aiSummary: string; insights: string[] }>,
+): Promise<string> {
+  if (puzzles.length === 0) {
+    return `《${bookTitle}》暂无拼图记录，在阅读中保存思考拼图后可生成结构化书末总结。`;
+  }
+
+  const localFallback = [
+    `## 《${bookTitle}》精读总结（基于 ${puzzles.length} 块思考拼图）`,
+    '',
+    ...puzzles.map(
+      (p, i) =>
+        `### ${i + 1}. ${p.topicTitle}\n${p.aiSummary}\n${p.insights.map((ins) => `- ${ins}`).join('\n')}`,
+    ),
+  ].join('\n');
+
+  if (!config.baseUrl || !config.apiKey || !config.model) {
+    return localFallback;
+  }
+
+  const prompt = [
+    `请根据用户精读《${bookTitle}》过程中沉淀的 ${puzzles.length} 块思考拼图，撰写一份可作为书籍尾页（终章）的“书末大总结”：`,
+    '要求：分条聚类核心收获、指出读者关注的主线问题、每条结论后用 [拼图#编号] 标注来源。',
+    '',
+    puzzles
+      .map(
+        (p, i) =>
+          `[拼图#${i + 1}] ${p.topicTitle}\n摘要：${p.aiSummary}\n洞察：${p.insights.join('；')}`,
+      )
+      .join('\n\n'),
+  ].join('\n');
+
+  const raw = await requestChatCompletion(config, [
+    {
+      role: 'system',
+      content: '你是一位注重逻辑溯源的阅读策展人，所有总结必须忠于用户自己的拼图思考。',
+    },
+    { role: 'user', content: prompt },
+  ]);
+
+  return raw || localFallback;
+}
