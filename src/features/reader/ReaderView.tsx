@@ -28,6 +28,7 @@ import {
 import {
   distillPuzzleFromChat,
   requestChatCompletionStream,
+  requestEmbeddings,
 } from '../../services/ai';
 import { indexBookInBackground, routeAndRetrieve } from '../../services/rag';
 import { useAppStore } from '../../store/useAppStore';
@@ -38,6 +39,7 @@ import type {
   PuzzleCitation,
 } from '../../types/domino';
 import { createId, formatDateKey } from '../../utils/date';
+import { tokenizeText } from '../../utils/tokenizer';
 
 interface ReaderViewProps {
   onWordsUpdated: () => Promise<void>;
@@ -148,6 +150,8 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   const [chatInput, setChatInput] = useState('');
   const [sending, setSending] = useState(false);
   const [savingPuzzle, setSavingPuzzle] = useState(false);
+  const [unsavedTurns, setUnsavedTurns] = useState(0);
+  const [dismissArchivePrompt, setDismissArchivePrompt] = useState(false);
   const [pendingScrollPara, setPendingScrollPara] = useState<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -162,7 +166,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       const hls = await getHighlightsByBook(target.id);
       setBookHighlights(hls);
       if (target.ragStatus !== 'ready' && target.ragStatus !== 'indexing') {
-        void indexBookInBackground(target).then(async () => {
+        void indexBookInBackground(target, aiConfig).then(async () => {
           const updated = await db.books.get(target.id);
           if (updated) setBook(updated);
         });
@@ -256,6 +260,9 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     setSelectedQuote('');
     setInspectedHighlight(null);
     setShowToc(false);
+    if (unsavedTurns >= 2) {
+      setDismissArchivePrompt(false);
+    }
     await loadBookAndTodayChat();
     if (pendingScrollPara === null) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -333,7 +340,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     const controller = new AbortController();
     abortRef.current = controller;
 
-    const retrieval = await routeAndRetrieve(book.id, q);
+    const retrieval = await routeAndRetrieve(book.id, q, aiConfig);
     const chapterExcerpt = (currentChapter?.paragraphs.join('\n') ?? '').slice(
       0,
       900,
@@ -407,6 +414,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       };
       setChatHistory((prev) => [...prev, assistantTurn]);
       setStreamingContent('');
+      setUnsavedTurns((n) => n + 2);
       await appendChatTurns([userTurn, assistantTurn]);
     } catch (err) {
       if (accumulated.trim().length > 0) {
@@ -460,6 +468,9 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       }
       const firstUserQuote =
         recentTurns.find((t) => t.role === 'user')?.content.slice(0, 120) ?? '';
+      const puzzleSearchText = `${distilled.topicTitle} ${firstUserQuote} ${distilled.aiSummary} ${distilled.insights.join(' ')} ${distilled.tags.join(' ')}`;
+      const tokens = tokenizeText(puzzleSearchText);
+      const embRes = await requestEmbeddings(aiConfig, [puzzleSearchText.slice(0, 800)]);
       const now = Date.now();
       await savePuzzleAndLinkDomino({
         id: createId('puz'),
@@ -474,9 +485,13 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         citations: collectedCitations,
         tags: distilled.tags,
         rawChatTurns: recentTurns,
+        tokens,
+        embedding: embRes?.[0],
         createdAt: now,
         updatedAt: now,
       });
+      setUnsavedTurns(0);
+      setDismissArchivePrompt(false);
       showToast(`已保存拼图「${distilled.topicTitle}」并同步到今日骨牌`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '保存拼图失败');
@@ -957,6 +972,37 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
             </>
           )}
         </div>
+
+        {/* Topic-shift / Long-chat Auto-Archive Prompt */}
+        {unsavedTurns >= 4 && !dismissArchivePrompt && !sending && (
+          <div
+            className="mx-3 mb-2 px-3 py-2 rounded-xl border flex items-center justify-between gap-2 text-[11px]"
+            style={{
+              backgroundColor: 'var(--accent-soft)',
+              borderColor: 'var(--accent-border)',
+            }}
+          >
+            <span className="truncate">话题已有较多讨论，要保存为拼图吗？</span>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                disabled={savingPuzzle}
+                onClick={() => void handleSaveAsPuzzle()}
+                className="btn-primary px-2 py-1 rounded-lg text-[10px] font-medium"
+              >
+                存为拼图
+              </button>
+              <button
+                type="button"
+                onClick={() => setDismissArchivePrompt(true)}
+                className="p-1 rounded-lg hover:opacity-80"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Reading Skills Bar */}
         <div

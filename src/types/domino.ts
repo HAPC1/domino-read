@@ -38,6 +38,7 @@ export interface BookChunk {
   text: string;
   anchor: string;
   tokens: string[];
+  embedding?: number[];
 }
 
 export interface PuzzleCitation {
@@ -63,6 +64,8 @@ export interface Puzzle {
   citations: PuzzleCitation[];
   tags: string[];
   rawChatTurns: ChatTurnSnapshot[];
+  tokens?: string[];
+  embedding?: number[];
   createdAt: number;
   updatedAt: number;
 }
@@ -165,6 +168,7 @@ export interface AIConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  embeddingModel?: string;
   dailyGoal: number;
 }
 

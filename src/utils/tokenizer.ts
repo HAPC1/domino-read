@@ -141,3 +141,52 @@ export function rankByBM25<T>(
 
   return scored.sort((a, b) => b.score - a.score).slice(0, topK);
 }
+
+export function cosineSimilarity(a: number[], b: number[]): number {
+  if (a.length === 0 || a.length !== b.length) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom > 0 ? dot / denom : 0;
+}
+
+export function rankHybridBM25AndVector<T>(
+  query: string,
+  items: T[],
+  getTokens: (item: T) => string[],
+  getEmbedding: (item: T) => number[] | undefined,
+  queryEmbedding: number[] | null | undefined,
+  topK = 4,
+): ScoredDoc<T>[] {
+  const bm25Results = rankByBM25(query, items, getTokens, items.length);
+  const bm25Map = new Map<T, number>();
+  let maxBm25 = 0;
+  for (const r of bm25Results) {
+    bm25Map.set(r.item, r.score);
+    if (r.score > maxBm25) maxBm25 = r.score;
+  }
+
+  if (!queryEmbedding || queryEmbedding.length === 0) {
+    return bm25Results.slice(0, topK);
+  }
+
+  const combined: ScoredDoc<T>[] = [];
+  for (const item of items) {
+    const rawBm25 = bm25Map.get(item) ?? 0;
+    const normBm25 = maxBm25 > 0 ? rawBm25 / maxBm25 : 0;
+    const emb = getEmbedding(item);
+    const vecSim = emb ? Math.max(0, cosineSimilarity(queryEmbedding, emb)) : 0;
+    const score = emb ? 0.55 * normBm25 + 0.45 * vecSim : normBm25;
+    if (score > 0.05) {
+      combined.push({ item, score });
+    }
+  }
+
+  return combined.sort((a, b) => b.score - a.score).slice(0, topK);
+}

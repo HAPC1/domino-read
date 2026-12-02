@@ -1,16 +1,39 @@
 import { db } from '../db/schema';
 import type {
+  AIConfig,
   BookChunk,
   BookRecord,
   Puzzle,
   PuzzleCitation,
   UserMemory,
 } from '../types/domino';
-import { rankByBM25, tokenizeText } from '../utils/tokenizer';
+import {
+  rankByBM25,
+  rankHybridBM25AndVector,
+  tokenizeText,
+} from '../utils/tokenizer';
 import {
   buildBookChunks,
   type RagWorkerResponse,
 } from '../workers/ragWorker';
+import { requestEmbeddings } from './ai';
+
+export type QueryIntent = 'book_fact' | 'past_thought' | 'hybrid';
+
+export function classifyQueryIntent(query: string): QueryIntent {
+  const q = query.trim();
+  const pastThoughtRe =
+    /(我以前|过去|之前|上次|昨天|前几天|我的想法|我曾经|拼图|复盘|回顾|思考过|习惯|偏好)/;
+  const bookFactRe =
+    /(作者|书中|原文|第[一二三四五六七八九十0-9]+[章节]|这段|这句话|解释|定义|核心论点|为什么|怎么说)/;
+
+  const hitsPast = pastThoughtRe.test(q);
+  const hitsBook = bookFactRe.test(q);
+
+  if (hitsPast && !hitsBook) return 'past_thought';
+  if (hitsBook && !hitsPast) return 'book_fact';
+  return 'hybrid';
+}
 
 function runWorkerChunking(book: BookRecord): Promise<BookChunk[]> {
   return new Promise((resolve) => {
@@ -41,13 +64,37 @@ function runWorkerChunking(book: BookRecord): Promise<BookChunk[]> {
 
 const activeIndexing = new Set<string>();
 
-export async function indexBookInBackground(book: BookRecord): Promise<number> {
+export async function indexBookInBackground(
+  book: BookRecord,
+  aiConfig?: AIConfig,
+): Promise<number> {
   if (activeIndexing.has(book.id)) return 0;
   activeIndexing.add(book.id);
 
   try {
     await db.books.update(book.id, { ragStatus: 'indexing' });
     const chunks = await runWorkerChunking(book);
+
+    // Optional BYOK embedding generation in batches of 20
+    if (
+      aiConfig?.embeddingModel?.trim() &&
+      aiConfig?.apiKey?.trim() &&
+      chunks.length > 0
+    ) {
+      const batchSize = 20;
+      for (let i = 0; i < chunks.length; i += batchSize) {
+        const batch = chunks.slice(i, i + batchSize);
+        const vectors = await requestEmbeddings(
+          aiConfig,
+          batch.map((c) => c.text.slice(0, 800)),
+        );
+        if (vectors && vectors.length === batch.length) {
+          batch.forEach((c, idx) => {
+            if (vectors[idx]?.length) c.embedding = vectors[idx];
+          });
+        }
+      }
+    }
 
     await db.transaction('rw', db.bookChunks, db.books, async () => {
       await db.bookChunks.where('bookId').equals(book.id).delete();
@@ -73,26 +120,41 @@ export async function searchBookChunks(
   bookId: string,
   query: string,
   topK = 4,
+  queryEmbedding?: number[] | null,
 ): Promise<BookChunk[]> {
   const chunks = await db.bookChunks.where('bookId').equals(bookId).toArray();
   if (chunks.length === 0) return [];
-  const ranked = rankByBM25(query, chunks, (c) => c.tokens, topK);
+  const ranked = rankHybridBM25AndVector(
+    query,
+    chunks,
+    (c) => c.tokens,
+    (c) => c.embedding,
+    queryEmbedding,
+    topK,
+  );
   return ranked.map((r) => r.item);
+}
+
+export function getPuzzleTokens(p: Puzzle): string[] {
+  if (p.tokens && p.tokens.length > 0) return p.tokens;
+  return tokenizeText(
+    `${p.topicTitle} ${p.userAnchorQuote} ${p.aiSummary} ${p.insights.join(' ')} ${p.tags.join(' ')}`,
+  );
 }
 
 export async function searchPuzzles(
   query: string,
   topK = 3,
+  queryEmbedding?: number[] | null,
 ): Promise<Puzzle[]> {
   const puzzles = await db.puzzles.toArray();
   if (puzzles.length === 0) return [];
-  const ranked = rankByBM25(
+  const ranked = rankHybridBM25AndVector(
     query,
     puzzles,
-    (p) =>
-      tokenizeText(
-        `${p.topicTitle} ${p.userAnchorQuote} ${p.aiSummary} ${p.insights.join(' ')} ${p.tags.join(' ')}`,
-      ),
+    getPuzzleTokens,
+    (p) => p.embedding,
+    queryEmbedding,
     topK,
   );
   return ranked.map((r) => r.item);
@@ -105,7 +167,6 @@ export async function searchUserMemories(
   const all = await db.userMemories.orderBy('updatedAt').reverse().toArray();
   if (all.length === 0) return [];
 
-  // Always keep up to 2 explicit reading/reply preferences as stable persona anchors
   const preferences = all.filter((m) => m.category === 'preference').slice(0, 2);
   const pool = all.filter((m) => !preferences.some((p) => p.id === m.id));
 
@@ -120,6 +181,7 @@ export async function searchUserMemories(
 }
 
 export interface RetrievalContext {
+  intent: QueryIntent;
   bookHits: BookChunk[];
   puzzleHits: Puzzle[];
   userMemories: UserMemory[];
@@ -129,11 +191,24 @@ export interface RetrievalContext {
 export async function routeAndRetrieve(
   bookId: string,
   query: string,
+  aiConfig?: AIConfig,
 ): Promise<RetrievalContext> {
+  const intent = classifyQueryIntent(query);
+
+  let queryEmbedding: number[] | null = null;
+  if (aiConfig?.embeddingModel?.trim() && aiConfig?.apiKey?.trim()) {
+    const res = await requestEmbeddings(aiConfig, [query.slice(0, 500)]);
+    queryEmbedding = res?.[0] ?? null;
+  }
+
+  const bookLimit = intent === 'book_fact' ? 5 : intent === 'past_thought' ? 2 : 4;
+  const puzzleLimit = intent === 'past_thought' ? 4 : intent === 'book_fact' ? 1 : 3;
+  const memLimit = intent === 'past_thought' ? 4 : intent === 'book_fact' ? 2 : 3;
+
   const [bookHits, puzzleHits, userMemories] = await Promise.all([
-    searchBookChunks(bookId, query, 4),
-    searchPuzzles(query, 3),
-    searchUserMemories(query, 5),
+    searchBookChunks(bookId, query, bookLimit, queryEmbedding),
+    searchPuzzles(query, puzzleLimit, queryEmbedding),
+    searchUserMemories(query, memLimit),
   ]);
 
   const citations: PuzzleCitation[] = bookHits.map((chunk) => ({
@@ -147,6 +222,7 @@ export async function routeAndRetrieve(
   }));
 
   return {
+    intent,
     bookHits,
     puzzleHits,
     userMemories,

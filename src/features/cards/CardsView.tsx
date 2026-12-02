@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   FileText,
+  Image as ImageIcon,
   Layers,
   MessageSquarePlus,
   Pencil,
@@ -40,6 +41,7 @@ import {
   downloadMarkdownFile,
   snapshotToMarkdown,
 } from '../../utils/markdown';
+import { exportBookEpiloguePoster } from '../../utils/poster';
 
 const HL_BORDER_COLOR: Record<HighlightColor, string> = {
   amber: '#c7a87b',
@@ -708,6 +710,31 @@ export function CardsView() {
                       <Download className="w-3.5 h-3.5" />
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const b = books.find((item) => item.id === filterBookId);
+                      if (!b) return;
+                      const bookPuzzles = puzzles.filter((p) => p.bookId === b.id);
+                      const tags = Array.from(
+                        new Set(bookPuzzles.flatMap((p) => p.tags)),
+                      );
+                      exportBookEpiloguePoster({
+                        title: b.title,
+                        author: b.author,
+                        totalChars: b.totalChars,
+                        puzzleCount: bookPuzzles.length,
+                        tags,
+                        summary: bookSummaryDraft,
+                      });
+                      showToast('已生成并下载书籍尾页插画海报 PNG');
+                    }}
+                    className="btn-ghost px-2.5 py-1.5 rounded-xl text-xs inline-flex items-center gap-1"
+                    title="生成书籍尾页（终章）插画海报 PNG"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5" />
+                    <span>尾页海报</span>
+                  </button>
                 </div>
               </div>
               <textarea
