@@ -423,3 +423,65 @@ export async function generateBookSummaryFromPuzzles(
 
   return raw || localFallback;
 }
+
+export interface DistilledMemoryItem {
+  category: 'preference' | 'insight';
+  content: string;
+}
+
+export async function distillUserPreferences(
+  config: AIConfig,
+  headline: string,
+  highlights: string[],
+  chatTurns: ChatTurnSnapshot[],
+): Promise<DistilledMemoryItem[]> {
+  const userTurns = chatTurns.filter((t) => t.role === 'user').map((t) => t.content);
+  if (userTurns.length === 0 && highlights.length === 0) return [];
+
+  const localFallback: DistilledMemoryItem[] = [];
+  if (headline.trim()) {
+    localFallback.push({
+      category: 'insight',
+      content: `关注思考议题：${headline.trim()}`,
+    });
+  }
+
+  if (!config.baseUrl || !config.apiKey || !config.model) {
+    return localFallback;
+  }
+
+  const prompt = [
+    '请从用户今天的阅读摘录与提问方式中，提炼 1~2 条稳定的“个人阅读画像/偏好”（不要包含具体书内事实，只总结用户的思考偏好、关注方向或提问习惯）：',
+    '严格按以下格式输出（每行一条）：',
+    '偏好：<用户偏好的表达方式或阅读视角>',
+    '洞察：<用户长期关注的认知主题或思考习惯>',
+    '',
+    `【今日标题】${headline}`,
+    `【今日摘录】${highlights.slice(0, 3).join('；') || '无'}`,
+    `【用户提问】${userTurns.slice(-4).join('\n') || '无'}`,
+  ].join('\n');
+
+  const raw = await requestChatCompletion(config, [
+    {
+      role: 'system',
+      content: '你是一位精准提炼用户阅读偏好的助手，输出必须简短客观。',
+    },
+    { role: 'user', content: prompt },
+  ]);
+
+  if (!raw) return localFallback;
+
+  const items: DistilledMemoryItem[] = [];
+  for (const rawLine of raw.split('\n')) {
+    const line = rawLine.trim();
+    if (line.startsWith('偏好：') || line.startsWith('偏好:')) {
+      const content = line.slice(3).trim();
+      if (content) items.push({ category: 'preference', content });
+    } else if (line.startsWith('洞察：') || line.startsWith('洞察:')) {
+      const content = line.slice(3).trim();
+      if (content) items.push({ category: 'insight', content });
+    }
+  }
+
+  return items.length > 0 ? items.slice(0, 2) : localFallback;
+}

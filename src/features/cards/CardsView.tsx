@@ -1,19 +1,28 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   BookOpenCheck,
+  Check,
   Copy,
   Download,
   FileText,
   Layers,
   MessageSquarePlus,
+  Pencil,
+  Plus,
   Puzzle as PuzzleIcon,
   Search,
   Sparkles,
+  Trash2,
+  UserCheck,
   X,
 } from 'lucide-react';
 import { db } from '../../db/schema';
-import { saveSnapshotDetail } from '../../db/repository';
 import {
+  saveDistilledUserMemories,
+  saveSnapshotDetail,
+} from '../../db/repository';
+import {
+  distillUserPreferences,
   generateBookSummaryFromPuzzles,
   summarizeDailyThought,
 } from '../../services/ai';
@@ -23,7 +32,9 @@ import type {
   DailyThoughtSnapshot,
   HighlightColor,
   Puzzle,
+  UserMemory,
 } from '../../types/domino';
+import { createId } from '../../utils/date';
 import {
   allSnapshotsToMarkdown,
   downloadMarkdownFile,
@@ -39,7 +50,7 @@ const HL_BORDER_COLOR: Record<HighlightColor, string> = {
 
 export function CardsView() {
   const { aiConfig, setContinuationQuote, setTab, showToast } = useAppStore();
-  const [viewMode, setViewMode] = useState<'daily' | 'puzzles'>('daily');
+  const [viewMode, setViewMode] = useState<'daily' | 'puzzles' | 'memory'>('daily');
 
   // Daily snapshots state
   const [cards, setCards] = useState<DailyThoughtSnapshot[]>([]);
@@ -58,16 +69,26 @@ export function CardsView() {
   const [bookSummaryDraft, setBookSummaryDraft] = useState('');
   const [generatingBookSummary, setGeneratingBookSummary] = useState(false);
 
+  // User Memory (User RAG) state
+  const [memories, setMemories] = useState<UserMemory[]>([]);
+  const [newMemCategory, setNewMemCategory] = useState<'preference' | 'insight' | 'topic'>('preference');
+  const [newMemContent, setNewMemContent] = useState('');
+  const [editingMemId, setEditingMemId] = useState<string | null>(null);
+  const [editingMemText, setEditingMemText] = useState('');
+  const [distillingMemory, setDistillingMemory] = useState(false);
+
   const loadAll = useCallback(async () => {
-    const [cardList, bookList, puzzleList] = await Promise.all([
+    const [cardList, bookList, puzzleList, memList] = await Promise.all([
       db.dailyThoughtSnapshots.orderBy('dateKey').reverse().toArray(),
       db.books.toArray(),
       db.puzzles.orderBy('createdAt').reverse().toArray(),
+      db.userMemories.orderBy('updatedAt').reverse().toArray(),
     ]);
     setCards(cardList);
     const activeBooks = bookList.filter((b) => !b.deletedAt);
     setBooks(activeBooks);
     setPuzzles(puzzleList);
+    setMemories(memList);
   }, []);
 
   useEffect(() => {
@@ -120,8 +141,10 @@ export function CardsView() {
 
   async function handleSave() {
     if (!selected) return;
+    const snapCopy = selected;
+    const savedHeadline = headline.trim() || `${selected.dateKey} 思考卡片`;
     await saveSnapshotDetail(selected.id, {
-      headline: headline.trim() || `${selected.dateKey} 思考卡片`,
+      headline: savedHeadline,
       aiSummary: summary,
       userReflection: reflection,
       sealed: true,
@@ -129,6 +152,83 @@ export function CardsView() {
     setSelected(null);
     await loadAll();
     showToast('今日思考卡片已封存');
+
+    // Async User RAG preference distillation on daily settlement
+    void distillUserPreferences(
+      aiConfig,
+      savedHeadline,
+      snapCopy.highlights.map((h) => h.text),
+      snapCopy.aiChatSnapshot,
+    )
+      .then(async (items) => {
+        if (items.length > 0) {
+          await saveDistilledUserMemories(items);
+          await loadAll();
+        }
+      })
+      .catch(() => {});
+  }
+
+  async function handleAddMemory(e: React.FormEvent) {
+    e.preventDefault();
+    const content = newMemContent.trim();
+    if (!content) return;
+    const now = Date.now();
+    await db.userMemories.add({
+      id: createId('mem'),
+      category: newMemCategory,
+      content,
+      sourcePuzzleIds: [],
+      createdAt: now,
+      updatedAt: now,
+    });
+    setNewMemContent('');
+    await loadAll();
+    showToast('已添加到个人画像记忆');
+  }
+
+  async function handleSaveMemoryEdit(id: string) {
+    const content = editingMemText.trim();
+    if (!content) return;
+    await db.userMemories.update(id, { content, updatedAt: Date.now() });
+    setEditingMemId(null);
+    setEditingMemText('');
+    await loadAll();
+    showToast('已更新画像记忆');
+  }
+
+  async function handleDeleteMemory(id: string) {
+    await db.userMemories.delete(id);
+    await loadAll();
+    showToast('已移除该条记忆');
+  }
+
+  async function handleDistillMemoriesNow() {
+    const latestCard = cards[0];
+    if (!latestCard) {
+      showToast('暂无可提炼的阅读记录');
+      return;
+    }
+    setDistillingMemory(true);
+    try {
+      const items = await distillUserPreferences(
+        aiConfig,
+        latestCard.headline,
+        latestCard.highlights.map((h) => h.text),
+        latestCard.aiChatSnapshot,
+      );
+      if (items.length > 0) {
+        await saveDistilledUserMemories(items);
+        await loadAll();
+        showToast(`已提炼 ${items.length} 条个人画像`);
+      } else {
+        showToast('近期记录较少，可手动添加偏好');
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '提炼失败');
+    } finally {
+      setDistillingMemory(false);
+    }
   }
 
   async function handleGenerateBookSummary() {
@@ -241,12 +341,31 @@ export function CardsView() {
                 <PuzzleIcon className="w-3 h-3" />
                 <span>书拼图 ({puzzles.length})</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('memory')}
+                className="px-2.5 py-1 rounded-lg text-xs inline-flex items-center gap-1 transition"
+                style={
+                  viewMode === 'memory'
+                    ? {
+                        backgroundColor: 'var(--surface)',
+                        color: 'var(--accent)',
+                        fontWeight: 600,
+                      }
+                    : { color: 'var(--text-muted)' }
+                }
+              >
+                <UserCheck className="w-3 h-3" />
+                <span>个人画像 ({memories.length})</span>
+              </button>
             </div>
           </div>
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
             {viewMode === 'daily'
               ? '每天的阅读字数、摘录与 AI 对话快照永久留在本地，点击可离线回顾或续聊'
-              : '围绕书籍主题凝聚的思考拼图单元，支持聚类生成可编辑的书末大总结'}
+              : viewMode === 'puzzles'
+                ? '围绕书籍主题凝聚的思考拼图单元，支持聚类生成可编辑的书末大总结'
+                : '第三层用户 RAG：管理 AI 记住的阅读偏好与长期认知，仅作启发不充当书内事实'}
           </p>
         </div>
 
@@ -339,6 +458,160 @@ export function CardsView() {
               </div>
             </button>
           ))}
+        </div>
+      ) : viewMode === 'memory' ? (
+        <div className="space-y-4">
+          <div className="panel rounded-2xl p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <h3 className="text-sm font-semibold">AI 对我的阅读画像记忆</h3>
+                <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  每次提问时会自动保留核心偏好并按 BM25 相关性筛选，绝不污染书内事实检索。
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={distillingMemory}
+                onClick={() => void handleDistillMemoriesNow()}
+                className="btn-primary px-3 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{distillingMemory ? '提炼中...' : '从近期思考提炼'}</span>
+              </button>
+            </div>
+
+            <form onSubmit={handleAddMemory} className="flex flex-wrap sm:flex-nowrap gap-2 pt-1">
+              <select
+                value={newMemCategory}
+                onChange={(e) =>
+                  setNewMemCategory(
+                    e.target.value as 'preference' | 'insight' | 'topic',
+                  )
+                }
+                className="input-field px-3 py-2 rounded-xl text-xs"
+              >
+                <option value="preference">阅读偏好</option>
+                <option value="insight">认知洞察</option>
+                <option value="topic">关注主题</option>
+              </select>
+              <input
+                value={newMemContent}
+                onChange={(e) => setNewMemContent(e.target.value)}
+                placeholder="例如：回答请多用反方视角，少用空泛总结..."
+                className="input-field flex-1 min-w-[180px] px-3 py-2 rounded-xl text-xs"
+              />
+              <button
+                type="submit"
+                className="btn-ghost px-3.5 py-2 rounded-xl text-xs inline-flex items-center gap-1 shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>添加</span>
+              </button>
+            </form>
+          </div>
+
+          {memories.length === 0 ? (
+            <div className="panel rounded-2xl p-10 text-center space-y-2">
+              <p className="text-sm font-medium">暂无个人画像记忆</p>
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                封存每日卡片或保存拼图时会自动提炼；你也可以在上方手动添加一条表达偏好。
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {memories
+                .filter((m) =>
+                  !query.trim()
+                    ? true
+                    : m.content.toLowerCase().includes(query.toLowerCase()),
+                )
+                .map((m) => {
+                  const catLabel =
+                    m.category === 'preference'
+                      ? '偏好'
+                      : m.category === 'insight'
+                        ? '洞察'
+                        : '主题';
+                  const isEditing = editingMemId === m.id;
+                  return (
+                    <div
+                      key={m.id}
+                      className="panel rounded-2xl px-4 py-3.5 flex items-start justify-between gap-3"
+                    >
+                      <div className="flex-1 min-w-0 space-y-1.5">
+                        <span
+                          className="inline-block text-[10px] px-2 py-0.5 rounded-full font-medium"
+                          style={{
+                            backgroundColor:
+                              m.category === 'preference'
+                                ? 'var(--accent-soft)'
+                                : 'var(--sage-soft)',
+                            color:
+                              m.category === 'preference'
+                                ? 'var(--accent)'
+                                : 'var(--sage)',
+                          }}
+                        >
+                          {catLabel}
+                        </span>
+                        {isEditing ? (
+                          <div className="flex items-center gap-2">
+                            <input
+                              value={editingMemText}
+                              onChange={(e) => setEditingMemText(e.target.value)}
+                              className="input-field flex-1 px-2.5 py-1.5 rounded-lg text-xs"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void handleSaveMemoryEdit(m.id)}
+                              className="btn-primary p-1.5 rounded-lg"
+                              title="保存"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingMemId(null)}
+                              className="btn-ghost p-1.5 rounded-lg"
+                              title="取消"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <p className="text-xs leading-relaxed">{m.content}</p>
+                        )}
+                      </div>
+                      {!isEditing && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingMemId(m.id);
+                              setEditingMemText(m.content);
+                            }}
+                            className="p-1.5 rounded-lg text-xs hover:opacity-80"
+                            style={{ color: 'var(--text-muted)' }}
+                            title="编辑"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteMemory(m.id)}
+                            className="p-1.5 rounded-lg text-xs hover:opacity-80"
+                            style={{ color: '#d47a7a' }}
+                            title="删除"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+            </div>
+          )}
         </div>
       ) : (
         <div className="space-y-5">

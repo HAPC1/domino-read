@@ -375,6 +375,33 @@ export async function saveSnapshotDetail(
   });
 }
 
+export async function saveDistilledUserMemories(
+  items: Array<{ category: 'preference' | 'insight' | 'topic'; content: string }>,
+  sourcePuzzleIds: string[] = [],
+): Promise<void> {
+  if (items.length === 0) return;
+  const existing = await db.userMemories.toArray();
+  const now = Date.now();
+
+  for (const item of items) {
+    const trimmed = item.content.trim();
+    if (!trimmed) continue;
+    const dup = existing.find((e) => e.content === trimmed);
+    if (dup) {
+      await db.userMemories.update(dup.id, { updatedAt: now });
+      continue;
+    }
+    await db.userMemories.add({
+      id: createId('mem'),
+      category: item.category,
+      content: trimmed,
+      sourcePuzzleIds,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
+}
+
 export interface BookHighlightEntry extends HighlightItem {
   snapshotId: string;
   dateKey: string;
