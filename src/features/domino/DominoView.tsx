@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  BookOpen,
   CheckCircle2,
   Coffee,
+  Download,
   ImagePlus,
   Play,
   Plus,
@@ -16,6 +18,8 @@ import { playDominoClack } from '../../services/sound';
 import { useAppStore } from '../../store/useAppStore';
 import type { DominoTile, Puzzle, ReadingPlan } from '../../types/domino';
 import { formatDateKey } from '../../utils/date';
+import { downloadMarkdownFile } from '../../utils/markdown';
+import { buildPlanBookletMarkdown } from '../../utils/poster';
 import { compressAndCropPlanImage } from '../../utils/puzzle';
 import { DominoCard } from './DominoCard';
 
@@ -44,6 +48,12 @@ export function DominoView() {
   // Tile detail modal
   const [selectedTile, setSelectedTile] = useState<DominoTile | null>(null);
   const [tilePuzzles, setTilePuzzles] = useState<Puzzle[]>([]);
+
+  // Timeline & Knowledge Booklet modal
+  const [showBooklet, setShowBooklet] = useState(false);
+  const [planPuzzlesMap, setPlanPuzzlesMap] = useState<Map<string, Puzzle>>(
+    new Map(),
+  );
 
   const loadPlans = useCallback(async () => {
     const allPlans = await db.readingPlans
@@ -232,7 +242,23 @@ export function DominoView() {
           ? '多米诺级联推倒完成！计划已封存为阅读记忆册'
           : '已触发骨牌级联预览',
       );
+      if (completedCount === tiles.length) {
+        void openBookletModal();
+      }
     }, tiles.length * 45 + 300);
+  }
+
+  async function openBookletModal() {
+    const ids = Array.from(
+      new Set(tiles.flatMap((t) => t.puzzleIds ?? [])),
+    );
+    const map = new Map<string, Puzzle>();
+    if (ids.length > 0) {
+      const list = await db.puzzles.where('id').anyOf(ids).toArray();
+      for (const p of list) map.set(p.id, p);
+    }
+    setPlanPuzzlesMap(map);
+    setShowBooklet(true);
   }
 
   const completedCount = tiles.filter(
@@ -346,17 +372,27 @@ export function DominoView() {
               </p>
             </div>
 
-            <button
-              type="button"
-              disabled={toppling}
-              onClick={() => void handleToppleRitual()}
-              className="btn-primary px-4 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
-            >
-              <Play className="w-3.5 h-3.5" />
-              <span>
-                {allCompleted ? '一键推倒完成计划' : '级联翻牌预览'}
-              </span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void openBookletModal()}
+                className="btn-ghost px-3.5 py-2 rounded-xl text-xs inline-flex items-center gap-1.5"
+              >
+                <BookOpen className="w-3.5 h-3.5" />
+                <span>时间轴与知识册</span>
+              </button>
+              <button
+                type="button"
+                disabled={toppling}
+                onClick={() => void handleToppleRitual()}
+                className="btn-primary px-4 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>
+                  {allCompleted ? '一键推倒完成计划' : '级联翻牌预览'}
+                </span>
+              </button>
+            </div>
           </div>
 
           {/* Grid Wall */}
@@ -604,6 +640,103 @@ export function DominoView() {
                   </span>
                 </button>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Timeline Replay & Knowledge Booklet Modal */}
+      {showBooklet && activePlan && (
+        <div
+          className="fixed inset-0 z-40 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          onClick={() => setShowBooklet(false)}
+        >
+          <div
+            className="panel w-full sm:max-w-lg max-h-[86vh] rounded-t-2xl sm:rounded-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="px-5 py-4 border-b flex items-center justify-between gap-2"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              <div>
+                <h3 className="text-sm font-semibold">
+                  《{activePlan.title}》时间轴与阅读知识册
+                </h3>
+                <p className="text-xs font-mono mt-0.5" style={{ color: 'var(--text-muted)' }}>
+                  已完成 {completedCount}/{tiles.length} 天 · 累计{' '}
+                  {tiles.reduce((acc, t) => acc + (t.readingWords ?? 0), 0)} 字
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const md = buildPlanBookletMarkdown(
+                      activePlan,
+                      tiles,
+                      planPuzzlesMap,
+                    );
+                    downloadMarkdownFile(
+                      `${activePlan.title}-booklet.md`,
+                      md,
+                    );
+                    showToast('已导出《阅读知识册》Markdown');
+                  }}
+                  className="btn-primary px-3 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>导出知识册</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowBooklet(false)}
+                  className="btn-ghost p-1.5 rounded-lg"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-3 text-xs">
+              {tiles.map((t) => {
+                const linked = (t.puzzleIds ?? [])
+                  .map((id) => planPuzzlesMap.get(id))
+                  .filter((p): p is Puzzle => Boolean(p));
+                const isActive =
+                  t.status === 'lit' || t.status === 'sealed' || t.status === 'rest';
+                return (
+                  <div
+                    key={t.id}
+                    className="pl-3.5 border-l-2 space-y-1"
+                    style={{
+                      borderColor: isActive ? 'var(--accent)' : 'var(--border)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold">
+                        Day {t.tileIndex + 1} · {t.dateKey}
+                      </span>
+                      <span
+                        className="font-mono text-[11px]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {t.status === 'rest'
+                          ? '休息日'
+                          : `${t.readingWords ?? 0} 字`}
+                      </span>
+                    </div>
+                    {linked.map((p) => (
+                      <div key={p.id} className="panel-subtle rounded-lg p-2.5 space-y-0.5">
+                        <div className="font-medium" style={{ color: 'var(--accent)' }}>
+                          《{p.bookTitle}》 · {p.topicTitle}
+                        </div>
+                        <div style={{ color: 'var(--text-muted)' }}>{p.aiSummary}</div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>

@@ -43,6 +43,7 @@ function loadInitialAIConfig(): AIConfig {
         baseUrl: parsed.baseUrl || 'https://api.openai.com/v1',
         apiKey: parsed.apiKey || '',
         model: parsed.model || 'gpt-4o-mini',
+        embeddingModel: parsed.embeddingModel || '',
         dailyGoal: parsed.dailyGoal || 1500,
       };
     }
@@ -53,6 +54,7 @@ function loadInitialAIConfig(): AIConfig {
     baseUrl: 'https://api.openai.com/v1',
     apiKey: '',
     model: 'gpt-4o-mini',
+    embeddingModel: '',
     dailyGoal: 1500,
   };
 }

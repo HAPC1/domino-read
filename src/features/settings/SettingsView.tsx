@@ -29,6 +29,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   const [baseUrl, setBaseUrl] = useState(aiConfig.baseUrl);
   const [apiKey, setApiKey] = useState(aiConfig.apiKey);
   const [model, setModel] = useState(aiConfig.model);
+  const [embeddingModel, setEmbeddingModel] = useState(aiConfig.embeddingModel || '');
   const [dailyGoal, setDailyGoal] = useState(aiConfig.dailyGoal);
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
 
@@ -42,6 +43,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       baseUrl: baseUrl.trim(),
       apiKey: apiKey.trim(),
       model: model.trim(),
+      embeddingModel: embeddingModel.trim(),
       dailyGoal: Math.max(100, Number(dailyGoal) || 1500),
     });
     showToast('AI 与阅读配置已保存');
@@ -195,6 +197,18 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
               className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
             />
           </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+            向量 Embedding 模型（可选，用于混合语义检索）
+          </label>
+          <input
+            value={embeddingModel}
+            onChange={(e) => setEmbeddingModel(e.target.value)}
+            placeholder="留空则使用纯本地 BM25；可填 text-embedding-3-small"
+            className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+          />
         </div>
 
         <div className="flex flex-wrap gap-2 pt-1">

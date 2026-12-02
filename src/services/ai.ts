@@ -485,3 +485,48 @@ export async function distillUserPreferences(
 
   return items.length > 0 ? items.slice(0, 2) : localFallback;
 }
+
+export async function requestEmbeddings(
+  config: AIConfig,
+  inputs: string[],
+  timeoutMs = 20000,
+): Promise<number[][] | null> {
+  if (
+    !config.baseUrl ||
+    !config.apiKey ||
+    !config.embeddingModel?.trim() ||
+    inputs.length === 0
+  ) {
+    return null;
+  }
+
+  const endpoint = `${config.baseUrl.replace(/\/$/, '')}/embeddings`;
+  const { signal, cleanup } = createCombinedSignal(undefined, timeoutMs);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: config.embeddingModel.trim(),
+        input: inputs,
+      }),
+      signal,
+    });
+    cleanup();
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      data?: Array<{ embedding?: number[]; index?: number }>;
+    };
+    if (!Array.isArray(data.data)) return null;
+    return data.data
+      .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
+      .map((d) => d.embedding ?? []);
+  } catch {
+    cleanup();
+    return null;
+  }
+}
