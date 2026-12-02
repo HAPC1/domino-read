@@ -6,6 +6,7 @@ export interface ParsedBookResult {
   title: string;
   author?: string;
   format: BookFormat;
+  coverDataUrl?: string;
   chapters: BookChapter[];
   totalChars: number;
 }
@@ -307,6 +308,7 @@ export async function parseBookFile(file: File): Promise<ParsedBookResult> {
 
     let title = baseName;
     let author = '本地 EPUB';
+    let coverDataUrl: string | undefined;
     const chapterPaths: string[] = [];
     let tocMap = new Map<string, string>();
 
@@ -339,6 +341,43 @@ export async function parseBookFile(file: File): Promise<ParsedBookResult> {
       });
 
       tocMap = await buildEpubTocMap(zip, doc, opfDir, manifest);
+
+      // Extract cover image (EPUB3 cover-image property, EPUB2 meta[name="cover"], or id/href fallback)
+      let coverItem: { href: string; mediaType: string } | undefined;
+      for (const item of manifest.values()) {
+        if (item.properties.split(/\s+/).includes('cover-image')) {
+          coverItem = item;
+          break;
+        }
+      }
+      if (!coverItem) {
+        const metaCoverId = doc
+          .querySelector('metadata meta[name="cover"]')
+          ?.getAttribute('content');
+        if (metaCoverId && manifest.has(metaCoverId)) {
+          const cand = manifest.get(metaCoverId)!;
+          if (cand.mediaType.startsWith('image/')) coverItem = cand;
+        }
+      }
+      if (!coverItem) {
+        for (const [id, item] of manifest.entries()) {
+          if (
+            item.mediaType.startsWith('image/') &&
+            (/cover/i.test(id) || /cover/i.test(item.href))
+          ) {
+            coverItem = item;
+            break;
+          }
+        }
+      }
+      if (coverItem) {
+        const coverPath = resolveZipPath(opfDir, coverItem.href);
+        const b64 = await getZipEntry(zip, coverPath)?.async('base64');
+        if (b64) {
+          const mime = coverItem.mediaType || 'image/jpeg';
+          coverDataUrl = `data:${mime};base64,${b64}`;
+        }
+      }
 
       doc.querySelectorAll('spine > itemref').forEach((ref) => {
         const idref = ref.getAttribute('idref');
@@ -380,6 +419,7 @@ export async function parseBookFile(file: File): Promise<ParsedBookResult> {
       title,
       author,
       format: 'epub',
+      coverDataUrl,
       chapters: chapters.length
         ? chapters
         : [

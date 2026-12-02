@@ -41,7 +41,10 @@ import {
   downloadMarkdownFile,
   snapshotToMarkdown,
 } from '../../utils/markdown';
-import { exportBookEpiloguePoster } from '../../utils/poster';
+import {
+  exportBookEpiloguePoster,
+  exportQuoteSharePoster,
+} from '../../utils/poster';
 
 const HL_BORDER_COLOR: Record<HighlightColor, string> = {
   amber: '#c7a87b',
@@ -747,6 +750,84 @@ export function CardsView() {
             </div>
           )}
 
+          {/* Per-Book Highlights Aggregation & Export */}
+          {filterBookId !== 'all' && (() => {
+            const bookHighlights = cards.flatMap((c) =>
+              c.highlights
+                .filter((h) => h.bookId === filterBookId)
+                .map((h) => ({ ...h, dateKey: c.dateKey })),
+            );
+            const activeBook = books.find((b) => b.id === filterBookId);
+            if (bookHighlights.length === 0) return null;
+            return (
+              <div className="panel rounded-2xl p-5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold">
+                    本书全部划线（{bookHighlights.length}）
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const md = [
+                        `# 《${activeBook?.title || '书籍'}》全部划线与摘录`,
+                        '',
+                        ...bookHighlights.map(
+                          (h) => `> ${h.text}\n> —— ${h.dateKey}\n`,
+                        ),
+                      ].join('\n');
+                      downloadMarkdownFile(
+                        `${activeBook?.title || 'book'}-highlights.md`,
+                        md,
+                      );
+                      showToast(`已导出 ${bookHighlights.length} 条本书划线`);
+                    }}
+                    className="btn-ghost px-3 py-1.5 rounded-xl text-xs inline-flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>导出划线 MD</span>
+                  </button>
+                </div>
+                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  {bookHighlights.map((h) => (
+                    <div
+                      key={h.id}
+                      className="panel-subtle rounded-xl p-3 flex items-start justify-between gap-3 text-xs"
+                      style={{
+                        borderLeft: `3px solid ${HL_BORDER_COLOR[h.color || 'amber']}`,
+                      }}
+                    >
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <p className="leading-relaxed">{h.text}</p>
+                        <span
+                          className="text-[10px] font-mono"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          {h.dateKey}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          exportQuoteSharePoster({
+                            quote: h.text,
+                            bookTitle: activeBook?.title,
+                            dateKey: h.dateKey,
+                            note: h.note,
+                          });
+                          showToast('已生成并下载金句分享图 PNG');
+                        }}
+                        className="btn-ghost p-1.5 rounded-lg shrink-0"
+                        title="生成金句分享图"
+                      >
+                        <ImageIcon className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
+
           {filteredPuzzles.length === 0 ? (
             <div className="panel rounded-2xl p-10 text-center space-y-2">
               <p className="text-sm font-medium">暂无思考拼图</p>
@@ -1003,6 +1084,29 @@ export function CardsView() {
                   title="下载单卡 .md 文件"
                 >
                   <FileText className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const quoteText =
+                      selected.highlights[0]?.text ||
+                      summary ||
+                      headline ||
+                      '今日阅读思考沉淀';
+                    exportQuoteSharePoster({
+                      quote: quoteText,
+                      bookTitle: selected.highlights[0]?.bookTitle,
+                      dateKey: selected.dateKey,
+                      note: reflection || headline,
+                    });
+                    showToast('已生成并下载思考胶囊分享图 PNG');
+                  }}
+                  className="btn-ghost px-2.5 py-2 rounded-xl text-xs inline-flex items-center gap-1"
+                  style={{ backgroundColor: 'var(--surface)' }}
+                  title="保存分享图 PNG"
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>分享图</span>
                 </button>
               </div>
               <button

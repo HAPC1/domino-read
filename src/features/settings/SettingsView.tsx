@@ -7,6 +7,7 @@ import type { BackupPayload } from '../../types/domino';
 import {
   downloadBackupFile,
   exportLocalBackup,
+  getDaysSinceLastBackup,
   importLocalBackup,
 } from '../../utils/backup';
 
@@ -36,6 +37,9 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   const [skillName, setSkillName] = useState('');
   const [skillPrompt, setSkillPrompt] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
+  const [daysSinceBackup, setDaysSinceBackup] = useState<number | null>(() =>
+    getDaysSinceLastBackup(),
+  );
 
   function handleSaveAI(e: React.FormEvent) {
     e.preventDefault();
@@ -86,6 +90,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   async function handleExport() {
     const payload = await exportLocalBackup(readingSkills);
     downloadBackupFile(payload);
+    setDaysSinceBackup(0);
     showToast('本地 JSON 备份包已导出');
   }
 
@@ -302,10 +307,31 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
 
       {/* Backup & Data Management */}
       <div className="panel rounded-2xl p-5 sm:p-6 space-y-4">
-        <div className="space-y-0.5">
-          <h3 className="text-sm font-semibold">本地 JSON 备份包与数据管理</h3>
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold">本地 JSON 备份包与数据管理</h3>
+            <span
+              className="text-[11px] px-2.5 py-0.5 rounded-full font-mono"
+              style={{
+                backgroundColor:
+                  daysSinceBackup === null || daysSinceBackup >= 7
+                    ? 'var(--accent-soft)'
+                    : 'var(--sage-soft)',
+                color:
+                  daysSinceBackup === null || daysSinceBackup >= 7
+                    ? 'var(--accent)'
+                    : 'var(--sage)',
+              }}
+            >
+              {daysSinceBackup === null
+                ? '尚未导出备份'
+                : daysSinceBackup === 0
+                  ? '今日已备份'
+                  : `距上次备份 ${daysSinceBackup} 天`}
+            </span>
+          </div>
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            防 iOS 清理缓存，并通过 AirDrop / iCloud 在手机和平板之间迁移全部书目元信息与思考卡片。
+            iOS Safari 建议将应用「添加到主屏幕」并每周导出一次备份包，防系统清理缓存。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">

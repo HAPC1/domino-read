@@ -1,11 +1,18 @@
 {
   "name": "DominoRead",
   "short_name": "DominoRead",
-  "description": "Local-first PWA e-book reader with AI thinking cards and local backup.",
+  "description": "Local-first PWA e-book reader with AI thinking cards and domino reading plan.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0d0d0c",
   "theme_color": "#0d0d0c",
   "orientation": "any",
-  "icons": []
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
 }

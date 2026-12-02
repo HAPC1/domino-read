@@ -218,3 +218,94 @@ export function exportBookEpiloguePoster(input: {
   link.href = canvas.toDataURL('image/png');
   link.click();
 }
+
+export function exportQuoteSharePoster(input: {
+  quote: string;
+  bookTitle?: string;
+  dateKey: string;
+  note?: string;
+}): void {
+  const w = 1080;
+  const h = 1350;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  ctx.fillStyle = '#0D0D0C';
+  ctx.fillRect(0, 0, w, h);
+
+  const glow = ctx.createRadialGradient(w / 2, 160, 20, w / 2, 160, 560);
+  glow.addColorStop(0, 'rgba(199, 168, 123, 0.12)');
+  glow.addColorStop(1, 'rgba(13, 13, 12, 0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.fillStyle = '#151413';
+  ctx.strokeStyle = 'rgba(199, 168, 123, 0.28)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(64, 64, w - 128, h - 128, 32);
+  ctx.fill();
+  ctx.stroke();
+
+  // Giant decorative quote mark
+  ctx.fillStyle = 'rgba(199, 168, 123, 0.35)';
+  ctx.font = '700 120px Georgia, serif';
+  ctx.fillText('“', 110, 220);
+
+  // Main quote
+  ctx.fillStyle = '#ECEAE4';
+  ctx.font = '500 40px "Songti SC", "Noto Serif SC", Georgia, serif';
+  const qLines = wrapCanvasText(ctx, input.quote.trim(), w - 240, 11);
+  let y = 290;
+  for (const line of qLines) {
+    ctx.fillText(line, 120, y);
+    y += 62;
+  }
+
+  // Optional personal reflection / note
+  if (input.note?.trim()) {
+    y += 28;
+    ctx.strokeStyle = '#C7A87B';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(120, y - 24);
+    ctx.lineTo(120, y + 66);
+    ctx.stroke();
+
+    ctx.fillStyle = '#B8B2A8';
+    ctx.font = '400 28px "PingFang SC", system-ui, sans-serif';
+    const nLines = wrapCanvasText(ctx, input.note.trim(), w - 280, 3);
+    for (const nl of nLines) {
+      ctx.fillText(nl, 148, y);
+      y += 42;
+    }
+  }
+
+  // Attribution & watermark
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(120, h - 200);
+  ctx.lineTo(w - 120, h - 200);
+  ctx.stroke();
+
+  ctx.fillStyle = '#C7A87B';
+  ctx.font = '600 26px "PingFang SC", system-ui, sans-serif';
+  ctx.fillText(
+    input.bookTitle ? `《${input.bookTitle}》` : 'DominoRead 每日思考胶囊',
+    120,
+    h - 140,
+  );
+
+  ctx.fillStyle = '#8E8982';
+  ctx.font = '400 22px monospace';
+  ctx.fillText(`${input.dateKey} · DominoRead`, 120, h - 98);
+
+  const link = document.createElement('a');
+  link.download = `domino-read-quote-${input.dateKey}.png`;
+  link.href = canvas.toDataURL('image/png');
+  link.click();
+}

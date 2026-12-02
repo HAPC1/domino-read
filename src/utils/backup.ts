@@ -8,6 +8,19 @@ import { formatDateKey } from './date';
 
 export const BACKUP_SCHEMA_VERSION = 3;
 const SUPPORTED_VERSIONS = new Set([1, 2, 3]);
+const LAST_BACKUP_KEY = 'domino_read_last_backup_at';
+
+export function getDaysSinceLastBackup(): number | null {
+  try {
+    const raw = localStorage.getItem(LAST_BACKUP_KEY);
+    if (!raw) return null;
+    const ts = Number(raw);
+    if (!Number.isFinite(ts) || ts <= 0) return null;
+    return Math.max(0, Math.floor((Date.now() - ts) / 86400000));
+  } catch {
+    return null;
+  }
+}
 
 export async function exportLocalBackup(
   readingSkills?: ReadingSkill[],
@@ -56,6 +69,11 @@ export function downloadBackupFile(payload: BackupPayload): void {
   a.download = `domino-read-backup-${formatDateKey()}.json`;
   a.click();
   URL.revokeObjectURL(url);
+  try {
+    localStorage.setItem(LAST_BACKUP_KEY, String(Date.now()));
+  } catch {
+    // ignore
+  }
 }
 
 export async function importLocalBackup(
