@@ -299,11 +299,11 @@ export function CardsView() {
   return (
     <section className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
-        <div className="space-y-2">
-          <div className="flex items-center gap-2">
+        <div className="space-y-2.5 w-full sm:w-auto">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
             <h2 className="text-lg font-semibold tracking-tight">思考胶囊</h2>
             <div
-              className="inline-flex rounded-xl p-0.5 border"
+              className="grid grid-cols-3 sm:inline-flex rounded-xl p-1 border w-full sm:w-auto"
               style={{
                 backgroundColor: 'var(--surface-2)',
                 borderColor: 'var(--border)',
@@ -312,7 +312,7 @@ export function CardsView() {
               <button
                 type="button"
                 onClick={() => setViewMode('daily')}
-                className="px-2.5 py-1 rounded-lg text-xs inline-flex items-center gap-1 transition"
+                className="px-2.5 py-1.5 min-h-[36px] rounded-lg text-xs inline-flex items-center justify-center gap-1 transition whitespace-nowrap"
                 style={
                   viewMode === 'daily'
                     ? {
@@ -323,13 +323,13 @@ export function CardsView() {
                     : { color: 'var(--text-muted)' }
                 }
               >
-                <Layers className="w-3 h-3" />
+                <Layers className="w-3 h-3 shrink-0" />
                 <span>每日卡片</span>
               </button>
               <button
                 type="button"
                 onClick={() => setViewMode('puzzles')}
-                className="px-2.5 py-1 rounded-lg text-xs inline-flex items-center gap-1 transition"
+                className="px-2.5 py-1.5 min-h-[36px] rounded-lg text-xs inline-flex items-center justify-center gap-1 transition whitespace-nowrap"
                 style={
                   viewMode === 'puzzles'
                     ? {
@@ -340,13 +340,13 @@ export function CardsView() {
                     : { color: 'var(--text-muted)' }
                 }
               >
-                <PuzzleIcon className="w-3 h-3" />
-                <span>书拼图 ({puzzles.length})</span>
+                <PuzzleIcon className="w-3 h-3 shrink-0" />
+                <span>拼图 ({puzzles.length})</span>
               </button>
               <button
                 type="button"
                 onClick={() => setViewMode('memory')}
-                className="px-2.5 py-1 rounded-lg text-xs inline-flex items-center gap-1 transition"
+                className="px-2.5 py-1.5 min-h-[36px] rounded-lg text-xs inline-flex items-center justify-center gap-1 transition whitespace-nowrap"
                 style={
                   viewMode === 'memory'
                     ? {
@@ -357,8 +357,8 @@ export function CardsView() {
                     : { color: 'var(--text-muted)' }
                 }
               >
-                <UserCheck className="w-3 h-3" />
-                <span>个人画像 ({memories.length})</span>
+                <UserCheck className="w-3 h-3 shrink-0" />
+                <span>画像 ({memories.length})</span>
               </button>
             </div>
           </div>
