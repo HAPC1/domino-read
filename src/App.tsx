@@ -24,8 +24,10 @@ export default function App() {
     darkMode,
     toggleDarkMode,
     aiConfig,
+    immersiveReader,
     toastMessage,
   } = useAppStore();
+  const isImmersive = tab === 'reader' && immersiveReader;
   const [todayWords, setTodayWords] = useState(0);
   const [ready, setReady] = useState(false);
 
@@ -57,7 +59,9 @@ export default function App() {
   return (
     <div className="min-h-dvh flex flex-col">
       <header
-        className="sticky top-0 z-30 border-b backdrop-blur-xl"
+        className={`sticky top-0 z-30 border-b backdrop-blur-xl transition-all duration-200 ${
+          isImmersive ? 'hidden' : ''
+        }`}
         style={{
           paddingTop: 'var(--safe-top)',
           backgroundColor: 'color-mix(in srgb, var(--bg) 82%, transparent)',
@@ -132,7 +136,11 @@ export default function App() {
         </div>
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 pb-28">
+      <main
+        className={`flex-1 max-w-6xl w-full mx-auto ${
+          isImmersive ? 'px-2 sm:px-6 py-2 sm:py-4 pb-4' : 'px-4 sm:px-6 py-5 pb-24'
+        }`}
+      >
         {ready && tab === 'bookshelf' && <BookshelfView />}
         {ready && tab === 'reader' && (
           <ReaderView onWordsUpdated={refreshTodayWords} />
@@ -145,7 +153,9 @@ export default function App() {
       </main>
 
       <div
-        className="fixed bottom-0 sm:bottom-4 inset-x-0 z-30 flex justify-center pointer-events-none"
+        className={`fixed bottom-0 sm:bottom-4 inset-x-0 z-30 flex justify-center pointer-events-none transition-all duration-200 ${
+          isImmersive ? 'translate-y-24 opacity-0' : ''
+        }`}
         style={{ paddingBottom: 'var(--safe-bottom)' }}
       >
         <nav

@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import type { AIConfig, ReadingSkill } from '../types/domino';
 
 export type TabKey = 'bookshelf' | 'reader' | 'domino' | 'cards' | 'settings';
+export type PageMode = 'curl' | 'slide' | 'scroll';
+export type PaperTheme = 'auto' | 'ink' | 'parchment' | 'sage' | 'snow';
 
 export const AI_CONFIG_KEY = 'domino_read_ai_config_v1';
 export const THEME_KEY = 'domino_read_theme_v1';
@@ -97,6 +99,10 @@ interface AppState {
   darkMode: boolean;
   fontSize: number;
   fontStyle: 'serif' | 'sans';
+  lineHeight: number;
+  pageMode: PageMode;
+  paperTheme: PaperTheme;
+  immersiveReader: boolean;
   aiConfig: AIConfig;
   readingSkills: ReadingSkill[];
   continuationQuote: string | null;
@@ -106,6 +112,11 @@ interface AppState {
   toggleDarkMode: () => void;
   setFontSize: (size: number) => void;
   toggleFontStyle: () => void;
+  setLineHeight: (lh: number) => void;
+  setPageMode: (mode: PageMode) => void;
+  setPaperTheme: (theme: PaperTheme) => void;
+  setImmersiveReader: (val: boolean) => void;
+  toggleImmersiveReader: () => void;
   setAIConfig: (config: AIConfig) => void;
   addReadingSkill: (skill: Omit<ReadingSkill, 'id'>) => void;
   removeReadingSkill: (id: string) => void;
@@ -121,11 +132,15 @@ export const useAppStore = create<AppState>((set) => ({
   darkMode: loadInitialDarkMode(),
   fontSize: 16.5,
   fontStyle: 'serif',
+  lineHeight: 1.9,
+  pageMode: 'curl',
+  paperTheme: 'auto',
+  immersiveReader: false,
   aiConfig: loadInitialAIConfig(),
   readingSkills: loadInitialSkills(),
   continuationQuote: null,
   toastMessage: null,
-  setTab: (tab) => set({ tab }),
+  setTab: (tab) => set({ tab, immersiveReader: false }),
   setActiveBookId: (activeBookId) => set({ activeBookId }),
   toggleDarkMode: () =>
     set((s) => {
@@ -141,6 +156,12 @@ export const useAppStore = create<AppState>((set) => ({
     set({ fontSize: Math.max(13.5, Math.min(24, fontSize)) }),
   toggleFontStyle: () =>
     set((s) => ({ fontStyle: s.fontStyle === 'serif' ? 'sans' : 'serif' })),
+  setLineHeight: (lineHeight) => set({ lineHeight }),
+  setPageMode: (pageMode) => set({ pageMode }),
+  setPaperTheme: (paperTheme) => set({ paperTheme }),
+  setImmersiveReader: (immersiveReader) => set({ immersiveReader }),
+  toggleImmersiveReader: () =>
+    set((s) => ({ immersiveReader: !s.immersiveReader })),
   setAIConfig: (aiConfig) => {
     try {
       localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(aiConfig));
