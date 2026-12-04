@@ -1,0 +1,46 @@
+# 加进 /etc/caddy/Caddyfile 的片段（v1.1.1）
+#
+# 关键：API 的 handle 必须排在静态 handle 之前。
+# Caddy 的 try_files 属于 rewrite 阶段、先于 handle 执行；
+# 若把静态规则留在块级，/api/* 会被改写成 /index.html，返回 200 + HTML（静默失败）。
+
+http://read.hapc.store {
+	encode gzip zstd
+
+	# ---- 云存档 API ----
+	handle /api/* {
+		reverse_proxy 127.0.0.1:18300 {
+			flush_interval -1
+		}
+	}
+
+	# ---- 静态 PWA ----
+	handle {
+		root * /var/www/domino-read/dist
+
+		header {
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy        "no-referrer-when-downgrade"
+		}
+
+		# Vite 内容哈希分包：一年 immutable
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+
+		# 入口 / SW / 清单：禁止缓存，保证发版后平板立刻更新
+		@nocache path / /index.html /sw.js /manifest.webmanifest
+		header @nocache Cache-Control "no-cache, no-store, must-revalidate"
+
+		@manifest path /manifest.webmanifest
+		header @manifest Content-Type "application/manifest+json"
+
+		# SPA 路由回退
+		try_files {path} /index.html
+		file_server
+	}
+}
+
+# 生效前：
+#   caddy fmt --overwrite /etc/caddy/Caddyfile
+#   caddy validate --config /etc/caddy/Caddyfile
+#   systemctl reload caddy-direct      # 不要 restart，会断掉所有站点

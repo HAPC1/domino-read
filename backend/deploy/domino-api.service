@@ -1,0 +1,33 @@
+[Unit]
+Description=DominoRead cloud-save API (read.hapc.store /api/v1)
+Documentation=file:///opt/domino/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=domino
+Group=domino
+WorkingDirectory=/opt/domino
+EnvironmentFile=/etc/domino/env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_TRIM_THRESHOLD_=131072
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+ExecStart=/opt/domino/venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 18300 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1 --no-access-log --limit-concurrency 8
+Restart=always
+RestartSec=3
+MemoryMax=180M
+MemoryHigh=150M
+TasksMax=64
+LimitNOFILE=4096
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/domino
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

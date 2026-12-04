@@ -1,0 +1,10 @@
+[Unit]
+Description=DominoRead SQLite 热备份
+After=domino-api.service
+
+[Service]
+Type=oneshot
+User=domino
+Group=domino
+EnvironmentFile=/etc/domino/env
+ExecStart=/opt/domino/venv/bin/python /opt/domino/backup.py
