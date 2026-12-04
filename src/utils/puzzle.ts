@@ -83,3 +83,74 @@ export async function compressAndCropPlanImage(
   ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
   return canvas.toDataURL('image/jpeg', 0.85);
 }
+
+/**
+ * Compress a local image into a crisp sticker Data URL for IndexedDB storage.
+ * Preserves alpha transparency for PNG/WebP/GIF stickers; uses JPEG 0.86 for opaque photos.
+ */
+export async function compressStickerImage(
+  file: Blob,
+  maxEdge = 1024,
+): Promise<{ dataUrl: string; width: number; height: number; hasAlphaHint: boolean }> {
+  const rawUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('读取贴纸图片失败'));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('解析贴纸图片失败'));
+    el.src = rawUrl;
+  });
+
+  let outW = Math.max(1, img.width);
+  let outH = Math.max(1, img.height);
+  if (Math.max(outW, outH) > maxEdge) {
+    if (outW >= outH) {
+      outH = Math.max(1, Math.round((outH * maxEdge) / outW));
+      outW = maxEdge;
+    } else {
+      outW = Math.max(1, Math.round((outW * maxEdge) / outH));
+      outH = maxEdge;
+    }
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return { dataUrl: rawUrl, width: outW, height: outH, hasAlphaHint: false };
+  }
+
+  ctx.clearRect(0, 0, outW, outH);
+  ctx.drawImage(img, 0, 0, outW, outH);
+
+  const mime = (file.type || '').toLowerCase();
+  const mayHaveAlpha =
+    mime.includes('png') || mime.includes('webp') || mime.includes('gif');
+
+  let hasAlpha = false;
+  if (mayHaveAlpha) {
+    try {
+      const sample = ctx.getImageData(0, 0, outW, outH).data;
+      for (let i = 3; i < sample.length; i += 64) {
+        if (sample[i] < 245) {
+          hasAlpha = true;
+          break;
+        }
+      }
+    } catch {
+      hasAlpha = true;
+    }
+  }
+
+  const dataUrl = hasAlpha
+    ? canvas.toDataURL('image/png')
+    : canvas.toDataURL('image/jpeg', 0.86);
+
+  return { dataUrl, width: outW, height: outH, hasAlphaHint: hasAlpha };
+}

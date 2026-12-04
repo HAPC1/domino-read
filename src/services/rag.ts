@@ -97,6 +97,8 @@ export async function indexBookInBackground(
     }
 
     await db.transaction('rw', db.bookChunks, db.books, async () => {
+      const stillExists = await db.books.get(book.id);
+      if (!stillExists || stillExists.deletedAt) return;
       await db.bookChunks.where('bookId').equals(book.id).delete();
       if (chunks.length > 0) {
         await db.bookChunks.bulkPut(chunks);
@@ -158,6 +160,76 @@ export async function searchPuzzles(
     topK,
   );
   return ranked.map((r) => r.item);
+}
+
+export interface RelatedPuzzleMatch {
+  puzzle: Puzzle;
+  sharedTags: string[];
+  isCrossBook: boolean;
+  score: number;
+}
+
+/**
+ * Finds related historical puzzles via local BM25 + optional Embedding hybrid ranking,
+ * prioritizing cross-book collisions while gracefully falling back to same-book echoes.
+ */
+export function findRelatedCrossBookPuzzles(
+  target: Puzzle,
+  allPuzzles: Puzzle[],
+  topK = 3,
+): RelatedPuzzleMatch[] {
+  const candidates = allPuzzles.filter((p) => p.id !== target.id);
+  if (candidates.length === 0) return [];
+
+  const query = [
+    target.topicTitle,
+    target.aiSummary,
+    target.tags.join(' '),
+    target.insights.join(' '),
+    target.userAnchorQuote,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const ranked = rankHybridBM25AndVector(
+    query,
+    candidates,
+    getPuzzleTokens,
+    (p) => p.embedding,
+    target.embedding ?? null,
+    candidates.length,
+  );
+
+  const scoreMap = new Map<string, number>();
+  let maxScore = 0;
+  for (const r of ranked) {
+    scoreMap.set(r.item.id, r.score);
+    if (r.score > maxScore) maxScore = r.score;
+  }
+
+  const targetTagSet = new Set(target.tags.map((t) => t.toLowerCase()));
+  const scored: RelatedPuzzleMatch[] = [];
+
+  for (const cand of candidates) {
+    const rawScore = scoreMap.get(cand.id) ?? 0;
+    const normScore = maxScore > 0 ? rawScore / maxScore : 0;
+    const sharedTags = cand.tags.filter((t) => targetTagSet.has(t.toLowerCase()));
+    const isCrossBook = cand.bookId !== target.bookId;
+    const tagBonus = sharedTags.length * 0.35;
+    const crossBookBonus = isCrossBook ? 0.25 : 0;
+    const totalScore = normScore + tagBonus + crossBookBonus;
+
+    if (rawScore > 0 || sharedTags.length > 0) {
+      scored.push({
+        puzzle: cand,
+        sharedTags,
+        isCrossBook,
+        score: totalScore,
+      });
+    }
+  }
+
+  return scored.sort((a, b) => b.score - a.score).slice(0, topK);
 }
 
 export async function searchUserMemories(

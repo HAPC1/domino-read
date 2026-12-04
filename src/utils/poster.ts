@@ -1,4 +1,11 @@
-import type { DominoTile, Puzzle, ReadingPlan } from '../types/domino';
+import type {
+  DailyThoughtSnapshot,
+  DominoTile,
+  Puzzle,
+  ReadingPlan,
+} from '../types/domino';
+import { formatDurationMinutes } from './date';
+import { traceSquircleCanvas } from './squircle';
 
 export function buildPlanBookletMarkdown(
   plan: ReadingPlan,
@@ -86,6 +93,10 @@ function wrapCanvasText(
   return lines;
 }
 
+/**
+ * Exports a 3:4 Daylight Minimal Ins-gallery epilogue poster PNG
+ * with true continuous-curvature squircle card geometry.
+ */
 export function exportBookEpiloguePoster(input: {
   title: string;
   author?: string;
@@ -102,115 +113,121 @@ export function exportBookEpiloguePoster(input: {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
-  // Background
-  ctx.fillStyle = '#0D0D0C';
+  // Airy gallery off-white canvas
+  ctx.fillStyle = '#F7F7F5';
   ctx.fillRect(0, 0, w, h);
 
-  const glow = ctx.createRadialGradient(w / 2, 140, 20, w / 2, 140, 620);
-  glow.addColorStop(0, 'rgba(199, 168, 123, 0.14)');
-  glow.addColorStop(1, 'rgba(13, 13, 12, 0)');
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, 0, w, h);
-
-  // Outer card frame
-  ctx.fillStyle = '#151413';
-  ctx.strokeStyle = 'rgba(199, 168, 123, 0.28)';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.roundRect(64, 64, w - 128, h - 128, 32);
+  // Soft floating pure-white squircle card
+  ctx.save();
+  ctx.shadowColor = 'rgba(24, 24, 27, 0.06)';
+  ctx.shadowBlur = 42;
+  ctx.shadowOffsetY = 14;
+  ctx.fillStyle = '#FFFFFF';
+  traceSquircleCanvas(ctx, 72, 72, w - 144, h - 144, 56);
   ctx.fill();
+  ctx.restore();
+
+  ctx.strokeStyle = 'rgba(24, 24, 27, 0.06)';
+  ctx.lineWidth = 2;
+  traceSquircleCanvas(ctx, 72, 72, w - 144, h - 144, 56);
   ctx.stroke();
 
-  // Header label
-  ctx.fillStyle = '#C7A87B';
-  ctx.font = '600 22px system-ui, -apple-system, sans-serif';
-  ctx.fillText('DOMINOREAD · 书籍终章尾页', 120, 145);
+  // Top playful Morandi domino dots + header label
+  const dots = ['#8FB89D', '#8AB4D8', '#E6C982', '#DFA197', '#B5A8D5'];
+  dots.forEach((color, idx) => {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(144 + idx * 24, 152, 7, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  ctx.fillStyle = '#8A8A8E';
+  ctx.font = '600 22px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  ctx.fillText('DOMINOREAD · EPILOGUE', 278, 160);
 
   // Book title
-  ctx.fillStyle = '#ECEAE4';
-  ctx.font = '700 52px "Noto Serif SC", Georgia, serif';
-  const titleLines = wrapCanvasText(ctx, `《${input.title}》`, w - 240, 2);
-  let y = 230;
+  ctx.fillStyle = '#18181B';
+  ctx.font = '700 54px "PingFang SC", -apple-system, sans-serif';
+  const titleLines = wrapCanvasText(ctx, `《${input.title}》`, w - 280, 2);
+  let y = 260;
   for (const tl of titleLines) {
-    ctx.fillText(tl, 120, y);
-    y += 68;
+    ctx.fillText(tl, 136, y);
+    y += 72;
   }
 
-  ctx.fillStyle = '#8E8982';
-  ctx.font = '400 26px system-ui, -apple-system, sans-serif';
-  ctx.fillText(input.author || '本地精读藏书', 120, y + 6);
+  ctx.fillStyle = '#8A8A8E';
+  ctx.font = '400 26px "PingFang SC", -apple-system, sans-serif';
+  ctx.fillText(input.author || '本地精读藏书', 136, y + 6);
 
-  // Geometric constellation motif representing Puzzle pieces
+  // Soft geometric constellation representing puzzle units
   const motifCenterY = y + 170;
   ctx.save();
-  ctx.strokeStyle = 'rgba(199, 168, 123, 0.25)';
-  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = 'rgba(24, 24, 27, 0.07)';
+  ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.arc(w / 2, motifCenterY, 110, 0, Math.PI * 2);
+  ctx.arc(w / 2, motifCenterY, 108, 0, Math.PI * 2);
   ctx.stroke();
   ctx.beginPath();
-  ctx.arc(w / 2, motifCenterY, 68, 0, Math.PI * 2);
+  ctx.arc(w / 2, motifCenterY, 66, 0, Math.PI * 2);
   ctx.stroke();
 
-  const nodeCount = Math.max(3, Math.min(12, input.puzzleCount || 5));
+  const nodeCount = Math.max(3, Math.min(10, input.puzzleCount || 5));
   for (let i = 0; i < nodeCount; i++) {
     const angle = (i / nodeCount) * Math.PI * 2 - Math.PI / 2;
-    const nx = w / 2 + Math.cos(angle) * 90;
-    const ny = motifCenterY + Math.sin(angle) * 90;
-    ctx.fillStyle = i % 2 === 0 ? '#C7A87B' : '#7FA88C';
+    const nx = w / 2 + Math.cos(angle) * 88;
+    const ny = motifCenterY + Math.sin(angle) * 88;
+    ctx.fillStyle = dots[i % dots.length];
     ctx.beginPath();
-    ctx.arc(nx, ny, 7, 0, Math.PI * 2);
+    ctx.arc(nx, ny, 9, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();
 
-  // Tags
-  let tagX = 120;
-  const tagY = motifCenterY + 170;
-  ctx.font = '500 22px system-ui, -apple-system, sans-serif';
+  // Soft pastel pill tags
+  let tagX = 136;
+  const tagY = motifCenterY + 160;
+  ctx.font = '500 22px "PingFang SC", -apple-system, sans-serif';
   for (const tag of input.tags.slice(0, 4)) {
     const label = `#${tag}`;
-    const tw = ctx.measureText(label).width + 32;
-    if (tagX + tw > w - 120) break;
-    ctx.fillStyle = 'rgba(199, 168, 123, 0.12)';
-    ctx.strokeStyle = 'rgba(199, 168, 123, 0.3)';
-    ctx.beginPath();
-    ctx.roundRect(tagX, tagY, tw, 42, 21);
+    const tw = ctx.measureText(label).width + 36;
+    if (tagX + tw > w - 136) break;
+    ctx.fillStyle = '#F0F0ED';
+    traceSquircleCanvas(ctx, tagX, tagY, tw, 44, 22);
     ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = '#C7A87B';
-    ctx.fillText(label, tagX + 16, tagY + 28);
+    ctx.fillStyle = '#27272A';
+    ctx.fillText(label, tagX + 18, tagY + 29);
     tagX += tw + 14;
   }
 
   // Summary excerpt
-  const summaryStartY = tagY + 95;
-  ctx.fillStyle = '#DEDAD2';
-  ctx.font = '400 28px "Noto Serif SC", Georgia, serif';
+  const summaryStartY = tagY + 100;
+  ctx.fillStyle = '#27272A';
+  ctx.font = '400 29px "PingFang SC", -apple-system, sans-serif';
   const cleanSummary = (
     input.summary.trim() ||
     '一页思考，一颗拼图；合上书本时，真正留下的是你自己的问题与答案。'
   ).replace(/[#*`]/g, '');
-  const sLines = wrapCanvasText(ctx, cleanSummary, w - 240, 10);
+  const sLines = wrapCanvasText(ctx, cleanSummary, w - 272, 9);
   let sy = summaryStartY;
   for (const sl of sLines) {
-    ctx.fillText(sl, 120, sy);
-    sy += 46;
+    ctx.fillText(sl, 136, sy);
+    sy += 48;
   }
 
-  // Footer hairline & stats
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+  // Clean footer hairline & mono stats
+  ctx.strokeStyle = 'rgba(24, 24, 27, 0.08)';
+  ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.moveTo(120, h - 180);
-  ctx.lineTo(w - 120, h - 180);
+  ctx.moveTo(136, h - 190);
+  ctx.lineTo(w - 136, h - 190);
   ctx.stroke();
 
-  ctx.fillStyle = '#8E8982';
-  ctx.font = '500 24px monospace';
+  ctx.fillStyle = '#8A8A8E';
+  ctx.font = '500 23px ui-monospace, SFMono-Regular, Menlo, monospace';
   ctx.fillText(
     `${input.totalChars} 字 · ${input.puzzleCount} 块拼图 · ${new Date().toISOString().slice(0, 10)}`,
-    120,
-    h - 125,
+    136,
+    h - 132,
   );
 
   const link = document.createElement('a');
@@ -219,6 +236,10 @@ export function exportBookEpiloguePoster(input: {
   link.click();
 }
 
+/**
+ * Exports a 3:4 (1080×1440) Ins / Xiaohongshu Daylight Minimal Quoteshot PNG
+ * with continuous-curvature squircle card and soft Morandi color-block accents.
+ */
 export function exportQuoteSharePoster(input: {
   quote: string;
   bookTitle?: string;
@@ -226,86 +247,361 @@ export function exportQuoteSharePoster(input: {
   note?: string;
 }): void {
   const w = 1080;
-  const h = 1350;
+  const h = 1440;
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
-  ctx.fillStyle = '#0D0D0C';
+  // Airy Ins off-white background
+  ctx.fillStyle = '#F7F7F5';
   ctx.fillRect(0, 0, w, h);
 
-  const glow = ctx.createRadialGradient(w / 2, 160, 20, w / 2, 160, 560);
-  glow.addColorStop(0, 'rgba(199, 168, 123, 0.12)');
-  glow.addColorStop(1, 'rgba(13, 13, 12, 0)');
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, 0, w, h);
-
-  ctx.fillStyle = '#151413';
-  ctx.strokeStyle = 'rgba(199, 168, 123, 0.28)';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.roundRect(64, 64, w - 128, h - 128, 32);
+  // Subtle pastel decorative squircle accent behind card
+  ctx.fillStyle = 'rgba(143, 184, 157, 0.22)';
+  traceSquircleCanvas(ctx, 108, 92, 180, 180, 48);
   ctx.fill();
+
+  ctx.fillStyle = 'rgba(138, 180, 216, 0.18)';
+  traceSquircleCanvas(ctx, w - 270, h - 260, 170, 170, 46);
+  ctx.fill();
+
+  // Main pure-white floating squircle card
+  ctx.save();
+  ctx.shadowColor = 'rgba(24, 24, 27, 0.06)';
+  ctx.shadowBlur = 44;
+  ctx.shadowOffsetY = 16;
+  ctx.fillStyle = '#FFFFFF';
+  traceSquircleCanvas(ctx, 84, 112, w - 168, h - 224, 56);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.strokeStyle = 'rgba(24, 24, 27, 0.055)';
+  ctx.lineWidth = 2;
+  traceSquircleCanvas(ctx, 84, 112, w - 168, h - 224, 56);
   ctx.stroke();
 
-  // Giant decorative quote mark
-  ctx.fillStyle = 'rgba(199, 168, 123, 0.35)';
-  ctx.font = '700 120px Georgia, serif';
-  ctx.fillText('“', 110, 220);
+  // Top-left low-saturation Morandi accent pill
+  ctx.fillStyle = '#8FB89D';
+  traceSquircleCanvas(ctx, 148, 184, 52, 12, 6);
+  ctx.fill();
 
-  // Main quote
-  ctx.fillStyle = '#ECEAE4';
-  ctx.font = '500 40px "Songti SC", "Noto Serif SC", Georgia, serif';
-  const qLines = wrapCanvasText(ctx, input.quote.trim(), w - 240, 11);
-  let y = 290;
+  // Clean quote text with airy line height
+  ctx.fillStyle = '#18181B';
+  ctx.font = '500 42px "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif';
+  const qLines = wrapCanvasText(ctx, input.quote.trim(), w - 296, 10);
+  let y = 296;
   for (const line of qLines) {
-    ctx.fillText(line, 120, y);
-    y += 62;
+    ctx.fillText(line, 148, y);
+    y += 68;
   }
 
-  // Optional personal reflection / note
+  // Optional personal reflection in a soft recessed squircle block
   if (input.note?.trim()) {
     y += 28;
-    ctx.strokeStyle = '#C7A87B';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.moveTo(120, y - 24);
-    ctx.lineTo(120, y + 66);
-    ctx.stroke();
+    const nLines = wrapCanvasText(ctx, input.note.trim(), w - 344, 3);
+    const boxH = Math.max(88, nLines.length * 44 + 40);
+    ctx.fillStyle = '#F7F7F5';
+    traceSquircleCanvas(ctx, 148, y, w - 296, boxH, 24);
+    ctx.fill();
 
-    ctx.fillStyle = '#B8B2A8';
-    ctx.font = '400 28px "PingFang SC", system-ui, sans-serif';
-    const nLines = wrapCanvasText(ctx, input.note.trim(), w - 280, 3);
+    ctx.fillStyle = '#8AB4D8';
+    traceSquircleCanvas(ctx, 170, y + 22, 6, boxH - 44, 3);
+    ctx.fill();
+
+    ctx.fillStyle = '#52525B';
+    ctx.font = '400 27px "PingFang SC", -apple-system, sans-serif';
+    let ny = y + 48;
     for (const nl of nLines) {
-      ctx.fillText(nl, 148, y);
-      y += 42;
+      ctx.fillText(nl, 196, ny);
+      ny += 44;
     }
   }
 
-  // Attribution & watermark
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+  // Footer hairline & attribution
+  ctx.strokeStyle = 'rgba(24, 24, 27, 0.07)';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.moveTo(120, h - 200);
-  ctx.lineTo(w - 120, h - 200);
+  ctx.moveTo(148, h - 252);
+  ctx.lineTo(w - 148, h - 252);
   ctx.stroke();
 
-  ctx.fillStyle = '#C7A87B';
-  ctx.font = '600 26px "PingFang SC", system-ui, sans-serif';
+  ctx.fillStyle = '#18181B';
+  ctx.font = '600 28px "PingFang SC", -apple-system, sans-serif';
   ctx.fillText(
-    input.bookTitle ? `《${input.bookTitle}》` : 'DominoRead 每日思考胶囊',
-    120,
-    h - 140,
+    input.bookTitle ? `《${input.bookTitle}》` : 'DominoRead 思考胶囊',
+    148,
+    h - 192,
   );
 
-  ctx.fillStyle = '#8E8982';
-  ctx.font = '400 22px monospace';
-  ctx.fillText(`${input.dateKey} · DominoRead`, 120, h - 98);
+  ctx.fillStyle = '#8A8A8E';
+  ctx.font = '500 22px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.fillText(`${input.dateKey} · DominoRead`, 148, h - 150);
+
+  // Subtle 3-dot domino signature at bottom-right
+  const sigColors = ['#8FB89D', '#8AB4D8', '#DFA197'];
+  sigColors.forEach((c, idx) => {
+    ctx.fillStyle = c;
+    ctx.beginPath();
+    ctx.arc(w - 204 + idx * 24, h - 170, 7, 0, Math.PI * 2);
+    ctx.fill();
+  });
 
   const link = document.createElement('a');
   link.download = `domino-read-quote-${input.dateKey}.png`;
+  link.href = canvas.toDataURL('image/png');
+  link.click();
+}
+
+/**
+ * Exports a tall Ins-gallery Plan Graduation Poster PNG summarizing total days,
+ * reading words, total puzzles, reading time, a mini domino matrix, and top quotes.
+ */
+export function exportPlanGraduationPoster(input: {
+  plan: ReadingPlan;
+  tiles: DominoTile[];
+  puzzlesById: Map<string, Puzzle>;
+  snapshotsByDate?: Map<string, DailyThoughtSnapshot>;
+}): void {
+  const { plan, tiles, puzzlesById, snapshotsByDate } = input;
+  const w = 1080;
+  const h = 1620;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const completedDays = tiles.filter(
+    (t) => t.status === 'lit' || t.status === 'sealed' || t.status === 'rest',
+  ).length;
+  const totalWords = tiles.reduce((acc, t) => {
+    const snapWords = snapshotsByDate?.get(t.dateKey)?.readingWords ?? 0;
+    return acc + Math.max(t.readingWords ?? 0, snapWords);
+  }, 0);
+  const totalSeconds = tiles.reduce((acc, t) => {
+    const snapSecs = snapshotsByDate?.get(t.dateKey)?.readingSeconds ?? 0;
+    return acc + Math.max(t.readingSeconds ?? 0, snapSecs);
+  }, 0);
+
+  const uniquePuzzleIds = Array.from(
+    new Set(tiles.flatMap((t) => t.puzzleIds ?? [])),
+  );
+  const linkedPuzzles = uniquePuzzleIds
+    .map((id) => puzzlesById.get(id))
+    .filter((p): p is Puzzle => Boolean(p));
+
+  // Build up to 3 representative quotes from puzzles or daily snapshots
+  const quotes: Array<{ text: string; source: string }> = [];
+  for (const p of linkedPuzzles) {
+    if (quotes.length >= 3) break;
+    const text = p.insights[0] || p.aiSummary || p.userAnchorQuote;
+    if (text?.trim()) {
+      quotes.push({
+        text: text.trim(),
+        source: `《${p.bookTitle}》 · ${p.topicTitle}`,
+      });
+    }
+  }
+  if (quotes.length < 3 && snapshotsByDate) {
+    for (const tile of tiles) {
+      if (quotes.length >= 3) break;
+      const snap = snapshotsByDate.get(tile.dateKey);
+      const fallback =
+        snap?.highlights[0]?.text || snap?.userReflection || snap?.aiSummary;
+      if (fallback?.trim()) {
+        quotes.push({
+          text: fallback.trim(),
+          source: `Day ${tile.tileIndex + 1} · ${tile.dateKey}`,
+        });
+      }
+    }
+  }
+  if (quotes.length === 0) {
+    quotes.push({
+      text: '每一天的微小阅读推进，最终都将在推倒那一刻汇成清晰可见的思考轨迹。',
+      source: plan.title,
+    });
+  }
+
+  // Airy daylight off-white canvas
+  ctx.fillStyle = '#F7F7F5';
+  ctx.fillRect(0, 0, w, h);
+
+  // Floating pure-white squircle card
+  ctx.save();
+  ctx.shadowColor = 'rgba(24, 24, 27, 0.06)';
+  ctx.shadowBlur = 44;
+  ctx.shadowOffsetY = 14;
+  ctx.fillStyle = '#FFFFFF';
+  traceSquircleCanvas(ctx, 64, 64, w - 128, h - 128, 56);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.strokeStyle = 'rgba(24, 24, 27, 0.06)';
+  ctx.lineWidth = 2;
+  traceSquircleCanvas(ctx, 64, 64, w - 128, h - 128, 56);
+  ctx.stroke();
+
+  const morandi = ['#8FB89D', '#8AB4D8', '#E6C982', '#B5A8D5', '#DFA197'];
+
+  // Top domino dots + badge
+  morandi.forEach((color, idx) => {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(136 + idx * 24, 146, 7, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  ctx.fillStyle = '#8A8A8E';
+  ctx.font = '600 22px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+  ctx.fillText('DOMINOREAD · PLAN GRADUATION', 268, 154);
+
+  // Plan Title
+  ctx.fillStyle = '#18181B';
+  ctx.font = '700 50px "PingFang SC", -apple-system, sans-serif';
+  const titleLines = wrapCanvasText(ctx, plan.title, w - 272, 2);
+  let y = 248;
+  for (const tl of titleLines) {
+    ctx.fillText(tl, 132, y);
+    y += 66;
+  }
+
+  // Date span subtitle
+  const startKey = tiles[0]?.dateKey || '';
+  const endKey = tiles[tiles.length - 1]?.dateKey || '';
+  ctx.fillStyle = '#8A8A8E';
+  ctx.font = '500 24px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.fillText(
+    startKey && endKey ? `${startKey} — ${endKey}` : `${tiles.length} 天多米诺计划`,
+    132,
+    y + 4,
+  );
+  y += 56;
+
+  // 4-Metric Stat Cards
+  const stats = [
+    { label: '完成天数', value: `${completedDays}/${tiles.length}` },
+    {
+      label: '累计阅读',
+      value: totalWords >= 10000 ? `${(totalWords / 10000).toFixed(1)}万字` : `${totalWords}字`,
+    },
+    { label: '思考拼图', value: `${linkedPuzzles.length} 块` },
+    { label: '阅读投入', value: formatDurationMinutes(totalSeconds) },
+  ];
+  const statGap = 16;
+  const statW = (w - 264 - statGap * 3) / 4;
+  const statH = 116;
+  stats.forEach((s, idx) => {
+    const sx = 132 + idx * (statW + statGap);
+    ctx.fillStyle = '#F7F7F5';
+    traceSquircleCanvas(ctx, sx, y, statW, statH, 22);
+    ctx.fill();
+
+    ctx.fillStyle = '#8A8A8E';
+    ctx.font = '500 20px "PingFang SC", -apple-system, sans-serif';
+    ctx.fillText(s.label, sx + 20, y + 40);
+
+    ctx.fillStyle = '#18181B';
+    ctx.font = '700 28px "PingFang SC", -apple-system, sans-serif';
+    const valStr = s.value.length > 8 ? s.value.slice(0, 8) : s.value;
+    ctx.fillText(valStr, sx + 20, y + 86);
+  });
+  y += statH + 44;
+
+  // Mini Domino Matrix Visual
+  const matrixCols = Math.min(10, Math.max(5, plan.gridCols || 7));
+  const matrixRows = Math.ceil(tiles.length / matrixCols);
+  const maxMatrixH = 260;
+  const cellGap = 10;
+  const maxCellW = (w - 264 - cellGap * (matrixCols - 1)) / matrixCols;
+  const maxCellH = (maxMatrixH - cellGap * (matrixRows - 1)) / Math.max(1, matrixRows);
+  const cellSize = Math.max(16, Math.min(48, Math.floor(Math.min(maxCellW, maxCellH))));
+  const matrixTotalW = matrixCols * cellSize + (matrixCols - 1) * cellGap;
+  const matrixStartX = (w - matrixTotalW) / 2;
+
+  ctx.fillStyle = '#8A8A8E';
+  ctx.font = '600 20px "PingFang SC", -apple-system, sans-serif';
+  ctx.fillText('多米诺足迹矩阵', 132, y);
+  y += 24;
+
+  tiles.forEach((tile, idx) => {
+    const r = Math.floor(idx / matrixCols);
+    const c = idx % matrixCols;
+    const cx = matrixStartX + c * (cellSize + cellGap);
+    const cy = y + r * (cellSize + cellGap);
+    if (cy + cellSize > y + maxMatrixH + 20) return;
+
+    const isLit = tile.status === 'lit' || tile.status === 'sealed';
+    const isRest = tile.status === 'rest';
+    ctx.fillStyle = isLit
+      ? morandi[idx % morandi.length]
+      : isRest
+        ? '#D6E6F3'
+        : '#EBEBE7';
+    traceSquircleCanvas(ctx, cx, cy, cellSize, cellSize, Math.min(12, cellSize * 0.3));
+    ctx.fill();
+  });
+
+  const usedRows = Math.min(matrixRows, Math.floor((maxMatrixH + 20) / (cellSize + cellGap)));
+  y += Math.max(cellSize, usedRows * (cellSize + cellGap)) + 44;
+
+  // Representative Quotes Section
+  ctx.fillStyle = '#8A8A8E';
+  ctx.font = '600 20px "PingFang SC", -apple-system, sans-serif';
+  ctx.fillText('代表思考与金句摘录', 132, y);
+  y += 26;
+
+  for (let i = 0; i < quotes.length; i++) {
+    const q = quotes[i];
+    ctx.font = '400 26px "PingFang SC", -apple-system, sans-serif';
+    const qLines = wrapCanvasText(ctx, q.text.replace(/[#*`]/g, ''), w - 340, 3);
+    const boxH = qLines.length * 40 + 78;
+    if (y + boxH > h - 220) break;
+
+    ctx.fillStyle = '#F7F7F5';
+    traceSquircleCanvas(ctx, 132, y, w - 264, boxH, 24);
+    ctx.fill();
+
+    // Left accent strip
+    ctx.fillStyle = morandi[i % morandi.length];
+    traceSquircleCanvas(ctx, 154, y + 22, 6, boxH - 44, 3);
+    ctx.fill();
+
+    ctx.fillStyle = '#18181B';
+    ctx.font = '400 26px "PingFang SC", -apple-system, sans-serif';
+    let qy = y + 48;
+    for (const line of qLines) {
+      ctx.fillText(line, 180, qy);
+      qy += 40;
+    }
+
+    ctx.fillStyle = '#8A8A8E';
+    ctx.font = '500 20px "PingFang SC", -apple-system, sans-serif';
+    ctx.fillText(`—— ${q.source.slice(0, 36)}`, 180, qy + 8);
+
+    y += boxH + 20;
+  }
+
+  // Footer hairline & signature
+  ctx.strokeStyle = 'rgba(24, 24, 27, 0.08)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(132, h - 186);
+  ctx.lineTo(w - 132, h - 186);
+  ctx.stroke();
+
+  ctx.fillStyle = '#18181B';
+  ctx.font = '600 26px "PingFang SC", -apple-system, sans-serif';
+  ctx.fillText('DominoRead · 多米诺结业纪念', 132, h - 132);
+
+  ctx.fillStyle = '#8A8A8E';
+  ctx.font = '500 22px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.fillText(new Date().toISOString().slice(0, 10), w - 270, h - 132);
+
+  const link = document.createElement('a');
+  link.download = `${plan.title}-graduation-poster.png`;
   link.href = canvas.toDataURL('image/png');
   link.click();
 }

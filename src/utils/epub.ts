@@ -1,4 +1,4 @@
-import JSZip from 'jszip';
+import type JSZip from 'jszip';
 import type { BookChapter, BookFormat } from '../types/domino';
 import { createId } from './date';
 
@@ -281,6 +281,11 @@ export async function parseBookFile(file: File): Promise<ParsedBookResult> {
   const lower = file.name.toLowerCase();
   const baseName = file.name.replace(/\.(epub|txt)$/i, '');
 
+  if (lower.endsWith('.pdf')) {
+    const { parsePdfFile } = await import('./pdf');
+    return parsePdfFile(file);
+  }
+
   if (lower.endsWith('.txt')) {
     const raw = decodeTextBuffer(await file.arrayBuffer());
     const paragraphs = splitTextToParagraphs(raw);
@@ -298,9 +303,10 @@ export async function parseBookFile(file: File): Promise<ParsedBookResult> {
   }
 
   if (lower.endsWith('.epub')) {
+    const { default: JSZip } = await import('jszip');
     const zip = await JSZip.loadAsync(await file.arrayBuffer());
     const containerXml = await zip.file('META-INF/container.xml')?.async('string');
-    const opfPath = containerXml?.match(/full-path="([^"]+)"/)?.[1] ?? '';
+    const opfPath = containerXml?.match(/full-path=["']([^"']+)["']/)?.[1] ?? '';
     const opfDir = opfPath.includes('/')
       ? opfPath.slice(0, opfPath.lastIndexOf('/') + 1)
       : '';

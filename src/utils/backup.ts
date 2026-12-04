@@ -6,8 +6,8 @@ import type {
 } from '../types/domino';
 import { formatDateKey } from './date';
 
-export const BACKUP_SCHEMA_VERSION = 3;
-const SUPPORTED_VERSIONS = new Set([1, 2, 3]);
+export const BACKUP_SCHEMA_VERSION = 6;
+const SUPPORTED_VERSIONS = new Set([1, 2, 3, 4, 5, 6]);
 const LAST_BACKUP_KEY = 'domino_read_last_backup_at';
 
 export function getDaysSinceLastBackup(): number | null {
@@ -32,6 +32,9 @@ export async function exportLocalBackup(
     dailyThoughtSnapshots,
     puzzles,
     userMemories,
+    canvasNodes,
+    canvasEdges,
+    canvasStrokes,
   ] = await Promise.all([
     db.books.toArray(),
     db.readingPlans.toArray(),
@@ -39,6 +42,9 @@ export async function exportLocalBackup(
     db.dailyThoughtSnapshots.toArray(),
     db.puzzles.toArray(),
     db.userMemories.toArray(),
+    db.canvasNodes.toArray(),
+    db.canvasEdges.toArray(),
+    db.canvasStrokes.toArray(),
   ]);
 
   const booksMeta = books.map(({ fileBlob: _omit, ...meta }) => ({
@@ -55,6 +61,9 @@ export async function exportLocalBackup(
     dailyThoughtSnapshots,
     puzzles,
     userMemories,
+    canvasNodes,
+    canvasEdges,
+    canvasStrokes,
     ...(readingSkills ? { readingSkills } : {}),
   };
 }
@@ -67,8 +76,11 @@ export function downloadBackupFile(payload: BackupPayload): void {
   const a = document.createElement('a');
   a.href = url;
   a.download = `domino-read-backup-${formatDateKey()}.json`;
+  a.style.display = 'none';
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(url);
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   try {
     localStorage.setItem(LAST_BACKUP_KEY, String(Date.now()));
   } catch {
@@ -94,6 +106,9 @@ export async function importLocalBackup(
       db.readingPlans,
       db.dominoTiles,
       db.dailyThoughtSnapshots,
+      db.canvasNodes,
+      db.canvasEdges,
+      db.canvasStrokes,
     ],
     async () => {
       if (mode === 'replace') {
@@ -105,6 +120,9 @@ export async function importLocalBackup(
           db.readingPlans.clear(),
           db.dominoTiles.clear(),
           db.dailyThoughtSnapshots.clear(),
+          db.canvasNodes.clear(),
+          db.canvasEdges.clear(),
+          db.canvasStrokes.clear(),
         ]);
       }
 
@@ -126,7 +144,13 @@ export async function importLocalBackup(
       }
 
       if (payload.readingPlans?.length) {
-        await db.readingPlans.bulkPut(payload.readingPlans);
+        await db.readingPlans.bulkPut(
+          payload.readingPlans.map((plan) => ({
+            ...plan,
+            archivedAt: plan.archivedAt ?? null,
+            deletedAt: plan.deletedAt ?? null,
+          })),
+        );
       }
       if (payload.dominoTiles?.length) {
         await db.dominoTiles.bulkPut(payload.dominoTiles);
@@ -135,10 +159,43 @@ export async function importLocalBackup(
         await db.dailyThoughtSnapshots.bulkPut(payload.dailyThoughtSnapshots);
       }
       if (payload.puzzles?.length) {
-        await db.puzzles.bulkPut(payload.puzzles);
+        await db.puzzles.bulkPut(
+          payload.puzzles.map((p) => ({
+            ...p,
+            tags: Array.isArray(p.tags) ? p.tags : [],
+            insights: Array.isArray(p.insights) ? p.insights : [],
+            citations: Array.isArray(p.citations) ? p.citations : [],
+            rawChatTurns: Array.isArray(p.rawChatTurns) ? p.rawChatTurns : [],
+          })),
+        );
       }
       if (payload.userMemories?.length) {
         await db.userMemories.bulkPut(payload.userMemories);
+      }
+      if (payload.canvasNodes?.length) {
+        await db.canvasNodes.bulkPut(
+          payload.canvasNodes.map((n) => ({
+            ...n,
+            deletedAt: n.deletedAt ?? null,
+          })),
+        );
+      }
+      if (payload.canvasEdges?.length) {
+        await db.canvasEdges.bulkPut(
+          payload.canvasEdges.map((e) => ({
+            ...e,
+            deletedAt: e.deletedAt ?? null,
+          })),
+        );
+      }
+      if (payload.canvasStrokes?.length) {
+        await db.canvasStrokes.bulkPut(
+          payload.canvasStrokes.map((s) => ({
+            ...s,
+            points: Array.isArray(s.points) ? s.points : [],
+            deletedAt: s.deletedAt ?? null,
+          })),
+        );
       }
     },
   );

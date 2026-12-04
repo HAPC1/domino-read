@@ -4,12 +4,12 @@
   "description": "Local-first PWA e-book reader with AI thinking cards and domino reading plan.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0d0d0c",
-  "theme_color": "#0d0d0c",
+  "background_color": "#f7f7f5",
+  "theme_color": "#f7f7f5",
   "orientation": "any",
   "icons": [
     {
-      "src": "/icon.svg",
+      "src": "/icon-v2.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any maskable"

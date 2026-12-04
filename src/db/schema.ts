@@ -2,6 +2,9 @@ import Dexie, { type EntityTable } from 'dexie';
 import type {
   BookChunk,
   BookRecord,
+  CanvasEdgeRecord,
+  CanvasNodeRecord,
+  CanvasStrokeRecord,
   DailyThoughtSnapshot,
   DominoTile,
   Puzzle,
@@ -17,6 +20,9 @@ export class DominoReadDB extends Dexie {
   readingPlans!: EntityTable<ReadingPlan, 'id'>;
   dominoTiles!: EntityTable<DominoTile, 'id'>;
   dailyThoughtSnapshots!: EntityTable<DailyThoughtSnapshot, 'id'>;
+  canvasNodes!: EntityTable<CanvasNodeRecord, 'id'>;
+  canvasEdges!: EntityTable<CanvasEdgeRecord, 'id'>;
+  canvasStrokes!: EntityTable<CanvasStrokeRecord, 'id'>;
 
   constructor() {
     super('DominoReadDB');
@@ -36,6 +42,39 @@ export class DominoReadDB extends Dexie {
       readingPlans: 'id, status, updatedAt, deletedAt',
       dominoTiles: 'id, &[planId+tileIndex], planId, dateKey, status',
       dailyThoughtSnapshots: 'id, tileId, dateKey, createdAt',
+    });
+
+    this.version(3).stores({
+      books: 'id, format, category, ragStatus, lastReadAt, updatedAt, deletedAt',
+      bookChunks: 'id, bookId, chapterIndex',
+      puzzles: 'id, bookId, dateKey, chapterIndex, createdAt',
+      userMemories: 'id, category, updatedAt',
+      readingPlans: 'id, status, updatedAt, deletedAt',
+      dominoTiles: 'id, &[planId+tileIndex], planId, dateKey, status',
+      dailyThoughtSnapshots: 'id, tileId, dateKey, createdAt',
+    });
+
+    this.version(4).stores({
+      books: 'id, format, category, ragStatus, lastReadAt, updatedAt, deletedAt',
+      bookChunks: 'id, bookId, chapterIndex',
+      puzzles: 'id, bookId, dateKey, chapterIndex, *tags, createdAt',
+      userMemories: 'id, category, updatedAt',
+      readingPlans: 'id, status, archivedAt, updatedAt, deletedAt',
+      dominoTiles: 'id, &[planId+tileIndex], planId, dateKey, status',
+      dailyThoughtSnapshots: 'id, tileId, dateKey, createdAt',
+    });
+
+    this.version(5).stores({
+      books: 'id, format, category, ragStatus, lastReadAt, updatedAt, deletedAt',
+      bookChunks: 'id, bookId, chapterIndex',
+      puzzles: 'id, bookId, dateKey, chapterIndex, *tags, createdAt',
+      userMemories: 'id, category, updatedAt',
+      readingPlans: 'id, status, archivedAt, updatedAt, deletedAt',
+      dominoTiles: 'id, &[planId+tileIndex], planId, dateKey, status',
+      dailyThoughtSnapshots: 'id, tileId, dateKey, createdAt',
+      canvasNodes: 'id, type, puzzleId, bookId, tileId, updatedAt, deletedAt',
+      canvasEdges: 'id, fromNodeId, toNodeId, updatedAt, deletedAt',
+      canvasStrokes: 'id, tool, updatedAt, deletedAt',
     });
   }
 }
