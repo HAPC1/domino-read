@@ -1,5 +1,5 @@
-const CACHE_NAME = 'domino-read-shell-v2';
-const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icon.svg'];
+const CACHE_NAME = 'domino-read-shell-v4';
+const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icon-v2.svg'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -33,17 +33,24 @@ self.addEventListener('fetch', (event) => {
   // Only cache same-origin static assets & shell; never intercept BYOK AI calls
   if (url.origin !== self.location.origin) return;
 
-  if (req.mode === 'navigate') {
+  // Network-first for HTML navigation & hashed JS/CSS chunks so updates never stall
+  if (req.mode === 'navigate' || url.pathname.startsWith('/assets/')) {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          const copy = res.clone();
-          void caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+          if (res.ok) {
+            const copy = res.clone();
+            void caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+          }
           return res;
         })
         .catch(async () => {
           const cached = await caches.match(req);
-          return cached || (await caches.match('/index.html')) || Response.error();
+          if (cached) return cached;
+          if (req.mode === 'navigate') {
+            return (await caches.match('/index.html')) || Response.error();
+          }
+          return Response.error();
         }),
     );
     return;

@@ -3,20 +3,40 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
-  BookMarked,
+  ArrowUpDown,
+  Bookmark,
+  BookOpen,
   Check,
+  ChevronDown,
   ChevronLeft,
-  Highlighter,
+  ChevronRight,
+  Copy,
+  Eye,
   Image as ImageIcon,
   List,
+  MessageCircle,
+  Mic,
+  MicOff,
+  Moon,
+  PenTool,
   Puzzle as PuzzleIcon,
+  RefreshCw,
   Search,
   Sparkles,
   Square,
+  Sun,
   Trash2,
   Type,
+  Undo2,
   X,
 } from 'lucide-react';
+import { BookEpiloguePuzzlePage } from './BookEpiloguePuzzlePage';
+import { TouchAnnotationLayer } from './TouchAnnotationLayer';
+import {
+  PuzzleDropSealOverlay,
+  type SealedPuzzleCeremony,
+} from '../../components/PuzzleDropSealOverlay';
+import { useVoiceInput } from '../../hooks/useVoiceInput';
 import { db } from '../../db/schema';
 import {
   appendChatTurns,
@@ -24,29 +44,41 @@ import {
   type BookHighlightEntry,
   getHighlightsByBook,
   getOrCreateTodaySnapshot,
+  recordReadingSeconds,
   recordReadingWords,
   removeHighlightFromSnapshot,
   savePuzzleAndLinkDomino,
+  sealChatTurnsIntoPuzzle,
 } from '../../db/repository';
 import {
   distillPuzzleFromChat,
+  generateChapterOutline,
   requestChatCompletionStream,
   requestEmbeddings,
 } from '../../services/ai';
 import { indexBookInBackground, routeAndRetrieve } from '../../services/rag';
-import { playPageTurnSound } from '../../services/sound';
+import { playDominoClack, playPageTurnSound } from '../../services/sound';
 import {
   type PageMode,
   type PaperTheme,
   useAppStore,
 } from '../../store/useAppStore';
 import type {
+  BookBookmark,
+  BookChapterOutline,
   BookRecord,
   ChatTurnSnapshot,
   HighlightColor,
+  InkStrokeRecord,
+  Puzzle,
   PuzzleCitation,
 } from '../../types/domino';
-import { createId, formatDateKey } from '../../utils/date';
+import {
+  createId,
+  formatDateKey,
+  formatDateTime,
+  formatTimeOnly,
+} from '../../utils/date';
 import { exportQuoteSharePoster } from '../../utils/poster';
 import { tokenizeText } from '../../utils/tokenizer';
 
@@ -59,10 +91,10 @@ const HIGHLIGHT_COLORS: Array<{
   label: string;
   swatch: string;
 }> = [
-  { key: 'amber', label: '砂金', swatch: '#c7a87b' },
-  { key: 'sage', label: '鼠尾草', swatch: '#7fa88c' },
-  { key: 'sky', label: '雾蓝', swatch: '#789ebe' },
-  { key: 'rose', label: '枯玫瑰', swatch: '#c48686' },
+  { key: 'amber', label: '奶油黄', swatch: '#e6c982' },
+  { key: 'sage', label: '抹茶绿', swatch: '#8fb89d' },
+  { key: 'sky', label: '雾霾蓝', swatch: '#8ab4d8' },
+  { key: 'rose', label: '蜜桃粉', swatch: '#dfa197' },
 ];
 
 const PAPER_THEMES: Array<{
@@ -71,26 +103,26 @@ const PAPER_THEMES: Array<{
   bg: string;
   fg: string;
 }> = [
-  { key: 'auto', label: '跟随', bg: 'var(--surface)', fg: 'var(--text)' },
-  { key: 'ink', label: '深墨', bg: '#0D0D0C', fg: '#DEDAD2' },
-  { key: 'parchment', label: '羊皮', bg: '#F4ECD8', fg: '#2B241C' },
-  { key: 'sage', label: '豆沙', bg: '#DCE6DC', fg: '#1F2B22' },
-  { key: 'snow', label: '极简', bg: '#FFFFFF', fg: '#1C1917' },
+  { key: 'snow', label: '极简白', bg: '#FFFFFF', fg: '#18181B' },
+  { key: 'fog', label: '柔雾灰', bg: '#F7F7F5', fg: '#27272A' },
+  { key: 'sage', label: '淡抹茶', bg: '#EEF4F0', fg: '#1E2D24' },
+  { key: 'parchment', label: '微暖米', bg: '#F9F6EE', fg: '#2C2822' },
+  { key: 'ink', label: '夜间炭', bg: '#111112', fg: '#E4E4E7' },
 ];
 
 const PAGE_MODES: Array<{ key: PageMode; label: string }> = [
-  { key: 'curl', label: '拟真' },
+  { key: 'curl', label: '仿真' },
   { key: 'slide', label: '平移' },
-  { key: 'scroll', label: '滚动' },
+  { key: 'scroll', label: '上下' },
 ];
 
-const LINE_HEIGHTS: Array<{ value: number; label: string }> = [
-  { value: 1.65, label: '紧凑' },
-  { value: 1.9, label: '适中' },
-  { value: 2.2, label: '宽松' },
-];
+const SPREAD_GAP = 64;
+const SINGLE_GAP = 32;
 
-const PAGE_GAP = 32;
+function getNowClock(): string {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
 
 function renderParagraphWithHighlights(
   paragraph: string,
@@ -160,95 +192,287 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     activeBookId,
     setActiveBookId,
     setTab,
+    darkMode,
+    toggleDarkMode,
     fontSize,
     setFontSize,
     fontStyle,
     toggleFontStyle,
     lineHeight,
     setLineHeight,
+    paragraphGap,
+    setParagraphGap,
+    pageMarginX,
+    setPageMarginX,
     pageMode,
     setPageMode,
     paperTheme,
     setPaperTheme,
-    immersiveReader,
-    setImmersiveReader,
-    toggleImmersiveReader,
+    readerBrightness,
+    setReaderBrightness,
+    eyeCareWarmth,
+    toggleEyeCareWarmth,
+    twoPageSpread,
+    toggleTwoPageSpread,
+    showParaBubbles,
+    toggleShowParaBubbles,
     aiConfig,
     readingSkills,
     continuationQuote,
     setContinuationQuote,
+    pendingReaderJump,
+    setPendingReaderJump,
     showToast,
   } = useAppStore();
 
   const [book, setBook] = useState<BookRecord | null>(null);
   const [bookHighlights, setBookHighlights] = useState<BookHighlightEntry[]>([]);
-  const [selectedQuote, setSelectedQuote] = useState('');
-  const [highlightColor, setHighlightColor] = useState<HighlightColor>('amber');
-  const [inspectedHighlight, setInspectedHighlight] =
-    useState<BookHighlightEntry | null>(null);
-  const [showToc, setShowToc] = useState(false);
-  const [showTypography, setShowTypography] = useState(false);
-  const [showBookSearch, setShowBookSearch] = useState(false);
-  const [bookSearchQuery, setBookSearchQuery] = useState('');
+  const [bookPuzzles, setBookPuzzles] = useState<Puzzle[]>([]);
+  const [clockText, setClockText] = useState(getNowClock);
 
-  // Pagination & 3D curl state
+  // Viewport & responsive 2-page spread state
+  const [isWideViewport, setIsWideViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 900 : false,
+  );
   const [pageIndex, setPageIndex] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
   const [pageWidth, setPageWidth] = useState(0);
   const [curlAnim, setCurlAnim] = useState<'next' | 'prev' | null>(null);
-  const viewportRef = useRef<HTMLDivElement | null>(null);
-  const trackRef = useRef<HTMLDivElement | null>(null);
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
-  const awardedPagesRef = useRef<Set<string>>(new Set());
-  const pendingLastPageRef = useRef(false);
 
+  // WeRead-style 2-level HUD & drawers
+  const [showHud, setShowHud] = useState(false);
+  const [showTypography, setShowTypography] = useState(false);
+  const [showToc, setShowToc] = useState(false);
+  const [tocTab, setTocTab] = useState<'chapters' | 'bookmarks' | 'highlights' | 'puzzles'>('chapters');
+  const [tocReversed, setTocReversed] = useState(false);
+  const [showBookSearch, setShowBookSearch] = useState(false);
+  const [bookSearchQuery, setBookSearchQuery] = useState('');
+  const [showEpilogue, setShowEpilogue] = useState(false);
+  const [annotateMode, setAnnotateMode] = useState(false);
+  const [expandedOutlineIds, setExpandedOutlineIds] = useState<Set<string>>(new Set());
+  const [generatingOutlineIds, setGeneratingOutlineIds] = useState<Set<string>>(new Set());
+  const [batchOutlineProgress, setBatchOutlineProgress] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
+  const outlineAbortRef = useRef<AbortController | null>(null);
+
+  // Citation jump return anchor ("↩ 返回第 X 章")
+  const [returnAnchor, setReturnAnchor] = useState<{
+    chapterIndex: number;
+    pageIndex: number;
+    chapterTitle: string;
+  } | null>(null);
+
+  // Selection, highlight & private paragraph bubble state
+  const [selectedQuote, setSelectedQuote] = useState('');
+  const [selectionSide, setSelectionSide] = useState<'left' | 'right'>('left');
+  const [highlightColor, setHighlightColor] = useState<HighlightColor>('amber');
+  const [inspectedHighlight, setInspectedHighlight] =
+    useState<BookHighlightEntry | null>(null);
+  const [showNoteComposer, setShowNoteComposer] = useState(false);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [inspectedBubble, setInspectedBubble] = useState<{
+    notes: BookHighlightEntry[];
+    puzzles: Puzzle[];
+  } | null>(null);
+
+  // Smart Page-Over AI Companion state ('left' | 'right' | 'float' | 'bottom' | null) + drag resize
+  const [aiPanelSide, setAiPanelSide] = useState<'left' | 'right' | 'float' | 'bottom' | null>(null);
+  const [aiWidthPct, setAiWidthPct] = useState(48);
+  const [aiHeightVh, setAiHeightVh] = useState(66);
+  const resizingRef = useRef<{
+    axis: 'x' | 'y';
+    startPos: number;
+    startVal: number;
+    invert: boolean;
+  } | null>(null);
   const [activeQuoteForAI, setActiveQuoteForAI] = useState('');
-  const [showMobileAI, setShowMobileAI] = useState(false);
   const [chatHistory, setChatHistory] = useState<ChatTurnSnapshot[]>([]);
   const [streamingContent, setStreamingContent] = useState('');
   const [chatInput, setChatInput] = useState('');
+  const [interimChatVoice, setInterimChatVoice] = useState('');
   const [sending, setSending] = useState(false);
+
+  const aiVoice = useVoiceInput({
+    onTranscript: (text) =>
+      setChatInput((prev) => (prev ? `${prev} ${text}` : text)),
+    onInterim: setInterimChatVoice,
+    onError: (msg) => showToast(msg),
+  });
+
+  const noteVoice = useVoiceInput({
+    onTranscript: (text) =>
+      setNoteDraft((prev) => (prev ? `${prev} ${text}` : text)),
+    onError: (msg) => showToast(msg),
+  });
   const [savingPuzzle, setSavingPuzzle] = useState(false);
+  const [sealedCeremony, setSealedCeremony] =
+    useState<SealedPuzzleCeremony | null>(null);
   const [unsavedTurns, setUnsavedTurns] = useState(0);
-  const [dismissArchivePrompt, setDismissArchivePrompt] = useState(false);
-  const [pendingScrollPara, setPendingScrollPara] = useState<number | null>(null);
+  const [pendingScrollTarget, setPendingScrollTarget] = useState<{
+    chapterIndex: number;
+    paraIndex: number;
+  } | null>(null);
+
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const awardedPagesRef = useRef<Set<string>>(new Set());
+  const awardedWordsByChapterRef = useRef<Map<string, number>>(new Map());
+  const pendingLastPageRef = useRef(false);
+  const pendingRestorePageRef = useRef<number | null>(null);
+  const hydratedBookIdRef = useRef<string | null>(null);
+  const scrollSaveTimerRef = useRef<number | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
+  // Live clock tick (every 30s)
+  useEffect(() => {
+    const id = window.setInterval(() => setClockText(getNowClock()), 30000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Track viewport width for 2-page spread threshold (>= 900px)
+  useEffect(() => {
+    const onResize = () => setIsWideViewport(window.innerWidth >= 900);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
   const loadBookAndTodayChat = useCallback(async () => {
-    const target = activeBookId
-      ? await db.books.get(activeBookId)
+    const requestedBookId = activeBookId;
+    const target = requestedBookId
+      ? await db.books.get(requestedBookId)
       : await db.books.toCollection().first();
     if (target) {
       setBook(target);
-      if (target.id !== activeBookId) setActiveBookId(target.id);
-      const hls = await getHighlightsByBook(target.id);
+      if (target.id !== requestedBookId) setActiveBookId(target.id);
+      if (hydratedBookIdRef.current !== target.id) {
+        hydratedBookIdRef.current = target.id;
+        if (typeof target.lastPageIndex === 'number' && target.lastPageIndex > 0) {
+          pendingRestorePageRef.current = target.lastPageIndex;
+        }
+      }
+      const [hls, pzs] = await Promise.all([
+        getHighlightsByBook(target.id),
+        db.puzzles.where('bookId').equals(target.id).reverse().toArray(),
+      ]);
+      if (useAppStore.getState().activeBookId !== target.id) return;
       setBookHighlights(hls);
+      setBookPuzzles(pzs);
+      const todaySnap = await getOrCreateTodaySnapshot();
+      // Strictly isolate active AI conversation to the current book & unsealed turns
+      const activeBookTurns = todaySnap.aiChatSnapshot.filter(
+        (t) => t.bookId === target.id && !t.puzzleId,
+      );
+      setChatHistory(activeBookTurns);
+      setUnsavedTurns(activeBookTurns.length);
       if (target.ragStatus !== 'ready' && target.ragStatus !== 'indexing') {
         void indexBookInBackground(target, aiConfig).then(async () => {
+          if (useAppStore.getState().activeBookId !== target.id) return;
           const updated = await db.books.get(target.id);
-          if (updated) setBook(updated);
+          if (updated && useAppStore.getState().activeBookId === target.id) {
+            setBook(updated);
+          }
         });
       }
     } else {
       setBook(null);
       setBookHighlights([]);
+      setBookPuzzles([]);
+      setChatHistory([]);
+      setUnsavedTurns(0);
     }
-    const todaySnap = await getOrCreateTodaySnapshot();
-    setChatHistory(todaySnap.aiChatSnapshot);
-  }, [activeBookId, setActiveBookId]);
+  }, [activeBookId, aiConfig, setActiveBookId]);
 
   useEffect(() => {
     void loadBookAndTodayChat();
   }, [loadBookAndTodayChat]);
 
   useEffect(() => {
+    return () => {
+      if (scrollSaveTimerRef.current) {
+        window.clearTimeout(scrollSaveTimerRef.current);
+      }
+      resizeCleanupRef.current?.();
+    };
+  }, []);
+
+  useEffect(() => {
     if (continuationQuote) {
       setActiveQuoteForAI(continuationQuote);
       setContinuationQuote(null);
-      setShowMobileAI(true);
+      setAiPanelSide('right');
     }
   }, [continuationQuote, setContinuationQuote]);
+
+  // Periodic active reading duration tracker (every 30s when page is visible)
+  useEffect(() => {
+    if (!book?.id) return;
+    const bookId = book.id;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void recordReadingSeconds(bookId, 30);
+      }
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [book?.id]);
+
+  // Handle cross-view jump-to-source from Puzzle citations
+  useEffect(() => {
+    if (!pendingReaderJump || !book || book.id !== pendingReaderJump.bookId) {
+      return;
+    }
+    const targetChapter = Math.max(
+      0,
+      Math.min(book.chapters.length - 1, pendingReaderJump.chapterIndex),
+    );
+    const targetPara = Math.max(0, pendingReaderJump.paragraphIndex);
+    setShowEpilogue(false);
+    setAiPanelSide(null);
+    setShowToc(false);
+    setShowBookSearch(false);
+    setShowHud(false);
+    setPendingReaderJump(null);
+    setPendingScrollTarget({
+      chapterIndex: targetChapter,
+      paraIndex: targetPara,
+    });
+    if (targetChapter !== (book.lastChapterIndex || 0)) {
+      const ch = book.chapters[targetChapter];
+      const nextRead =
+        ch && !book.readChunkIds.includes(ch.id)
+          ? [...book.readChunkIds, ch.id]
+          : book.readChunkIds;
+      const now = Date.now();
+      void db.books
+        .update(book.id, {
+          lastChapterIndex: targetChapter,
+          lastPageIndex: 0,
+          lastReadAt: now,
+          readChunkIds: nextRead,
+          updatedAt: now,
+        })
+        .then(() => {
+          setBook((prev) =>
+            prev && prev.id === book.id
+              ? {
+                  ...prev,
+                  lastChapterIndex: targetChapter,
+                  lastPageIndex: 0,
+                  lastReadAt: now,
+                  readChunkIds: nextRead,
+                  updatedAt: now,
+                }
+              : prev,
+          );
+        });
+    }
+    showToast(`已回跳至「${book.chapters[targetChapter]?.title || `第 ${targetChapter + 1} 章`}」`);
+  }, [pendingReaderJump, book, setPendingReaderJump, showToast]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -259,6 +483,10 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       abortRef.current?.abort();
     };
   }, []);
+
+  const isSpreadActive =
+    isWideViewport && twoPageSpread && pageMode !== 'scroll';
+  const columnGap = isSpreadActive ? SPREAD_GAP : SINGLE_GAP;
 
   const chapterIndex = book
     ? Math.max(0, Math.min(book.chapters.length - 1, book.lastChapterIndex || 0))
@@ -271,6 +499,25 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       (h) => !h.chapterId || h.chapterId === currentChapter.id,
     );
   }, [bookHighlights, currentChapter]);
+
+  // Per-chapter marker counts for the 3-in-1 TOC drawer
+  const chapterMarkerCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const h of bookHighlights) {
+      if (h.chapterId) {
+        map.set(h.chapterId, (map.get(h.chapterId) ?? 0) + 1);
+      }
+    }
+    if (book) {
+      for (const p of bookPuzzles) {
+        const ch = book.chapters[p.chapterIndex];
+        if (ch) {
+          map.set(ch.id, (map.get(ch.id) ?? 0) + 1);
+        }
+      }
+    }
+    return map;
+  }, [book, bookHighlights, bookPuzzles]);
 
   const bookSearchHits = useMemo(() => {
     const q = bookSearchQuery.trim().toLowerCase();
@@ -302,15 +549,6 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     return hits;
   }, [book, bookSearchQuery]);
 
-  useEffect(() => {
-    if (pendingScrollPara === null) return;
-    const el = document.getElementById(`para-${pendingScrollPara}`);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      setPendingScrollPara(null);
-    }
-  }, [pendingScrollPara, chapterIndex]);
-
   // Measure paginated viewport width via ResizeObserver
   useEffect(() => {
     const el = viewportRef.current;
@@ -329,7 +567,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     }
     window.addEventListener('resize', updateWidth);
     return () => window.removeEventListener('resize', updateWidth);
-  }, [pageMode, immersiveReader, book?.id]);
+  }, [pageMode, isSpreadActive, book?.id]);
 
   // Recompute totalPages whenever content or typography changes
   useEffect(() => {
@@ -341,14 +579,19 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     const raf = window.requestAnimationFrame(() => {
       const track = trackRef.current;
       if (!track || pageWidth <= 0) return;
+      const step = pageWidth + columnGap;
       const computed = Math.max(
         1,
-        Math.round((track.scrollWidth + PAGE_GAP) / (pageWidth + PAGE_GAP)),
+        Math.round((track.scrollWidth + columnGap) / step),
       );
       setTotalPages(computed);
       if (pendingLastPageRef.current) {
         pendingLastPageRef.current = false;
         setPageIndex(computed - 1);
+      } else if (pendingRestorePageRef.current !== null) {
+        const restoreIdx = Math.max(0, Math.min(computed - 1, pendingRestorePageRef.current));
+        pendingRestorePageRef.current = null;
+        setPageIndex(restoreIdx);
       } else {
         setPageIndex((prev) => Math.min(prev, computed - 1));
       }
@@ -357,27 +600,137 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   }, [
     pageMode,
     pageWidth,
+    columnGap,
+    isSpreadActive,
     currentChapter?.id,
     fontSize,
     fontStyle,
     lineHeight,
+    paragraphGap,
+    pageMarginX,
     chapterHighlights.length,
+    showParaBubbles,
   ]);
+
+  // Persist exact paginated pageIndex to IndexedDB whenever user turns pages
+  useEffect(() => {
+    if (!book || pageMode === 'scroll') return;
+    const timer = window.setTimeout(() => {
+      void db.books.update(book.id, {
+        lastPageIndex: pageIndex,
+        lastReadAt: Date.now(),
+      });
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [book?.id, pageIndex, pageMode]);
+
+  // Restore scrollTop in scroll mode on book/chapter open
+  useEffect(() => {
+    if (pageMode !== 'scroll' || !book || !scrollContainerRef.current) return;
+    if (typeof book.lastScrollTop === 'number' && book.lastScrollTop > 0) {
+      scrollContainerRef.current.scrollTop = book.lastScrollTop;
+    }
+  }, [pageMode, book?.id]);
+
+  // Jump to paragraph only when the target chapter is actually mounted & layout is ready
+  useEffect(() => {
+    if (!pendingScrollTarget || pendingScrollTarget.chapterIndex !== chapterIndex) {
+      return;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      const el = document.getElementById(`para-${pendingScrollTarget.paraIndex}`);
+      if (!el) return;
+      if (pageMode === 'scroll') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.classList.remove('reader-jump-flash');
+        void el.offsetWidth;
+        el.classList.add('reader-jump-flash');
+        setPendingScrollTarget(null);
+      } else if (trackRef.current && pageWidth > 0) {
+        const step = pageWidth + columnGap;
+        const computedTotal = Math.max(
+          1,
+          Math.round((trackRef.current.scrollWidth + columnGap) / step),
+        );
+        const trackRect = trackRef.current.getBoundingClientRect();
+        const elRect = el.getBoundingClientRect();
+        const offsetFromTrackStart = elRect.left - trackRect.left + pageIndex * step;
+        const targetPage = Math.max(
+          0,
+          Math.min(computedTotal - 1, Math.floor(offsetFromTrackStart / step)),
+        );
+        setPageIndex(targetPage);
+        el.classList.remove('reader-jump-flash');
+        void el.offsetWidth;
+        el.classList.add('reader-jump-flash');
+        setPendingScrollTarget(null);
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [pendingScrollTarget, chapterIndex, pageMode, pageWidth, columnGap, totalPages, pageIndex]);
+
+  const turnPageRef = useRef<(delta: 1 | -1) => Promise<void>>(async () => {});
+
+  // Keyboard shortcuts for pagination & Escape
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        document.activeElement &&
+        ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
+      ) {
+        return;
+      }
+      if (e.key === 'Escape') {
+        setAnnotateMode(false);
+        setAiPanelSide(null);
+        setShowToc(false);
+        setShowBookSearch(false);
+        setShowTypography(false);
+        setShowHud(false);
+        setSelectedQuote('');
+        setInspectedHighlight(null);
+        setInspectedBubble(null);
+      } else if (
+        pageMode !== 'scroll' &&
+        !showToc &&
+        !showBookSearch &&
+        !showEpilogue &&
+        !annotateMode
+      ) {
+        if (e.key === 'ArrowRight' || e.key === ' ') {
+          e.preventDefault();
+          void turnPageRef.current(1);
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          void turnPageRef.current(-1);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pageMode, showToc, showBookSearch, showEpilogue, annotateMode]);
 
   if (!book) {
     return (
-      <div className="panel rounded-2xl p-10 text-center space-y-3">
-        <p className="text-sm font-medium">书架暂无书籍</p>
+      <div className="w-full h-dvh flex flex-col items-center justify-center p-8 text-center space-y-4">
+        <p className="text-sm font-medium">书廊暂无书籍</p>
         <button
           type="button"
           onClick={() => setTab('bookshelf')}
-          className="btn-primary px-4 py-2 rounded-xl text-xs font-medium"
+          className="btn-primary px-5 py-2.5 rounded-full text-xs font-medium"
         >
-          前往书架导入
+          返回 3D 书廊
         </button>
       </div>
     );
   }
+
+  const effectivePaperClass =
+    paperTheme === 'auto'
+      ? darkMode
+        ? 'paper-ink'
+        : 'paper-fog'
+      : `paper-${paperTheme}`;
 
   const progressPct = Math.round(
     ((chapterIndex + 1) / Math.max(1, book.chapters.length)) * 100,
@@ -385,31 +738,38 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
 
   async function navigateChapter(nextIdx: number) {
     if (!book) return;
+    if (scrollSaveTimerRef.current) {
+      window.clearTimeout(scrollSaveTimerRef.current);
+      scrollSaveTimerRef.current = null;
+    }
     const prevChapter = book.chapters[chapterIndex];
     const nextChunks = [...book.readChunkIds];
     if (prevChapter && !nextChunks.includes(prevChapter.id)) {
       nextChunks.push(prevChapter.id);
-      await recordReadingWords(book.id, prevChapter.charCount);
-      await onWordsUpdated();
-      showToast(`已累计 +${prevChapter.charCount} 字到今日阅读`);
+      const alreadyAwarded =
+        awardedWordsByChapterRef.current.get(prevChapter.id) ?? 0;
+      const remainingWords = Math.max(0, prevChapter.charCount - alreadyAwarded);
+      if (remainingWords > 0) {
+        await recordReadingWords(book.id, remainingWords);
+        await onWordsUpdated();
+      }
+      awardedWordsByChapterRef.current.delete(prevChapter.id);
     }
     const bounded = Math.max(0, Math.min(book.chapters.length - 1, nextIdx));
     await db.books.update(book.id, {
       lastChapterIndex: bounded,
+      lastPageIndex: 0,
+      lastScrollTop: 0,
+      lastReadAt: Date.now(),
       readChunkIds: nextChunks,
       updatedAt: Date.now(),
     });
     setSelectedQuote('');
     setInspectedHighlight(null);
+    setInspectedBubble(null);
     setShowToc(false);
     setPageIndex(0);
-    if (unsavedTurns >= 2) {
-      setDismissArchivePrompt(false);
-    }
     await loadBookAndTodayChat();
-    if (pendingScrollPara === null) {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
   }
 
   function triggerCurlAnimation(dir: 'next' | 'prev') {
@@ -427,11 +787,20 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     if (awardedPagesRef.current.has(key)) return;
     awardedPagesRef.current.add(key);
 
-    const perPageWords = Math.max(
+    const alreadyAwarded =
+      awardedWordsByChapterRef.current.get(currentChapter.id) ?? 0;
+    const rawPerPage = Math.max(
       10,
       Math.round(currentChapter.charCount / Math.max(1, totalPages)),
     );
-    await recordReadingWords(book.id, perPageWords);
+    const delta = Math.max(0, Math.min(rawPerPage, currentChapter.charCount - alreadyAwarded));
+    if (delta <= 0) return;
+
+    awardedWordsByChapterRef.current.set(
+      currentChapter.id,
+      alreadyAwarded + delta,
+    );
+    await recordReadingWords(book.id, delta);
     await onWordsUpdated();
   }
 
@@ -439,6 +808,8 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     if (!book) return;
     setSelectedQuote('');
     setInspectedHighlight(null);
+    setInspectedBubble(null);
+    setShowNoteComposer(false);
 
     if (delta === 1) {
       if (pageIndex < totalPages - 1) {
@@ -452,7 +823,8 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         playPageTurnSound();
         await navigateChapter(chapterIndex + 1);
       } else {
-        showToast('已是全书最后一页');
+        playDominoClack(6);
+        setShowEpilogue(true);
       }
       return;
     }
@@ -470,6 +842,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       showToast('已是全书第一页');
     }
   }
+  turnPageRef.current = turnPage;
 
   function handleArticleClick(e: React.MouseEvent<HTMLElement>) {
     const sel = window.getSelection()?.toString().trim() ?? '';
@@ -477,22 +850,62 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     const target = e.target as HTMLElement | null;
     if (target?.closest('button, mark, a, input, select')) return;
 
+    if (inspectedHighlight || inspectedBubble || showNoteComposer) {
+      setInspectedHighlight(null);
+      setInspectedBubble(null);
+      setShowNoteComposer(false);
+      return;
+    }
+    if (showHud) {
+      setShowHud(false);
+      setShowTypography(false);
+      return;
+    }
+
     const rect = e.currentTarget.getBoundingClientRect();
     const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
 
     if (pageMode === 'scroll') {
-      if (relX >= 0.25 && relX <= 0.75) {
-        toggleImmersiveReader();
+      if (relX >= 0.22 && relX <= 0.78) {
+        setShowHud(true);
       }
       return;
     }
 
-    if (relX < 0.28) {
+    // When Page-Over AI is docked left/right on tablet, map tap zones to the exposed half!
+    if (aiPanelSide === 'right' && isWideViewport) {
+      const exposedWidth = Math.max(0.24, 1 - aiWidthPct / 100);
+      const localRel = relX / exposedWidth;
+      if (localRel < 0.32) {
+        void turnPage(-1);
+      } else if (localRel > 0.68) {
+        void turnPage(1);
+      } else {
+        setShowHud(true);
+      }
+      return;
+    }
+
+    if (aiPanelSide === 'left' && isWideViewport) {
+      const startX = aiWidthPct / 100;
+      const exposedWidth = Math.max(0.24, 1 - startX);
+      const localRel = (relX - startX) / exposedWidth;
+      if (localRel < 0.32) {
+        void turnPage(-1);
+      } else if (localRel > 0.68) {
+        void turnPage(1);
+      } else {
+        setShowHud(true);
+      }
+      return;
+    }
+
+    if (relX < 0.3) {
       void turnPage(-1);
-    } else if (relX > 0.72) {
+    } else if (relX > 0.7) {
       void turnPage(1);
     } else {
-      toggleImmersiveReader();
+      setShowHud(true);
     }
   }
 
@@ -504,7 +917,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
 
   function handleTouchEnd(e: React.TouchEvent<HTMLElement>) {
     handleSelection();
-    if (pageMode === 'scroll' || !touchStartRef.current) return;
+    if (pageMode === 'scroll' || !touchStartRef.current || showHud) return;
     const sel = window.getSelection()?.toString().trim() ?? '';
     if (sel.length >= 2) {
       touchStartRef.current = null;
@@ -516,32 +929,81 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     const dy = touch.clientY - touchStartRef.current.y;
     touchStartRef.current = null;
 
-    if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+    if (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.25) {
       void turnPage(dx < 0 ? 1 : -1);
     }
   }
 
-  async function jumpToCitation(c: PuzzleCitation) {
-    setShowMobileAI(false);
-    if (c.chapterIndex !== chapterIndex) {
-      setPendingScrollPara(c.paragraphIndex);
-      await navigateChapter(c.chapterIndex);
-    } else {
-      const el = document.getElementById(`para-${c.paragraphIndex}`);
-      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-    showToast(`已定位到「${c.chapterTitle}」`);
-  }
-
   function handleSelection() {
-    const txt = window.getSelection()?.toString().trim() ?? '';
+    const selection = window.getSelection();
+    const txt = selection?.toString().trim() ?? '';
     if (txt.length >= 2) {
       setSelectedQuote(txt);
       setInspectedHighlight(null);
+      setInspectedBubble(null);
+      setShowHud(false);
+      setShowTypography(false);
+
+      // Detect whether selection occurred on the left or right half for Smart Page-Over AI
+      if (selection && selection.rangeCount > 0) {
+        const rect = selection.getRangeAt(0).getBoundingClientRect();
+        const midX = rect.left + rect.width / 2;
+        setSelectionSide(midX < window.innerWidth / 2 ? 'left' : 'right');
+      }
     }
   }
 
-  async function handleSaveHighlight(colorOverride?: HighlightColor) {
+  function openSmartAI(quoteText?: string, forceSide?: 'left' | 'right') {
+    if (quoteText) {
+      setActiveQuoteForAI(quoteText);
+    }
+    const targetSide: 'left' | 'right' =
+      forceSide ??
+      (isSpreadActive
+        ? selectionSide === 'left'
+          ? 'right'
+          : 'left'
+        : 'right');
+    setAiPanelSide(targetSide);
+    setSelectedQuote('');
+    setInspectedHighlight(null);
+    setShowHud(false);
+    setShowTypography(false);
+    window.getSelection()?.removeAllRanges();
+    playDominoClack(2);
+  }
+
+  async function jumpToLocation(targetChapterIdx: number, paraIdx: number) {
+    setAiPanelSide(null);
+    setShowToc(false);
+    setShowBookSearch(false);
+    setShowHud(false);
+    setPendingScrollTarget({ chapterIndex: targetChapterIdx, paraIndex: paraIdx });
+    if (targetChapterIdx !== chapterIndex) {
+      await navigateChapter(targetChapterIdx);
+    }
+  }
+
+  async function jumpToCitation(c: PuzzleCitation) {
+    // Keep AI card open for dual-page comparison & save return anchor!
+    if (!returnAnchor && currentChapter) {
+      setReturnAnchor({
+        chapterIndex,
+        pageIndex,
+        chapterTitle: currentChapter.title,
+      });
+    }
+    setPendingScrollTarget({
+      chapterIndex: c.chapterIndex,
+      paraIndex: c.paragraphIndex,
+    });
+    if (c.chapterIndex !== chapterIndex) {
+      await navigateChapter(c.chapterIndex);
+    }
+    showToast(`已对照「${c.chapterTitle}」，点顶部胶囊可一键返回`);
+  }
+
+  async function handleSaveHighlight(colorOverride?: HighlightColor, noteText?: string) {
     if (!selectedQuote || !book || !currentChapter) return;
     const chosenColor = colorOverride ?? highlightColor;
     await appendHighlight({
@@ -551,12 +1013,16 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       chapterId: currentChapter.id,
       color: chosenColor,
       text: selectedQuote,
+      note: noteText?.trim() || undefined,
       createdAt: Date.now(),
     });
     setSelectedQuote('');
+    setShowNoteComposer(false);
+    setNoteDraft('');
     window.getSelection()?.removeAllRanges();
+    playDominoClack(1);
     await loadBookAndTodayChat();
-    showToast('已高亮并保存到今日思考卡片');
+    showToast(noteText?.trim() ? '已保存划线与想法' : '已高亮并收入今日思考');
   }
 
   async function handleDeleteHighlight(entry: BookHighlightEntry) {
@@ -570,8 +1036,9 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     const q = promptText.trim();
     if (!q || sending || !book) return;
 
-    const userContent = activeQuoteForAI
-      ? `【引用原文】${activeQuoteForAI}\n\n【${displayLabel || '提问'}】${q}`
+    const quotedText = activeQuoteForAI.trim();
+    const userContent = quotedText
+      ? `【引用原文】${quotedText}\n\n【${displayLabel || '提问'}】${q}`
       : displayLabel
         ? `【${displayLabel} · ${currentChapter?.title ?? ''}】${q}`
         : q;
@@ -580,6 +1047,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       role: 'user',
       content: userContent,
       timestamp: Date.now(),
+      bookId: book.id,
     };
 
     const nextHistory = [...chatHistory, userTurn];
@@ -592,15 +1060,60 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     const controller = new AbortController();
     abortRef.current = controller;
 
-    const retrieval = await routeAndRetrieve(book.id, q, aiConfig);
-    const chapterExcerpt = (currentChapter?.paragraphs.join('\n') ?? '').slice(
-      0,
-      900,
-    );
+    // Include the underlined/quoted phrase in RAG retrieval so Book & Puzzle RAG lock onto it
+    const ragQuery = quotedText ? `${quotedText} ${q}` : q;
+    const retrieval = await routeAndRetrieve(book.id, ragQuery, aiConfig);
+
+    // Build exact local reading context anchored on the underlined quote OR the currently visible page!
+    let localContext = '';
+    if (currentChapter && currentChapter.paragraphs.length > 0) {
+      const paras = currentChapter.paragraphs;
+      let anchorIdx = -1;
+
+      if (quotedText) {
+        const needle = quotedText.slice(0, 24);
+        anchorIdx = paras.findIndex((p) => p.includes(needle));
+      }
+
+      if (anchorIdx === -1) {
+        // Fallback: detect the first paragraph currently visible inside the reading viewport
+        const domParas = Array.from(
+          document.querySelectorAll<HTMLElement>('[id^="para-"]'),
+        );
+        for (const el of domParas) {
+          const r = el.getBoundingClientRect();
+          if (
+            r.width > 0 &&
+            r.height > 0 &&
+            r.right > 20 &&
+            r.left < window.innerWidth - 20 &&
+            r.bottom > 20 &&
+            r.top < window.innerHeight - 20
+          ) {
+            const parsed = Number(el.id.replace('para-', ''));
+            if (!Number.isNaN(parsed)) {
+              anchorIdx = parsed;
+              break;
+            }
+          }
+        }
+      }
+
+      if (anchorIdx === -1) {
+        // Secondary fallback: estimate paragraph position by current page ratio
+        const ratio = pageIndex / Math.max(1, totalPages);
+        anchorIdx = Math.floor(ratio * paras.length);
+      }
+
+      const startIdx = Math.max(0, anchorIdx - 2);
+      const endIdx = Math.min(paras.length, anchorIdx + 8);
+      localContext = paras.slice(startIdx, endIdx).join('\n\n').slice(0, 2600);
+    }
+
     const ragBookBlock = retrieval.bookHits
       .map(
         (h, i) =>
-          `[原文#${i + 1} · ${h.chapterTitle}] ${h.text.slice(0, 260)}`,
+          `[原文#${i + 1} · ${h.chapterTitle}] ${h.text.slice(0, 280)}`,
       )
       .join('\n');
     const ragPuzzleBlock = retrieval.puzzleHits
@@ -614,12 +1127,12 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       .join('\n');
 
     const systemPrompt = [
-      `你正在陪用户精读《${book.title}》，当前位于「${currentChapter?.title ?? '正文'}」。`,
-      '请给出克制、敏锐且有启发性的回答。若引用书中内容请标注「来自原文」，若结合用户过往拼图请标注「来自你过去的想法」，严禁把个人偏好当成书内事实。',
-      ragBookBlock ? `\n【书 RAG 召回原文】\n${ragBookBlock}` : '',
+      `你正在陪用户精读《${book.title}》，当前位于「${currentChapter?.title ?? '正文'}」（第 ${pageIndex + 1}/${totalPages} 屏）。`,
+      '请基于下方提供的【当前阅读页及划线周边原文】给出克制、敏锐且有启发性的回答。若引用书中内容请标注「来自原文」，若结合用户过往拼图请标注「来自你过去的想法」，严禁把个人偏好当成书内事实。',
+      localContext ? `\n【当前阅读页及划线周边原文】\n${localContext}` : '',
+      ragBookBlock ? `\n【全书 RAG 补充召回】\n${ragBookBlock}` : '',
       ragPuzzleBlock ? `\n【对话记忆 RAG 召回】\n${ragPuzzleBlock}` : '',
       userMemBlock ? `\n【用户阅读画像（仅作启发参考）】\n${userMemBlock}` : '',
-      chapterExcerpt ? `\n【当前章节片段】\n${chapterExcerpt}` : '',
     ].join('\n');
 
     let accumulated = '';
@@ -650,13 +1163,14 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 : '这段内容的核心张力在于“被动接收”与“主动重构”。',
               retrieval.puzzleHits[0]
                 ? `关联到你过去的思考「${retrieval.puzzleHits[0].topicTitle}」（${retrieval.puzzleHits[0].dateKey}）。`
-                : '对话结束后可点击右上角「存为拼图」沉淀到本书知识拼图墙，或在「设置备份」填入 API Key 接入真实大模型。',
+                : '对话结束后可点击右上角「存为拼图」沉淀到本书知识拼图墙，或在设置填入 API Key 接入真实大模型。',
             ].join('\n\n');
 
       const assistantTurn: ChatTurnSnapshot = {
         role: 'assistant',
         content: finalText,
         timestamp: Date.now(),
+        bookId: book.id,
         citations: retrieval.citations.slice(0, 3),
         memorySources: retrieval.puzzleHits.slice(0, 2).map((p) => ({
           puzzleId: p.id,
@@ -674,6 +1188,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           role: 'assistant',
           content: `${accumulated.trim()}\n\n[已中断]`,
           timestamp: Date.now(),
+          bookId: book.id,
         };
         setChatHistory((prev) => [...prev, partialTurn]);
         await appendChatTurns([userTurn, partialTurn]);
@@ -682,22 +1197,18 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           role: 'assistant',
           content: err instanceof Error ? err.message : '请求失败',
           timestamp: Date.now(),
+          bookId: book.id,
         };
         setChatHistory((prev) => [...prev, errTurn]);
       }
       setStreamingContent('');
     } finally {
-      abortRef.current = null;
       setSending(false);
+      abortRef.current = null;
     }
   }
 
-  function handleFormSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    void sendAIMessage(chatInput);
-  }
-
-  async function handleSaveAsPuzzle() {
+  async function handleSavePuzzle() {
     if (!book || chatHistory.length === 0 || savingPuzzle) return;
     setSavingPuzzle(true);
     try {
@@ -708,43 +1219,55 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         currentChapter?.title ?? '正文',
         recentTurns,
       );
-      const collectedCitations: PuzzleCitation[] = [];
-      for (const turn of recentTurns) {
-        if (turn.citations) {
-          for (const c of turn.citations) {
-            if (!collectedCitations.some((x) => x.anchor === c.anchor)) {
-              collectedCitations.push(c);
-            }
-          }
-        }
+      const citations = recentTurns
+        .flatMap((t) => t.citations ?? [])
+        .slice(0, 3);
+      const tokens = tokenizeText(
+        `${distilled.topicTitle} ${distilled.aiSummary} ${distilled.insights.join(' ')} ${distilled.tags.join(' ')}`,
+      );
+      let embedding: number[] | undefined;
+      if (aiConfig.apiKey.trim() && aiConfig.embeddingModel?.trim()) {
+        const vecs = await requestEmbeddings(aiConfig, [
+          `${distilled.topicTitle}\n${distilled.aiSummary}\n${distilled.insights.join('\n')}`,
+        ]);
+        embedding = vecs?.[0];
       }
-      const firstUserQuote =
-        recentTurns.find((t) => t.role === 'user')?.content.slice(0, 120) ?? '';
-      const puzzleSearchText = `${distilled.topicTitle} ${firstUserQuote} ${distilled.aiSummary} ${distilled.insights.join(' ')} ${distilled.tags.join(' ')}`;
-      const tokens = tokenizeText(puzzleSearchText);
-      const embRes = await requestEmbeddings(aiConfig, [puzzleSearchText.slice(0, 800)]);
       const now = Date.now();
+      const puzzleId = createId('pzl');
       await savePuzzleAndLinkDomino({
-        id: createId('puz'),
+        id: puzzleId,
         bookId: book.id,
         bookTitle: book.title,
         dateKey: formatDateKey(),
         chapterIndex,
         topicTitle: distilled.topicTitle,
-        userAnchorQuote: firstUserQuote,
+        userAnchorQuote:
+          activeQuoteForAI ||
+          recentTurns.find((t) => t.role === 'user')?.content.slice(0, 120) ||
+          '',
         aiSummary: distilled.aiSummary,
         insights: distilled.insights,
-        citations: collectedCitations,
+        citations,
         tags: distilled.tags,
         rawChatTurns: recentTurns,
         tokens,
-        embedding: embRes?.[0],
+        embedding,
         createdAt: now,
         updatedAt: now,
       });
+      // Seal active book turns in daily snapshot & clear active chat for a clean new topic
+      await sealChatTurnsIntoPuzzle(book.id, puzzleId);
+      setChatHistory([]);
       setUnsavedTurns(0);
-      setDismissArchivePrompt(false);
-      showToast(`已保存拼图「${distilled.topicTitle}」并同步到今日骨牌`);
+      setActiveQuoteForAI('');
+      const nextCount = bookPuzzles.length + 1;
+      setSealedCeremony({
+        id: puzzleId,
+        topicTitle: distilled.topicTitle,
+        bookTitle: book.title,
+        puzzleCount: nextCount,
+      });
+      await loadBookAndTodayChat();
     } catch (err) {
       showToast(err instanceof Error ? err.message : '保存拼图失败');
     } finally {
@@ -752,329 +1275,788 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     }
   }
 
+  const singleColumnWidth =
+    isSpreadActive && pageWidth > 0
+      ? Math.max(200, Math.floor((pageWidth - SPREAD_GAP) / 2))
+      : pageWidth;
+
+  const currentPageKey = `${chapterIndex}_${pageIndex}`;
+  const currentBookmarks = book.bookmarks ?? [];
+  const existingPageBookmark = currentBookmarks.find(
+    (bm) => bm.chapterIndex === chapterIndex && bm.pageIndex === pageIndex,
+  );
+
+  async function handleToggleBookmark() {
+    if (!book || !currentChapter) return;
+    let nextBookmarks: BookBookmark[];
+    if (existingPageBookmark) {
+      nextBookmarks = currentBookmarks.filter((bm) => bm.id !== existingPageBookmark.id);
+      showToast('已移除当前页书签');
+    } else {
+      const snippet =
+        currentChapter.paragraphs[0]?.slice(0, 48) || currentChapter.title;
+      nextBookmarks = [
+        {
+          id: createId('bm'),
+          chapterIndex,
+          chapterTitle: currentChapter.title,
+          pageIndex,
+          snippet,
+          createdAt: Date.now(),
+        },
+        ...currentBookmarks,
+      ];
+      playDominoClack(4);
+      showToast('已添加书签');
+    }
+    setBook({ ...book, bookmarks: nextBookmarks });
+    await db.books.update(book.id, {
+      bookmarks: nextBookmarks,
+      updatedAt: Date.now(),
+    });
+  }
+
+  async function handleDeleteBookmark(bmId: string) {
+    if (!book) return;
+    const nextBookmarks = currentBookmarks.filter((bm) => bm.id !== bmId);
+    setBook({ ...book, bookmarks: nextBookmarks });
+    await db.books.update(book.id, {
+      bookmarks: nextBookmarks,
+      updatedAt: Date.now(),
+    });
+    showToast('已删除书签');
+  }
+
+  async function handleJumpToBookmark(bm: BookBookmark) {
+    setShowToc(false);
+    setShowHud(false);
+    if (bm.chapterIndex !== chapterIndex) {
+      pendingRestorePageRef.current = bm.pageIndex;
+      await navigateChapter(bm.chapterIndex);
+    } else {
+      setPageIndex(Math.max(0, Math.min(totalPages - 1, bm.pageIndex)));
+    }
+    playDominoClack(2);
+    showToast(`已跳至书签「${bm.chapterTitle}」`);
+  }
+
+  function handlePageStrokesChange(key: string, strokes: InkStrokeRecord[]) {
+    if (!book) return;
+    const nextMap: Record<string, InkStrokeRecord[]> = {
+      ...(book.inkAnnotations ?? {}),
+    };
+    if (strokes.length === 0) {
+      delete nextMap[key];
+    } else {
+      nextMap[key] = strokes;
+    }
+    setBook({ ...book, inkAnnotations: nextMap });
+    void db.books.update(book.id, {
+      inkAnnotations: nextMap,
+      updatedAt: Date.now(),
+    });
+  }
+
+  async function handleGenerateChapterOutline(chIdx: number, force = false) {
+    if (!book) return;
+    const ch = book.chapters[chIdx];
+    if (!ch) return;
+    const existing = book.chapterOutlines?.[ch.id];
+    if (existing && !force) {
+      setExpandedOutlineIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(ch.id)) next.delete(ch.id);
+        else next.add(ch.id);
+        return next;
+      });
+      return;
+    }
+
+    setGeneratingOutlineIds((prev) => new Set(prev).add(ch.id));
+    try {
+      const res = await generateChapterOutline(
+        aiConfig,
+        book.title,
+        ch.title,
+        ch.paragraphs,
+      );
+      const outline: BookChapterOutline = {
+        chapterId: ch.id,
+        chapterIndex: chIdx,
+        summary: res.summary,
+        keyPoints: res.keyPoints,
+        generatedAt: Date.now(),
+      };
+      const latestBook = (await db.books.get(book.id)) ?? book;
+      const nextOutlines: Record<string, BookChapterOutline> = {
+        ...(latestBook.chapterOutlines ?? {}),
+        [ch.id]: outline,
+      };
+      await db.books.update(book.id, {
+        chapterOutlines: nextOutlines,
+        updatedAt: Date.now(),
+      });
+      setBook((prev) =>
+        prev && prev.id === book.id
+          ? { ...prev, chapterOutlines: nextOutlines }
+          : prev,
+      );
+      setExpandedOutlineIds((prev) => new Set(prev).add(ch.id));
+      showToast(
+        res.isAi
+          ? `已生成「${ch.title}」AI 大纲`
+          : `已生成「${ch.title}」本地摘要（配置 AI 密钥可深度提炼）`,
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '生成章节大纲失败');
+    } finally {
+      setGeneratingOutlineIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ch.id);
+        return next;
+      });
+    }
+  }
+
+  async function handleBatchGenerateOutlines() {
+    if (!book) return;
+    if (batchOutlineProgress) {
+      outlineAbortRef.current?.abort();
+      outlineAbortRef.current = null;
+      setBatchOutlineProgress(null);
+      showToast('已停止批量生成大纲');
+      return;
+    }
+
+    const targets = book.chapters
+      .map((ch, idx) => ({ ch, idx }))
+      .filter(({ ch }) => !book.chapterOutlines?.[ch.id]);
+
+    if (targets.length === 0) {
+      showToast('本书全部章节均已有大纲');
+      return;
+    }
+
+    const controller = new AbortController();
+    outlineAbortRef.current = controller;
+    setBatchOutlineProgress({ current: 0, total: targets.length });
+
+    let workingOutlines: Record<string, BookChapterOutline> = {
+      ...(book.chapterOutlines ?? {}),
+    };
+    let generatedCount = 0;
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        if (controller.signal.aborted) break;
+        const { ch, idx } = targets[i];
+        setBatchOutlineProgress({ current: i + 1, total: targets.length });
+        setGeneratingOutlineIds((prev) => new Set(prev).add(ch.id));
+
+        try {
+          const res = await generateChapterOutline(
+            aiConfig,
+            book.title,
+            ch.title,
+            ch.paragraphs,
+            controller.signal,
+          );
+          const outline: BookChapterOutline = {
+            chapterId: ch.id,
+            chapterIndex: idx,
+            summary: res.summary,
+            keyPoints: res.keyPoints,
+            generatedAt: Date.now(),
+          };
+          workingOutlines = { ...workingOutlines, [ch.id]: outline };
+          generatedCount++;
+
+          await db.books.update(book.id, {
+            chapterOutlines: workingOutlines,
+            updatedAt: Date.now(),
+          });
+          setBook((prev) =>
+            prev && prev.id === book.id
+              ? { ...prev, chapterOutlines: workingOutlines }
+              : prev,
+          );
+          setExpandedOutlineIds((prev) => new Set(prev).add(ch.id));
+        } finally {
+          setGeneratingOutlineIds((prev) => {
+            const next = new Set(prev);
+            next.delete(ch.id);
+            return next;
+          });
+        }
+      }
+      if (!controller.signal.aborted && generatedCount > 0) {
+        showToast(`已完成 ${generatedCount} 章目录大纲生成`);
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        showToast(err instanceof Error ? err.message : '批量生成大纲中断');
+      }
+    } finally {
+      outlineAbortRef.current = null;
+      setBatchOutlineProgress(null);
+    }
+  }
+
+  const totalDisplayPages = isSpreadActive ? totalPages * 2 : totalPages;
+  const leftPageNum = isSpreadActive ? pageIndex * 2 + 1 : pageIndex + 1;
+  const rightPageNum = Math.min(totalDisplayPages, pageIndex * 2 + 2);
+
+  if (showEpilogue) {
+    return (
+      <div className={effectivePaperClass}>
+        <BookEpiloguePuzzlePage
+          book={book}
+          puzzles={bookPuzzles}
+          onBackToBook={() => setShowEpilogue(false)}
+          onBookUpdated={loadBookAndTodayChat}
+          onToast={showToast}
+        />
+      </div>
+    );
+  }
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_368px] gap-5 items-start">
-      <div className="space-y-3.5 min-w-0">
-        {/* Toolbar (hidden in immersive mode until center tap) */}
-        {!immersiveReader && (
-        <div className="panel rounded-2xl px-3.5 py-2.5 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <button
-                type="button"
-                onClick={() => setTab('bookshelf')}
-                className="btn-ghost px-2.5 py-1.5 min-h-[38px] rounded-lg text-xs inline-flex items-center gap-1 shrink-0"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-                <span>书架</span>
-              </button>
-              <span
-                className="text-xs font-medium truncate"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                {book.title}
-              </span>
+    <div
+      className={`relative w-full h-dvh overflow-hidden flex flex-col select-text transition-colors duration-250 ${effectivePaperClass}`}
+      style={{
+        backgroundColor: 'var(--paper-bg)',
+        color: 'var(--paper-fg)',
+      }}
+    >
+      {/* Touch / Apple Pencil Freehand Annotation Layer + Smart Sentence Recognition */}
+      <TouchAnnotationLayer
+        active={annotateMode}
+        pageKey={currentPageKey}
+        savedStrokes={book.inkAnnotations?.[currentPageKey] ?? []}
+        onStrokesChange={handlePageStrokesChange}
+        onExit={() => setAnnotateMode(false)}
+        onEnterAI={(sentence, side) => {
+          setAnnotateMode(false);
+          const oppositeSide: 'left' | 'right' = isSpreadActive
+            ? side === 'left'
+              ? 'right'
+              : 'left'
+            : 'right';
+          openSmartAI(sentence, oppositeSide);
+        }}
+        onSaveHighlight={async (sentence, colorKey) => {
+          if (!currentChapter) return;
+          await appendHighlight({
+            id: createId('hl'),
+            bookId: book.id,
+            bookTitle: book.title,
+            chapterId: currentChapter.id,
+            color: colorKey,
+            text: sentence,
+            createdAt: Date.now(),
+          });
+          playDominoClack(3);
+          await loadBookAndTodayChat();
+          showToast('已将识别句段存为高亮');
+        }}
+      />
+
+      {/* Software Brightness Dim & Eye-Care Warmth Overlay (zero pointer interference) */}
+      <PuzzleDropSealOverlay
+        ceremony={sealedCeremony}
+        onDone={() => setSealedCeremony(null)}
+      />
+      {(readerBrightness < 100 || eyeCareWarmth) && (
+        <div
+          className="fixed inset-0 z-30 pointer-events-none transition-all duration-200"
+          style={{
+            backgroundColor: eyeCareWarmth
+              ? `rgba(255, 210, 140, 0.14)`
+              : 'transparent',
+            boxShadow:
+              readerBrightness < 100
+                ? `inset 0 0 0 9999px rgba(0, 0, 0, ${((100 - readerBrightness) / 145).toFixed(3)})`
+                : undefined,
+          }}
+        />
+      )}
+
+      {/* Whisper-light Header (Chapter Title on left, breathing room on right) */}
+      <div
+        className="px-6 sm:px-12 pb-2 flex items-center justify-between text-[11px] shrink-0 select-none"
+        style={{
+          paddingTop: 'max(var(--safe-top), 14px)',
+          color: 'var(--paper-muted)',
+          opacity: 0.72,
+        }}
+      >
+        <span className="truncate max-w-[65%]">
+          {currentChapter?.title || book.title}
+        </span>
+        <span className="hidden sm:inline font-mono tabular-nums text-[10px]">
+          {book.title}
+        </span>
+      </div>
+
+      {/* One-Tap Return Anchor Pill after jumping to an AI citation */}
+      {returnAnchor && (
+        <div
+          className="fixed top-4 left-1/2 -translate-x-1/2 z-40"
+          style={{ marginTop: 'var(--safe-top)' }}
+        >
+          <button
+            type="button"
+            onClick={async () => {
+              const target = returnAnchor;
+              setReturnAnchor(null);
+              if (target.chapterIndex !== chapterIndex) {
+                await navigateChapter(target.chapterIndex);
+              }
+              setPageIndex(target.pageIndex);
+              playDominoClack(2);
+            }}
+            className="px-3.5 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 border backdrop-blur-xl shadow-lg transition hover:scale-105 active:scale-95"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--surface) 92%, transparent)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text)',
+            }}
+          >
+            <Undo2 className="w-3.5 h-3.5" style={{ color: 'var(--tint-matcha)' }} />
+            <span className="truncate max-w-[180px]">返回「{returnAnchor.chapterTitle}」</span>
+          </button>
+        </div>
+      )}
+
+      {/* Main Full-Screen Reading Surface (2-Page Spread on Tablet Landscape / 1-Page on Phone) */}
+      <article
+        onClick={handleArticleClick}
+        onMouseUp={handleSelection}
+        onTouchStart={handleTouchStart}
+        onTouchEnd={handleTouchEnd}
+        className="relative flex-1 min-h-0 py-2 overflow-hidden"
+        style={{
+          paddingLeft: `${pageMarginX}px`,
+          paddingRight: `${pageMarginX}px`,
+        }}
+      >
+        {/* Subtle Center Book-Fold Shadow in 2-Page Spread Mode */}
+        {isSpreadActive && (
+          <div
+            className="pointer-events-none absolute inset-y-4 left-1/2 -translate-x-1/2 w-10 z-10"
+            style={{
+              background:
+                'linear-gradient(90deg, transparent 0%, rgba(24,24,27,0.035) 48%, rgba(24,24,27,0.06) 50%, rgba(24,24,27,0.025) 54%, transparent 100%)',
+            }}
+          />
+        )}
+
+        {/* Curl Animation Overlay */}
+        {curlAnim && pageMode === 'curl' && (
+          <div
+            className={`pointer-events-none absolute inset-0 z-10 ${
+              curlAnim === 'next' ? 'page-curl-next' : 'page-curl-prev'
+            }`}
+            style={{ backgroundColor: 'var(--paper-bg)' }}
+          />
+        )}
+
+        {pageMode === 'scroll' ? (
+          /* Vertical Scroll Mode */
+          <div
+            ref={scrollContainerRef}
+            onScroll={(e) => {
+              const top = e.currentTarget.scrollTop;
+              if (scrollSaveTimerRef.current) {
+                window.clearTimeout(scrollSaveTimerRef.current);
+              }
+              scrollSaveTimerRef.current = window.setTimeout(() => {
+                void db.books.update(book.id, {
+                  lastScrollTop: Math.round(top),
+                  lastReadAt: Date.now(),
+                });
+              }, 350);
+            }}
+            className="h-full overflow-y-auto max-w-2xl mx-auto pb-20 pr-1"
+          >
+            <h2
+              className={`text-xl sm:text-2xl font-bold mb-6 tracking-tight ${
+                fontStyle === 'serif' ? 'font-serif-reading' : ''
+              }`}
+            >
+              {currentChapter?.title}
+            </h2>
+            <div
+              className={fontStyle === 'serif' ? 'font-serif-reading' : ''}
+              style={{ fontSize: `${fontSize}px`, lineHeight }}
+            >
+              {currentChapter?.paragraphs.map((para, pIdx) => {
+                const paraNotes = chapterHighlights.filter(
+                  (h) => h.note && para.includes(h.text),
+                );
+                const paraPuzzles = bookPuzzles.filter(
+                  (p) =>
+                    p.chapterIndex === chapterIndex &&
+                    p.citations.some((c) => c.paragraphIndex === pIdx),
+                );
+                const hasBubble =
+                  showParaBubbles && (paraNotes.length > 0 || paraPuzzles.length > 0);
+
+                return (
+                  <p
+                    key={pIdx}
+                    id={`para-${pIdx}`}
+                    style={{ textIndent: '2em', marginBottom: `${paragraphGap}em` }}
+                  >
+                    {renderParagraphWithHighlights(para, chapterHighlights, (entry) => {
+                      setInspectedHighlight(entry);
+                      setSelectedQuote('');
+                    })}
+                    {hasBubble && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setInspectedBubble({ notes: paraNotes, puzzles: paraPuzzles });
+                        }}
+                        className="inline-flex items-center gap-0.5 ml-1.5 px-1.5 py-0.5 rounded-full align-middle text-[10px] font-mono transition hover:opacity-80"
+                        style={{
+                          textIndent: 0,
+                          backgroundColor: 'var(--tint-matcha-soft)',
+                          color: 'var(--tint-matcha-ink)',
+                        }}
+                        title="查看我的想法与拼图"
+                      >
+                        <MessageCircle className="w-2.5 h-2.5" />
+                        <span>{paraNotes.length + paraPuzzles.length}</span>
+                      </button>
+                    )}
+                  </p>
+                );
+              })}
             </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="mt-10 pt-6 border-t flex items-center justify-between" style={{ borderColor: 'var(--paper-border)' }}>
               <button
                 type="button"
-                aria-label="书内关键词查找"
-                onClick={() => setShowBookSearch(true)}
-                className="btn-ghost p-2 min-h-[38px] min-w-[38px] rounded-lg inline-flex items-center justify-center"
-                title="书内查找"
+                disabled={chapterIndex === 0}
+                onClick={() => void navigateChapter(chapterIndex - 1)}
+                className="btn-ghost px-4 py-2 rounded-full text-xs disabled:opacity-35"
               >
-                <Search className="w-3.5 h-3.5" />
+                上一章
               </button>
-
               <button
                 type="button"
-                onClick={() => setShowToc(true)}
-                className="btn-ghost px-2.5 py-1.5 min-h-[38px] rounded-lg text-xs inline-flex items-center gap-1"
+                disabled={chapterIndex >= book.chapters.length - 1}
+                onClick={() => void navigateChapter(chapterIndex + 1)}
+                className="btn-primary px-4 py-2 rounded-full text-xs disabled:opacity-35"
               >
-                <List className="w-3.5 h-3.5" />
-                <span className="tabular-nums">
-                  {chapterIndex + 1}/{book.chapters.length}
-                </span>
+                下一章
               </button>
+            </div>
+          </div>
+        ) : (
+          /* Paginated 2-Page Spread / 1-Page Mode */
+          <div ref={viewportRef} className="w-full h-full overflow-hidden">
+            <div
+              ref={trackRef}
+              className={`h-full ${fontStyle === 'serif' ? 'font-serif-reading' : ''}`}
+              style={{
+                columnWidth: singleColumnWidth > 0 ? `${singleColumnWidth}px` : 'auto',
+                columnGap: `${columnGap}px`,
+                columnFill: 'auto',
+                fontSize: `${fontSize}px`,
+                lineHeight,
+                transform:
+                  pageWidth > 0
+                    ? `translate3d(-${pageIndex * (pageWidth + columnGap)}px, 0, 0)`
+                    : undefined,
+                transition:
+                  pageMode === 'slide'
+                    ? 'transform 0.34s cubic-bezier(0.22, 1, 0.36, 1)'
+                    : 'transform 0.16s ease-out',
+              }}
+            >
+              <h2 className="text-xl sm:text-2xl font-bold mb-5 tracking-tight break-after-avoid">
+                {currentChapter?.title}
+              </h2>
+              {currentChapter?.paragraphs.map((para, pIdx) => {
+                const paraNotes = chapterHighlights.filter(
+                  (h) => h.note && para.includes(h.text),
+                );
+                const paraPuzzles = bookPuzzles.filter(
+                  (p) =>
+                    p.chapterIndex === chapterIndex &&
+                    p.citations.some((c) => c.paragraphIndex === pIdx),
+                );
+                const hasBubble =
+                  showParaBubbles && (paraNotes.length > 0 || paraPuzzles.length > 0);
 
+                return (
+                  <p
+                    key={pIdx}
+                    id={`para-${pIdx}`}
+                    style={{ textIndent: '2em', marginBottom: `${paragraphGap}em` }}
+                  >
+                    {renderParagraphWithHighlights(para, chapterHighlights, (entry) => {
+                      setInspectedHighlight(entry);
+                      setSelectedQuote('');
+                    })}
+                    {hasBubble && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setInspectedBubble({ notes: paraNotes, puzzles: paraPuzzles });
+                        }}
+                        className="inline-flex items-center gap-0.5 ml-1.5 px-1.5 py-0.5 rounded-full align-middle text-[10px] font-mono transition hover:opacity-80"
+                        style={{
+                          textIndent: 0,
+                          backgroundColor: 'var(--tint-matcha-soft)',
+                          color: 'var(--tint-matcha-ink)',
+                        }}
+                        title="查看我的想法与拼图"
+                      >
+                        <MessageCircle className="w-2.5 h-2.5" />
+                        <span>{paraNotes.length + paraPuzzles.length}</span>
+                      </button>
+                    )}
+                  </p>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </article>
+
+      {/* Whisper-light Footer (WeRead-style page numbers & clock, zero ads/coins) */}
+      <div
+        className="px-6 sm:px-12 pt-1.5 flex items-center justify-between text-[11px] font-mono tabular-nums shrink-0 select-none"
+        style={{
+          paddingBottom: 'max(var(--safe-bottom), 12px)',
+          color: 'var(--paper-muted)',
+          opacity: 0.65,
+        }}
+      >
+        {isSpreadActive ? (
+          <>
+            <span>
+              {leftPageNum}/{totalDisplayPages}
+            </span>
+            <div className="flex items-center justify-between w-[calc(50%-32px)]">
+              <span>
+                {rightPageNum}/{totalDisplayPages}
+              </span>
+              <span>{clockText}</span>
+            </div>
+          </>
+        ) : (
+          <>
+            <span>
+              {pageMode === 'scroll'
+                ? `${progressPct}%`
+                : `${pageIndex + 1}/${totalPages}`}
+            </span>
+            <span>{clockText}</span>
+          </>
+        )}
+      </div>
+
+      {/* ==================================================================== */}
+      {/* Crisp 1-Row Floating Highlight Capsule (on text selection)           */}
+      {/* ==================================================================== */}
+      {selectedQuote && !showNoteComposer && (
+        <div
+          className="fixed bottom-8 left-1/2 -translate-x-1/2 z-40 px-2.5 py-2 rounded-full border backdrop-blur-2xl flex items-center gap-1.5 shadow-xl max-w-[94vw] overflow-x-auto"
+          style={{
+            marginBottom: 'var(--safe-bottom)',
+            backgroundColor: 'color-mix(in srgb, var(--surface) 92%, transparent)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text)',
+          }}
+        >
+          {HIGHLIGHT_COLORS.map((c) => (
+            <button
+              key={c.key}
+              type="button"
+              onClick={() => {
+                setHighlightColor(c.key);
+                void handleSaveHighlight(c.key);
+              }}
+              aria-label={`用${c.label}高亮`}
+              title={c.label}
+              className="w-6 h-6 rounded-full shrink-0 transition hover:scale-110 active:scale-95 border border-black/10"
+              style={{ backgroundColor: c.swatch }}
+            />
+          ))}
+
+          <span className="w-[1px] h-4 mx-0.5 shrink-0" style={{ backgroundColor: 'var(--border-strong)' }} />
+
+          <button
+            type="button"
+            onClick={() => openSmartAI(selectedQuote)}
+            className="px-2.5 py-1 rounded-full text-xs font-medium inline-flex items-center gap-1 shrink-0 hover:bg-[var(--surface-2)] transition"
+          >
+            <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--tint-lilac)' }} />
+            <span>问 AI</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowNoteComposer(true)}
+            className="px-2.5 py-1 rounded-full text-xs font-medium inline-flex items-center gap-1 shrink-0 hover:bg-[var(--surface-2)] transition"
+          >
+            <MessageCircle className="w-3.5 h-3.5" style={{ color: 'var(--tint-matcha)' }} />
+            <span>想法</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              exportQuoteSharePoster({
+                quote: selectedQuote,
+                bookTitle: book.title,
+                dateKey: formatDateKey(),
+              });
+              setSelectedQuote('');
+              window.getSelection()?.removeAllRanges();
+              showToast('已生成 Ins 风金句分享图');
+            }}
+            className="px-2.5 py-1 rounded-full text-xs inline-flex items-center gap-1 shrink-0 hover:bg-[var(--surface-2)] transition"
+          >
+            <ImageIcon className="w-3.5 h-3.5" />
+            <span>出图</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard?.writeText(selectedQuote);
+              setSelectedQuote('');
+              window.getSelection()?.removeAllRanges();
+              showToast('已复制原文');
+            }}
+            className="p-1.5 rounded-full shrink-0 hover:bg-[var(--surface-2)] transition"
+            title="复制"
+          >
+            <Copy className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Inline Quick Note Composer */}
+      {selectedQuote && showNoteComposer && (
+        <div
+          className="fixed bottom-6 left-1/2 -translate-x-1/2 z-40 w-[92vw] max-w-md panel rounded-[24px] p-4 space-y-3 backdrop-blur-2xl"
+          style={{
+            marginBottom: 'var(--safe-bottom)',
+            backgroundColor: 'color-mix(in srgb, var(--surface) 95%, transparent)',
+            color: 'var(--text)',
+          }}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold">写下此刻想法</span>
+            <button
+              type="button"
+              onClick={() => {
+                setShowNoteComposer(false);
+                setNoteDraft('');
+              }}
+              className="p-1 rounded-full hover:bg-[var(--surface-2)]"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <p className="text-[11px] line-clamp-2 pl-2.5 border-l-2" style={{ borderColor: 'var(--tint-matcha)', color: 'var(--text-muted)' }}>
+            {selectedQuote}
+          </p>
+          <textarea
+            rows={2}
+            value={noteDraft}
+            onChange={(e) => setNoteDraft(e.target.value)}
+            placeholder="这段话触发了你什么联想或反问？"
+            autoFocus
+            className="input-field w-full px-3 py-2 rounded-[14px] text-xs"
+          />
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1.5">
+              {HIGHLIGHT_COLORS.map((c) => (
+                <button
+                  key={c.key}
+                  type="button"
+                  onClick={() => setHighlightColor(c.key)}
+                  className="w-5 h-5 rounded-full border transition"
+                  style={{
+                    backgroundColor: c.swatch,
+                    transform: highlightColor === c.key ? 'scale(1.15)' : undefined,
+                    borderColor: highlightColor === c.key ? 'var(--text)' : 'transparent',
+                  }}
+                />
+              ))}
               <button
                 type="button"
-                aria-label="排版与翻页设置"
-                onClick={() => setShowTypography((v) => !v)}
-                className="btn-ghost px-2.5 py-1.5 min-h-[38px] rounded-lg text-xs inline-flex items-center gap-1"
+                onClick={noteVoice.toggle}
+                aria-label="语音速记想法"
+                title={noteVoice.listening ? '停止语音速记' : '语音速记想法'}
+                className={`ml-1 p-1.5 rounded-full border transition ${
+                  noteVoice.listening ? 'animate-pulse' : 'btn-ghost'
+                }`}
                 style={
-                  showTypography
+                  noteVoice.listening
                     ? {
-                        color: 'var(--accent)',
-                        borderColor: 'var(--accent-border)',
+                        backgroundColor: 'var(--tint-coral-soft)',
+                        borderColor: 'var(--tint-coral)',
+                        color: 'var(--tint-coral-ink)',
                       }
                     : undefined
                 }
               >
-                <Type className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">排版</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowMobileAI(true)}
-                className="lg:hidden btn-primary px-2.5 py-1.5 min-h-[38px] rounded-lg text-xs font-medium inline-flex items-center gap-1"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>AI</span>
+                {noteVoice.listening ? (
+                  <MicOff className="w-3.5 h-3.5" />
+                ) : (
+                  <Mic className="w-3.5 h-3.5" />
+                )}
               </button>
             </div>
-          </div>
-
-          {/* WeRead / Apple Books Style Typography, Paper & Page Mode Panel */}
-          {showTypography && (
-            <div
-              className="pt-2.5 border-t space-y-3 text-xs"
-              style={{ borderColor: 'var(--border)' }}
+            <button
+              type="button"
+              onClick={() => {
+                noteVoice.stop();
+                void handleSaveHighlight(highlightColor, noteDraft);
+              }}
+              className="btn-primary px-4 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1"
             >
-              {/* Paper Theme Swatches */}
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span style={{ color: 'var(--text-muted)' }}>纸张底色</span>
-                <div className="flex items-center gap-2">
-                  {PAPER_THEMES.map((pt) => (
-                    <button
-                      key={pt.key}
-                      type="button"
-                      onClick={() => setPaperTheme(pt.key)}
-                      className="px-2.5 py-1 rounded-full text-[11px] border transition"
-                      style={{
-                        backgroundColor: pt.bg,
-                        color: pt.fg,
-                        borderColor:
-                          paperTheme === pt.key
-                            ? 'var(--accent)'
-                            : 'var(--border-strong)',
-                        boxShadow:
-                          paperTheme === pt.key
-                            ? '0 0 0 1px var(--accent)'
-                            : 'none',
-                      }}
-                    >
-                      {pt.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Page Turn Mode */}
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span style={{ color: 'var(--text-muted)' }}>翻页方式</span>
-                <div
-                  className="inline-flex rounded-lg p-0.5 border"
-                  style={{
-                    backgroundColor: 'var(--surface-2)',
-                    borderColor: 'var(--border)',
-                  }}
-                >
-                  {PAGE_MODES.map((m) => (
-                    <button
-                      key={m.key}
-                      type="button"
-                      onClick={() => setPageMode(m.key)}
-                      className="px-3 py-1 rounded-md text-[11px] transition"
-                      style={
-                        pageMode === m.key
-                          ? {
-                              backgroundColor: 'var(--surface)',
-                              color: 'var(--accent)',
-                              fontWeight: 600,
-                            }
-                          : { color: 'var(--text-muted)' }
-                      }
-                    >
-                      {m.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Font, Size & Line Height */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={toggleFontStyle}
-                    className="btn-ghost px-2.5 py-1.5 rounded-lg text-xs"
-                  >
-                    {fontStyle === 'serif' ? '宋体' : '黑体'}
-                  </button>
-                  <div
-                    className="inline-flex items-center rounded-lg overflow-hidden border"
-                    style={{ borderColor: 'var(--border)' }}
-                  >
-                    <button
-                      type="button"
-                      aria-label="减小字号"
-                      onClick={() => setFontSize(fontSize - 1)}
-                      className="px-2.5 py-1.5 text-xs"
-                      style={{ backgroundColor: 'var(--surface-2)' }}
-                    >
-                      A-
-                    </button>
-                    <span className="px-2 text-[11px] font-mono tabular-nums">
-                      {fontSize}
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="增大字号"
-                      onClick={() => setFontSize(fontSize + 1)}
-                      className="px-2.5 py-1.5 text-xs border-l"
-                      style={{
-                        backgroundColor: 'var(--surface-2)',
-                        borderColor: 'var(--border)',
-                      }}
-                    >
-                      A+
-                    </button>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1">
-                  {LINE_HEIGHTS.map((lh) => (
-                    <button
-                      key={lh.value}
-                      type="button"
-                      onClick={() => setLineHeight(lh.value)}
-                      className="px-2 py-1 rounded-lg text-[11px] border"
-                      style={
-                        lineHeight === lh.value
-                          ? {
-                              backgroundColor: 'var(--accent-soft)',
-                              borderColor: 'var(--accent-border)',
-                              color: 'var(--accent)',
-                            }
-                          : {
-                              backgroundColor: 'var(--surface-2)',
-                              borderColor: 'var(--border)',
-                            }
-                      }
-                    >
-                      {lh.label}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowTypography(false);
-                      setImmersiveReader(true);
-                    }}
-                    className="btn-ghost px-2.5 py-1 rounded-lg text-[11px]"
-                  >
-                    沉浸
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
+              <Check className="w-3.5 h-3.5" />
+              <span>保存</span>
+            </button>
+          </div>
         </div>
-        )}
+      )}
 
-        {/* Selection Bar (Bottom thumb-zone on mobile, sticky top on tablet+) */}
-        {selectedQuote && (
-          <div
-            className="fixed bottom-[78px] inset-x-3 z-30 sm:sticky sm:top-16 sm:bottom-auto sm:inset-x-auto panel rounded-xl px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-            style={{ borderColor: 'var(--accent-border)' }}
-          >
-            <p
-              className="text-xs truncate min-w-0 sm:flex-1"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              已选：{selectedQuote}
+      {/* Existing Highlight Inspector Pill */}
+      {inspectedHighlight && (
+        <div
+          className="fixed bottom-8 left-1/2 -translate-x-1/2 z-40 panel rounded-[22px] p-3.5 w-[92vw] max-w-sm space-y-2.5 backdrop-blur-2xl"
+          style={{
+            marginBottom: 'var(--safe-bottom)',
+            backgroundColor: 'color-mix(in srgb, var(--surface) 94%, transparent)',
+            color: 'var(--text)',
+          }}
+        >
+          <p className="text-xs line-clamp-2 leading-relaxed">{inspectedHighlight.text}</p>
+          {inspectedHighlight.note && (
+            <p className="text-[11px] px-2.5 py-1.5 rounded-[12px]" style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}>
+              💭 {inspectedHighlight.note}
             </p>
-            <div className="flex items-center justify-between sm:justify-end gap-1.5 flex-wrap shrink-0">
-              <div
-                className="flex items-center gap-1 px-1.5 py-1 rounded-lg border"
-                style={{
-                  borderColor: 'var(--border)',
-                  backgroundColor: 'var(--surface-2)',
-                }}
-              >
-                {HIGHLIGHT_COLORS.map((c) => (
-                  <button
-                    key={c.key}
-                    type="button"
-                    aria-label={`选择${c.label}高亮`}
-                    title={`${c.label}高亮`}
-                    onClick={() => {
-                      setHighlightColor(c.key);
-                      void handleSaveHighlight(c.key);
-                    }}
-                    className="w-4 h-4 rounded-full transition-transform hover:scale-110"
-                    style={{
-                      backgroundColor: c.swatch,
-                      outline:
-                        highlightColor === c.key
-                          ? '2px solid var(--text)'
-                          : 'none',
-                      outlineOffset: '1px',
-                    }}
-                  />
-                ))}
-              </div>
+          )}
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => void handleSaveHighlight()}
-                className="btn-primary px-2.5 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1"
+                onClick={() => openSmartAI(inspectedHighlight.text)}
+                className="btn-ghost px-2.5 py-1 rounded-full text-[11px] inline-flex items-center gap-1"
               >
-                <Highlighter className="w-3.5 h-3.5" />
-                <span>摘录</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveQuoteForAI(selectedQuote);
-                  setSelectedQuote('');
-                  setShowMobileAI(true);
-                }}
-                className="btn-ghost px-2.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1"
-                style={{ color: 'var(--accent)', borderColor: 'var(--accent-border)' }}
-              >
-                <Sparkles className="w-3.5 h-3.5" />
+                <Sparkles className="w-3 h-3" style={{ color: 'var(--tint-lilac)' }} />
                 <span>问 AI</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedQuote('')}
-                className="p-1.5 rounded-lg text-xs hover:opacity-80"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Inspected Inline Highlight Action Bar */}
-        {inspectedHighlight && !selectedQuote && (
-          <div
-            className="fixed bottom-[78px] inset-x-3 z-30 sm:sticky sm:top-16 sm:bottom-auto sm:inset-x-auto panel rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2.5"
-            style={{ borderColor: 'var(--accent-border)' }}
-          >
-            <p
-              className="text-xs truncate flex-1"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              摘录（{inspectedHighlight.dateKey}）：{inspectedHighlight.text}
-            </p>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveQuoteForAI(inspectedHighlight.text);
-                  setInspectedHighlight(null);
-                  setShowMobileAI(true);
-                }}
-                className="btn-ghost px-2.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1"
-                style={{ color: 'var(--accent)', borderColor: 'var(--accent-border)' }}
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>追问</span>
               </button>
               <button
                 type="button"
@@ -1082,712 +2064,1461 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                   exportQuoteSharePoster({
                     quote: inspectedHighlight.text,
                     bookTitle: book.title,
-                    dateKey: inspectedHighlight.dateKey,
+                    dateKey: formatDateKey(),
                     note: inspectedHighlight.note,
                   });
-                  showToast('已生成并下载金句分享图 PNG');
+                  showToast('已生成金句分享图');
                 }}
-                className="btn-ghost px-2 py-1.5 rounded-lg text-xs inline-flex items-center gap-1"
-                title="保存金句分享图 PNG"
+                className="btn-ghost px-2.5 py-1 rounded-full text-[11px] inline-flex items-center gap-1"
               >
-                <ImageIcon className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">分享图</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleDeleteHighlight(inspectedHighlight)}
-                className="btn-ghost px-2 py-1.5 rounded-lg text-xs inline-flex items-center gap-1"
-                style={{ color: '#d47a7a' }}
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>删除</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setInspectedHighlight(null)}
-                className="p-1.5 rounded-lg text-xs hover:opacity-80"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                <X className="w-3.5 h-3.5" />
+                <ImageIcon className="w-3 h-3" />
+                <span>出图</span>
               </button>
             </div>
+            <button
+              type="button"
+              onClick={() => void handleDeleteHighlight(inspectedHighlight)}
+              className="px-2.5 py-1 rounded-full text-[11px] inline-flex items-center gap-1"
+              style={{ color: 'var(--tint-coral-ink)', backgroundColor: 'var(--tint-coral-soft)' }}
+            >
+              <Trash2 className="w-3 h-3" />
+              <span>删除</span>
+            </button>
           </div>
-        )}
+        </div>
+      )}
 
-        {/* Reading Article (Paginated Curl/Slide or Scroll Mode) */}
-        <article
-          onMouseUp={handleSelection}
-          onTouchStart={handleTouchStart}
-          onTouchEnd={handleTouchEnd}
-          onClick={handleArticleClick}
-          className={`panel rounded-2xl overflow-hidden relative select-text ${
-            paperTheme !== 'auto' ? `paper-${paperTheme}` : ''
-          }`}
-          style={
-            paperTheme !== 'auto'
-              ? {
-                  backgroundColor: 'var(--paper-bg)',
-                  color: 'var(--paper-fg)',
-                  borderColor: 'var(--paper-border)',
-                }
-              : undefined
-          }
+      {/* Private Paragraph-End Bubble Popover */}
+      {inspectedBubble && (
+        <div
+          className="fixed bottom-8 left-1/2 -translate-x-1/2 z-40 panel rounded-[24px] p-4 w-[92vw] max-w-md space-y-3 backdrop-blur-2xl max-h-[55dvh] overflow-y-auto"
+          style={{
+            marginBottom: 'var(--safe-bottom)',
+            backgroundColor: 'color-mix(in srgb, var(--surface) 95%, transparent)',
+            color: 'var(--text)',
+          }}
         >
-          <div className="h-[2px] w-full" style={{ backgroundColor: 'var(--surface-2)' }}>
-            <div
-              className="h-full transition-all duration-300"
-              style={{ width: `${progressPct}%`, backgroundColor: 'var(--accent)' }}
-            />
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold">我的段落思考痕迹</span>
+            <button
+              type="button"
+              onClick={() => setInspectedBubble(null)}
+              className="p-1 rounded-full hover:bg-[var(--surface-2)]"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          {inspectedBubble.notes.map((n) => (
+            <div key={n.id} className="panel-subtle rounded-[16px] p-3 space-y-1">
+              <p className="text-[11px] line-clamp-2" style={{ color: 'var(--text-muted)' }}>
+                “{n.text}”
+              </p>
+              <p className="text-xs leading-relaxed">{n.note}</p>
+            </div>
+          ))}
+          {inspectedBubble.puzzles.map((p) => (
+            <div key={p.id} className="panel-subtle rounded-[16px] p-3 space-y-1">
+              <div className="text-xs font-semibold flex items-center gap-1.5">
+                <PuzzleIcon className="w-3 h-3" style={{ color: 'var(--tint-lilac)' }} />
+                <span>{p.topicTitle}</span>
+              </div>
+              <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                {p.aiSummary}
+              </p>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* WeRead-Style 2-Level Reading Control HUD (Tap Center 1/3)            */}
+      {/* ==================================================================== */}
+      {showHud && (
+        <>
+          {/* Top Frosted Bar */}
+          <div
+            className="fixed top-0 inset-x-0 z-40 border-b backdrop-blur-2xl px-4 sm:px-8 py-3 flex items-center justify-between gap-3"
+            style={{
+              paddingTop: 'max(var(--safe-top), 12px)',
+              backgroundColor: 'color-mix(in srgb, var(--surface) 90%, transparent)',
+              borderColor: 'var(--border)',
+              color: 'var(--text)',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setTab('bookshelf')}
+              className="inline-flex items-center gap-1.5 text-xs font-medium hover:opacity-75 transition"
+            >
+              <ChevronLeft className="w-4 h-4" />
+              <span>返回书廊</span>
+            </button>
+
+            <span className="text-xs font-semibold truncate max-w-[45%]">
+              {book.title}
+            </span>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleToggleBookmark()}
+                aria-label={existingPageBookmark ? '移除书签' : '添加书签'}
+                title={existingPageBookmark ? '移除当前页书签' : '为当前页添加书签'}
+                className="w-8 h-8 rounded-full inline-flex items-center justify-center hover:bg-[var(--surface-2)] transition"
+                style={{
+                  color: existingPageBookmark ? 'var(--tint-butter-ink)' : 'var(--text)',
+                  backgroundColor: existingPageBookmark
+                    ? 'var(--tint-butter-soft)'
+                    : undefined,
+                }}
+              >
+                <Bookmark
+                  className="w-4 h-4"
+                  fill={existingPageBookmark ? 'currentColor' : 'none'}
+                />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAnnotateMode((v) => !v);
+                  setShowHud(false);
+                  setShowTypography(false);
+                  playDominoClack(2);
+                }}
+                aria-label="触屏批注模式"
+                className="px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1 transition"
+                style={{
+                  backgroundColor: annotateMode
+                    ? 'var(--tint-matcha-soft)'
+                    : 'var(--surface-2)',
+                  color: annotateMode ? 'var(--tint-matcha-ink)' : 'var(--text)',
+                }}
+              >
+                <PenTool className="w-3.5 h-3.5" />
+                <span>批注</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowBookSearch(true);
+                  setShowHud(false);
+                }}
+                aria-label="书内搜索"
+                className="w-8 h-8 rounded-full inline-flex items-center justify-center hover:bg-[var(--surface-2)] transition"
+              >
+                <Search className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => openSmartAI(undefined, 'right')}
+                aria-label="打开 AI 伴读"
+                className="px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1"
+                style={{
+                  backgroundColor: 'var(--tint-lilac-soft)',
+                  color: 'var(--tint-lilac-ink)',
+                }}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>AI 伴读</span>
+              </button>
+            </div>
           </div>
 
-          {pageMode === 'scroll' ? (
-            <div className="px-6 py-7 sm:px-10 sm:py-9 max-w-[66ch] mx-auto space-y-6">
-              <div
-                className="pb-4 border-b flex items-baseline justify-between gap-3"
-                style={{
-                  borderColor:
-                    paperTheme !== 'auto' ? 'var(--paper-border)' : 'var(--border)',
-                }}
-              >
-                <h2 className="text-lg sm:text-xl font-semibold tracking-tight leading-snug">
-                  {currentChapter?.title}
-                </h2>
-                <span
-                  className="text-[11px] font-mono shrink-0"
-                  style={{
-                    color:
-                      paperTheme !== 'auto' ? 'var(--paper-muted)' : 'var(--text-muted)',
-                  }}
-                >
-                  本节 {currentChapter?.charCount ?? 0} 字
-                </span>
-              </div>
-
-              <div
-                className={`reading-body space-y-5 ${
-                  fontStyle === 'serif' ? 'font-serif-reading' : ''
-                }`}
-                style={{
-                  fontSize: `${fontSize}px`,
-                  lineHeight,
-                  color: paperTheme !== 'auto' ? 'var(--paper-fg)' : undefined,
-                }}
-              >
-                {currentChapter?.paragraphs.map((p, idx) => (
-                  <p key={idx} id={`para-${idx}`} className="indent-7">
-                    {renderParagraphWithHighlights(
-                      p,
-                      chapterHighlights,
-                      setInspectedHighlight,
-                    )}
-                  </p>
-                ))}
-              </div>
-
-              <div
-                className="pt-6 border-t flex items-center justify-between gap-2"
-                style={{
-                  borderColor:
-                    paperTheme !== 'auto' ? 'var(--paper-border)' : 'var(--border)',
-                }}
-              >
-                <button
-                  type="button"
-                  disabled={chapterIndex === 0}
-                  onClick={() => void navigateChapter(chapterIndex - 1)}
-                  className="btn-ghost px-3.5 py-2 rounded-xl text-xs inline-flex items-center gap-1 disabled:opacity-35"
-                >
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                  <span>上一节</span>
-                </button>
-                <span
-                  className="text-xs font-mono tabular-nums"
-                  style={{
-                    color:
-                      paperTheme !== 'auto' ? 'var(--paper-muted)' : 'var(--text-muted)',
-                  }}
-                >
-                  {chapterIndex + 1} / {book.chapters.length}
-                </span>
-                <button
-                  type="button"
-                  disabled={chapterIndex >= book.chapters.length - 1}
-                  onClick={() => void navigateChapter(chapterIndex + 1)}
-                  className="btn-primary px-4 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-35"
-                >
-                  <span>读完本节 · 下一节</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="flex flex-col relative">
-              {/* Paginated Reading Viewport */}
-              <div
-                className={`px-5 sm:px-9 pt-5 pb-3 overflow-hidden relative ${
-                  immersiveReader
-                    ? 'h-[calc(100dvh-76px)]'
-                    : 'h-[calc(100dvh-276px)] min-h-[340px] lg:h-[calc(100dvh-268px)]'
-                }`}
-              >
-                <div ref={viewportRef} className="w-full h-full overflow-hidden">
-                  <div
-                    ref={trackRef}
-                    className={`reading-body h-full ${
-                      fontStyle === 'serif' ? 'font-serif-reading' : ''
-                    } transition-transform duration-300 ease-out`}
-                    style={{
-                      fontSize: `${fontSize}px`,
-                      lineHeight,
-                      color: paperTheme !== 'auto' ? 'var(--paper-fg)' : undefined,
-                      columnWidth: pageWidth > 0 ? `${pageWidth}px` : undefined,
-                      columnGap: `${PAGE_GAP}px`,
-                      columnFill: 'auto',
-                      transform: `translateX(-${pageIndex * (pageWidth + PAGE_GAP)}px)`,
-                    }}
+          {/* Bottom Frosted 2-Level Drawer */}
+          <div
+            className="fixed bottom-0 inset-x-0 z-40 border-t backdrop-blur-2xl rounded-t-[26px] shadow-2xl"
+            style={{
+              paddingBottom: 'max(var(--safe-bottom), 12px)',
+              backgroundColor: 'color-mix(in srgb, var(--surface) 94%, transparent)',
+              borderColor: 'var(--border)',
+              color: 'var(--text)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Level 2: Typography, Brightness, Paper, Page-Turn, Spread Panel */}
+            {showTypography ? (
+              <div className="max-w-2xl mx-auto px-5 pt-5 pb-3 space-y-4">
+                {/* Brightness + Eye-Care */}
+                <div className="flex items-center gap-3">
+                  <span className="text-[11px] w-9 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                    亮度
+                  </span>
+                  <input
+                    type="range"
+                    min={40}
+                    max={100}
+                    value={readerBrightness}
+                    onChange={(e) => setReaderBrightness(Number(e.target.value))}
+                    className="flex-1 accent-[var(--text)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={toggleEyeCareWarmth}
+                    className="px-3 py-1 rounded-full text-[11px] inline-flex items-center gap-1 border shrink-0 transition"
+                    style={
+                      eyeCareWarmth
+                        ? {
+                            backgroundColor: 'var(--tint-butter-soft)',
+                            borderColor: 'var(--tint-butter)',
+                            color: 'var(--tint-butter-ink)',
+                          }
+                        : { borderColor: 'var(--border)', color: 'var(--text-muted)' }
+                    }
                   >
-                    <h2
-                      className="text-lg sm:text-xl font-semibold tracking-tight leading-snug mb-4 pb-2 border-b"
-                      style={{
-                        borderColor:
-                          paperTheme !== 'auto'
-                            ? 'var(--paper-border)'
-                            : 'var(--border)',
-                      }}
+                    <Eye className="w-3 h-3" />
+                    <span>护眼</span>
+                  </button>
+                </div>
+
+                {/* Font Size + Serif/Sans */}
+                <div className="flex items-center gap-3">
+                  <span className="text-[11px] w-9 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                    字体
+                  </span>
+                  <div className="flex-1 flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setFontSize(fontSize - 1)}
+                      className="btn-ghost flex-1 py-1.5 rounded-full text-xs font-medium"
                     >
-                      {currentChapter?.title}
-                    </h2>
-                    {currentChapter?.paragraphs.map((p, idx) => (
-                      <p key={idx} id={`para-${idx}`} className="indent-7 mb-4">
-                        {renderParagraphWithHighlights(
-                          p,
-                          chapterHighlights,
-                          setInspectedHighlight,
-                        )}
-                      </p>
-                    ))}
+                      A-
+                    </button>
+                    <span className="text-xs font-mono tabular-nums w-8 text-center">
+                      {Math.round(fontSize)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setFontSize(fontSize + 1)}
+                      className="btn-ghost flex-1 py-1.5 rounded-full text-xs font-medium"
+                    >
+                      A+
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={toggleFontStyle}
+                    className="btn-ghost px-3 py-1.5 rounded-full text-[11px] shrink-0"
+                  >
+                    {fontStyle === 'serif' ? '衬线宋体' : '现代无衬线'}
+                  </button>
+                </div>
+
+                {/* Paper Color Swatches */}
+                <div className="flex items-center gap-3">
+                  <span className="text-[11px] w-9 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                    纸张
+                  </span>
+                  <div className="flex-1 flex items-center justify-between gap-2">
+                    {PAPER_THEMES.map((t) => {
+                      const active = paperTheme === t.key;
+                      return (
+                        <button
+                          key={t.key}
+                          type="button"
+                          onClick={() => setPaperTheme(t.key)}
+                          title={t.label}
+                          className="w-8 h-8 rounded-full border-2 transition hover:scale-105"
+                          style={{
+                            backgroundColor: t.bg,
+                            borderColor: active ? 'var(--tint-matcha)' : 'var(--border-strong)',
+                          }}
+                        />
+                      );
+                    })}
                   </div>
                 </div>
 
-                {/* 3D Realistic Page Curl Overlay */}
-                {pageMode === 'curl' && curlAnim && (
-                  <div
-                    className={`pointer-events-none absolute inset-0 z-10 ${
-                      curlAnim === 'next' ? 'page-curl-next' : 'page-curl-prev'
-                    }`}
-                    style={{
-                      background:
-                        paperTheme !== 'auto'
-                          ? 'linear-gradient(90deg, rgba(0,0,0,0.08) 0%, var(--paper-bg) 14%, var(--paper-bg) 88%, rgba(0,0,0,0.06) 100%)'
-                          : 'linear-gradient(90deg, rgba(0,0,0,0.18) 0%, var(--surface) 14%, var(--surface) 88%, rgba(0,0,0,0.12) 100%)',
-                    }}
-                  />
-                )}
-              </div>
+                {/* Page Turn Mode + 2-Page Spread Toggle */}
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="text-[11px] w-9 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                    翻页
+                  </span>
+                  <div className="flex-1 flex items-center gap-1.5 p-1 rounded-full" style={{ backgroundColor: 'var(--surface-2)' }}>
+                    {PAGE_MODES.map((m) => (
+                      <button
+                        key={m.key}
+                        type="button"
+                        onClick={() => setPageMode(m.key)}
+                        className="flex-1 py-1 rounded-full text-[11px] transition"
+                        style={
+                          pageMode === m.key
+                            ? {
+                                backgroundColor: 'var(--surface)',
+                                color: 'var(--text)',
+                                fontWeight: 600,
+                                boxShadow: '0 1px 3px rgba(0,0,0,0.06)',
+                              }
+                            : { color: 'var(--text-muted)' }
+                        }
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                  {isWideViewport && pageMode !== 'scroll' && (
+                    <button
+                      type="button"
+                      onClick={toggleTwoPageSpread}
+                      className="btn-ghost px-3 py-1.5 rounded-full text-[11px] shrink-0"
+                    >
+                      {twoPageSpread ? '双页跨屏' : '单页居中'}
+                    </button>
+                  )}
+                </div>
 
-              {/* WeRead / Apple Books Footer Progress Bar */}
-              <div
-                className="px-5 sm:px-9 py-2.5 border-t flex items-center justify-between gap-2 text-[11px]"
-                style={{
-                  borderColor:
-                    paperTheme !== 'auto' ? 'var(--paper-border)' : 'var(--border)',
-                  color:
-                    paperTheme !== 'auto' ? 'var(--paper-muted)' : 'var(--text-muted)',
-                }}
-              >
-                <span className="truncate max-w-[45%]">
-                  {currentChapter?.title}
-                </span>
-                <div className="flex items-center gap-2 shrink-0 tabular-nums font-mono">
+                {/* Continuous Stepless Sliders: Line Height, Paragraph Gap, Page Margin + Bubbles */}
+                <div className="space-y-2.5 pt-1 border-t" style={{ borderColor: 'var(--border)' }}>
+                  <div className="flex items-center gap-3">
+                    <span className="text-[11px] w-10 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                      行距
+                    </span>
+                    <input
+                      type="range"
+                      min={1.4}
+                      max={2.4}
+                      step={0.05}
+                      value={lineHeight}
+                      onChange={(e) => setLineHeight(Number(e.target.value))}
+                      className="flex-1 accent-[var(--text)]"
+                    />
+                    <span className="text-[11px] font-mono tabular-nums w-9 text-right" style={{ color: 'var(--text-muted)' }}>
+                      {lineHeight.toFixed(2)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-3">
+                    <span className="text-[11px] w-10 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                      段距
+                    </span>
+                    <input
+                      type="range"
+                      min={0.4}
+                      max={2.0}
+                      step={0.1}
+                      value={paragraphGap}
+                      onChange={(e) => setParagraphGap(Number(e.target.value))}
+                      className="flex-1 accent-[var(--text)]"
+                    />
+                    <span className="text-[11px] font-mono tabular-nums w-9 text-right" style={{ color: 'var(--text-muted)' }}>
+                      {paragraphGap.toFixed(1)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-3">
+                    <span className="text-[11px] w-10 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                      边距
+                    </span>
+                    <input
+                      type="range"
+                      min={16}
+                      max={72}
+                      step={4}
+                      value={pageMarginX}
+                      onChange={(e) => setPageMarginX(Number(e.target.value))}
+                      className="flex-1 accent-[var(--text)]"
+                    />
+                    <button
+                      type="button"
+                      onClick={toggleShowParaBubbles}
+                      className="px-2.5 py-0.5 rounded-full text-[10px] border shrink-0 transition"
+                      style={
+                        showParaBubbles
+                          ? {
+                              backgroundColor: 'var(--tint-matcha-soft)',
+                              borderColor: 'var(--tint-matcha)',
+                              color: 'var(--tint-matcha-ink)',
+                            }
+                          : { borderColor: 'var(--border)', color: 'var(--text-muted)' }
+                      }
+                    >
+                      气泡
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              /* Level 1: Clean Chapter Progress Slider */
+              <div className="max-w-2xl mx-auto px-5 pt-4 pb-2 space-y-2">
+                <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  <span className="truncate max-w-[75%]">{currentChapter?.title}</span>
+                  <span className="font-mono tabular-nums">{progressPct}%</span>
+                </div>
+                <div className="flex items-center gap-3">
                   <button
                     type="button"
-                    aria-label="上一页"
-                    onClick={() => void turnPage(-1)}
-                    className="p-1 rounded hover:opacity-80"
+                    disabled={chapterIndex === 0}
+                    onClick={() => void navigateChapter(chapterIndex - 1)}
+                    className="p-1.5 rounded-full hover:bg-[var(--surface-2)] disabled:opacity-30"
                   >
                     <ArrowLeft className="w-3.5 h-3.5" />
                   </button>
-                  <span>
-                    第 {pageIndex + 1}/{totalPages} 页 · {progressPct}%
-                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(0, book.chapters.length - 1)}
+                    value={chapterIndex}
+                    onChange={(e) => void navigateChapter(Number(e.target.value))}
+                    className="flex-1 accent-[var(--text)]"
+                  />
                   <button
                     type="button"
-                    aria-label="下一页"
-                    onClick={() => void turnPage(1)}
-                    className="p-1 rounded hover:opacity-80"
+                    disabled={chapterIndex >= book.chapters.length - 1}
+                    onClick={() => void navigateChapter(chapterIndex + 1)}
+                    className="p-1.5 rounded-full hover:bg-[var(--surface-2)] disabled:opacity-30"
                   >
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
                 </div>
               </div>
-            </div>
-          )}
-        </article>
-      </div>
-
-      {/* AI Panel (Bottom Sheet with Backdrop on Mobile, Sticky Split-Pane on Tablet+) */}
-      <div
-        className={
-          showMobileAI
-            ? 'fixed inset-0 z-40 bg-black/65 backdrop-blur-xs flex items-end lg:static lg:inset-auto lg:bg-transparent lg:backdrop-blur-none lg:block'
-            : 'hidden lg:block'
-        }
-        onClick={() => {
-          if (showMobileAI) setShowMobileAI(false);
-        }}
-      >
-        <aside
-          onClick={(e) => e.stopPropagation()}
-          className="flex flex-col panel w-full rounded-t-2xl lg:rounded-2xl overflow-hidden lg:sticky lg:top-20 h-[84dvh] lg:h-[76vh]"
-          style={{ paddingBottom: 'var(--safe-bottom)' }}
-        >
-          <div className="lg:hidden flex justify-center pt-2 pb-0.5 shrink-0">
-            <span
-              className="w-9 h-1 rounded-full"
-              style={{ backgroundColor: 'var(--border-strong)' }}
-            />
-          </div>
-        <div
-          className="px-4 py-3.5 border-b flex items-center justify-between gap-2"
-          style={{ borderColor: 'var(--border)' }}
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              className="w-6 h-6 rounded-md flex items-center justify-center shrink-0"
-              style={{
-                backgroundColor: 'var(--accent-soft)',
-                color: 'var(--accent)',
-              }}
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-            </span>
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <h3 className="text-xs font-semibold">AI 思考伙伴</h3>
-                <span
-                  className="text-[10px] px-1.5 py-0.5 rounded font-mono"
-                  style={{
-                    backgroundColor:
-                      book.ragStatus === 'ready'
-                        ? 'var(--sage-soft)'
-                        : 'var(--surface-2)',
-                    color:
-                      book.ragStatus === 'ready'
-                        ? 'var(--sage)'
-                        : 'var(--text-muted)',
-                  }}
-                >
-                  {book.ragStatus === 'ready' ? '书RAG就绪' : '索引中'}
-                </span>
-              </div>
-              <p
-                className="text-[11px] truncate"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                {aiConfig.apiKey
-                  ? `${aiConfig.model} · 流式直连`
-                  : '本地 RAG 体验模式'}
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            {chatHistory.length > 0 && (
-              <button
-                type="button"
-                disabled={savingPuzzle || sending}
-                onClick={() => void handleSaveAsPuzzle()}
-                className="btn-ghost px-2.5 py-1.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-45"
-                style={{
-                  color: 'var(--accent)',
-                  borderColor: 'var(--accent-border)',
-                }}
-                title="将当前话题提炼保存为一颗拼图（Puzzle）"
-              >
-                <PuzzleIcon className="w-3 h-3" />
-                <span>{savingPuzzle ? '提炼中...' : '存为拼图'}</span>
-              </button>
             )}
-            <button
-              type="button"
-              onClick={() => setShowMobileAI(false)}
-              className="lg:hidden btn-ghost p-1.5 rounded-lg text-xs"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
 
-        {activeQuoteForAI && (
-          <div
-            className="px-4 py-2.5 border-b text-xs flex items-start justify-between gap-2"
-            style={{
-              backgroundColor: 'var(--accent-soft)',
-              borderColor: 'var(--border)',
-            }}
-          >
+            {/* Bottom 4 Action Icons (目录 / AI 伴读 / 夜间 / 排版) */}
             <div
-              className="pl-2.5 border-l-2 line-clamp-2"
-              style={{ borderColor: 'var(--accent)' }}
-            >
-              {activeQuoteForAI}
-            </div>
-            <button
-              type="button"
-              onClick={() => setActiveQuoteForAI('')}
-              className="text-[11px] shrink-0"
-              style={{ color: 'var(--text-muted)' }}
-            >
-              移除
-            </button>
-          </div>
-        )}
-
-        <div className="flex-1 overflow-y-auto p-4 space-y-3.5 text-xs leading-relaxed">
-          {chatHistory.length === 0 && !streamingContent ? (
-            <div
-              className="p-4 rounded-xl border border-dashed text-xs leading-relaxed"
-              style={{
-                borderColor: 'var(--border-strong)',
-                color: 'var(--text-muted)',
-              }}
-            >
-              划选左侧任意段落点击「问 AI」，或点击下方快捷阅读技能直接提问。每轮对话会自动沉淀进今天的思考卡片。
-            </div>
-          ) : (
-            <>
-              {chatHistory.map((turn, idx) => (
-                <div
-                  key={idx}
-                  className={
-                    turn.role === 'user'
-                      ? 'ml-7 px-3.5 py-2.5 rounded-2xl rounded-br-md font-medium whitespace-pre-wrap'
-                      : 'mr-4 px-3.5 py-2.5 rounded-2xl rounded-bl-md whitespace-pre-wrap'
-                  }
-                  style={
-                    turn.role === 'user'
-                      ? {
-                          backgroundColor: 'var(--accent-soft)',
-                          border: '1px solid var(--accent-border)',
-                        }
-                      : {
-                          backgroundColor: 'var(--surface-2)',
-                          border: '1px solid var(--border)',
-                          color: 'var(--text-reading)',
-                        }
-                  }
-                >
-                  <div>{turn.content}</div>
-                  {turn.role === 'assistant' &&
-                    ((turn.citations?.length ?? 0) > 0 ||
-                      (turn.memorySources?.length ?? 0) > 0) && (
-                      <div
-                        className="mt-2.5 pt-2 border-t flex flex-wrap gap-1.5"
-                        style={{ borderColor: 'var(--border)' }}
-                      >
-                        {turn.citations?.map((c) => (
-                          <button
-                            key={c.anchor}
-                            type="button"
-                            onClick={() => void jumpToCitation(c)}
-                            className="px-2 py-0.5 rounded-md text-[10px] inline-flex items-center gap-1 transition hover:opacity-80"
-                            style={{
-                              backgroundColor: 'var(--accent-soft)',
-                              color: 'var(--accent)',
-                              border: '1px solid var(--accent-border)',
-                            }}
-                            title={`跳转原文：${c.quote}`}
-                          >
-                            <BookMarked className="w-2.5 h-2.5" />
-                            <span>来自原文 · {c.chapterTitle.slice(0, 14)}</span>
-                          </button>
-                        ))}
-                        {turn.memorySources?.map((m) => (
-                          <span
-                            key={m.puzzleId}
-                            className="px-2 py-0.5 rounded-md text-[10px] inline-flex items-center gap-1"
-                            style={{
-                              backgroundColor: 'var(--sage-soft)',
-                              color: 'var(--sage)',
-                            }}
-                          >
-                            <span>
-                              来自你过去的想法 · {m.topicTitle.slice(0, 12)}
-                            </span>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                </div>
-              ))}
-              {sending && (
-                <div
-                  className="mr-4 px-3.5 py-2.5 rounded-2xl rounded-bl-md whitespace-pre-wrap"
-                  style={{
-                    backgroundColor: 'var(--surface-2)',
-                    border: '1px solid var(--accent-border)',
-                    color: 'var(--text-reading)',
-                  }}
-                >
-                  {streamingContent || '正在思考...'}
-                </div>
-              )}
-              <div ref={chatEndRef} />
-            </>
-          )}
-        </div>
-
-        {/* Topic-shift / Long-chat Auto-Archive Prompt */}
-        {unsavedTurns >= 4 && !dismissArchivePrompt && !sending && (
-          <div
-            className="mx-3 mb-2 px-3 py-2 rounded-xl border flex items-center justify-between gap-2 text-[11px]"
-            style={{
-              backgroundColor: 'var(--accent-soft)',
-              borderColor: 'var(--accent-border)',
-            }}
-          >
-            <span className="truncate">话题已有较多讨论，要保存为拼图吗？</span>
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                disabled={savingPuzzle}
-                onClick={() => void handleSaveAsPuzzle()}
-                className="btn-primary px-2 py-1 rounded-lg text-[10px] font-medium"
-              >
-                存为拼图
-              </button>
-              <button
-                type="button"
-                onClick={() => setDismissArchivePrompt(true)}
-                className="p-1 rounded-lg hover:opacity-80"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                <X className="w-3 h-3" />
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Reading Skills Bar */}
-        <div
-          className="px-3 pt-2.5 pb-1 border-t flex items-center gap-1.5 overflow-x-auto"
-          style={{ borderColor: 'var(--border)' }}
-        >
-          {readingSkills.map((skill) => (
-            <button
-              key={skill.id}
-              type="button"
-              disabled={sending}
-              onClick={() => void sendAIMessage(skill.prompt, skill.name)}
-              className="btn-ghost px-2.5 py-1 rounded-full text-[11px] shrink-0 disabled:opacity-45"
-              title={skill.prompt}
-            >
-              {skill.name}
-            </button>
-          ))}
-        </div>
-
-        <form
-          onSubmit={handleFormSubmit}
-          className="p-3 pt-2 flex items-center gap-2"
-          style={{ backgroundColor: 'var(--surface-2)' }}
-        >
-          <input
-            value={chatInput}
-            onChange={(e) => setChatInput(e.target.value)}
-            placeholder="针对原文提问，或写下你的思考..."
-            className="input-field flex-1 px-3 py-2 rounded-xl text-xs"
-            style={{ backgroundColor: 'var(--surface)' }}
-          />
-          {sending ? (
-            <button
-              type="button"
-              onClick={() => abortRef.current?.abort()}
-              className="btn-ghost p-2 rounded-xl shrink-0"
-              style={{ color: 'var(--accent)', borderColor: 'var(--accent-border)' }}
-              title="停止生成"
-            >
-              <Square className="w-4 h-4" />
-            </button>
-          ) : (
-            <button
-              type="submit"
-              className="btn-primary p-2 rounded-xl shrink-0"
-              title="发送"
-            >
-              <ArrowUp className="w-4 h-4" />
-            </button>
-          )}
-        </form>
-        </aside>
-      </div>
-
-      {/* In-Book Keyword Search Modal */}
-      {showBookSearch && (
-        <div
-          className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-          onClick={() => setShowBookSearch(false)}
-        >
-          <div
-            className="panel w-full sm:max-w-lg max-h-[82vh] rounded-t-2xl sm:rounded-2xl flex flex-col overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div
-              className="px-4 py-3.5 border-b flex items-center gap-2"
+              className="max-w-2xl mx-auto grid grid-cols-4 pt-2 border-t"
               style={{ borderColor: 'var(--border)' }}
             >
-              <Search className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
-              <input
-                type="search"
-                value={bookSearchQuery}
-                onChange={(e) => setBookSearchQuery(e.target.value)}
-                placeholder={`在《${book.title}》全文中查找关键词...`}
-                className="flex-1 bg-transparent text-xs focus:outline-none"
-                autoFocus
-              />
               <button
                 type="button"
-                onClick={() => setShowBookSearch(false)}
-                className="btn-ghost p-1.5 rounded-lg shrink-0"
+                onClick={() => {
+                  setShowToc(true);
+                  setShowHud(false);
+                }}
+                className="py-2 flex flex-col items-center gap-1 text-[11px]"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <List className="w-4 h-4" />
+                <span>目录</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openSmartAI(undefined, 'right')}
+                className="py-2 flex flex-col items-center gap-1 text-[11px]"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <Sparkles className="w-4 h-4" />
+                <span>AI 伴读</span>
+              </button>
+              <button
+                type="button"
+                onClick={toggleDarkMode}
+                className="py-2 flex flex-col items-center gap-1 text-[11px]"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                <span>{darkMode ? '日间' : '夜间'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowTypography((v) => !v)}
+                className="py-2 flex flex-col items-center gap-1 text-[11px]"
+                style={{
+                  color: showTypography ? 'var(--text)' : 'var(--text-muted)',
+                  fontWeight: showTypography ? 600 : 400,
+                }}
+              >
+                <Type className="w-4 h-4" />
+                <span>排版</span>
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* ==================================================================== */}
+      {/* Resizable & Shape-Switchable Page-Over AI Companion Card             */}
+      {/* ==================================================================== */}
+      {aiPanelSide && (() => {
+        const isBottomSheet = !isWideViewport || aiPanelSide === 'bottom';
+        const isFloatCard = isWideViewport && aiPanelSide === 'float';
+        const isLeftDock = isWideViewport && aiPanelSide === 'left';
+        const isRightDock = isWideViewport && aiPanelSide === 'right';
+
+        const startResize = (
+          e: React.PointerEvent,
+          axis: 'x' | 'y',
+          invert: boolean,
+        ) => {
+          e.preventDefault();
+          e.stopPropagation();
+          resizingRef.current = {
+            axis,
+            startPos: axis === 'x' ? e.clientX : e.clientY,
+            startVal: axis === 'x' ? aiWidthPct : aiHeightVh,
+            invert,
+          };
+          const onMove = (ev: PointerEvent) => {
+            const st = resizingRef.current;
+            if (!st) return;
+            if (st.axis === 'x') {
+              const deltaPct =
+                ((ev.clientX - st.startPos) / Math.max(1, window.innerWidth)) *
+                100 *
+                (st.invert ? -1 : 1);
+              setAiWidthPct(Math.max(32, Math.min(76, Math.round(st.startVal + deltaPct))));
+            } else {
+              const deltaVh =
+                ((st.startPos - ev.clientY) / Math.max(1, window.innerHeight)) * 100;
+              setAiHeightVh(Math.max(38, Math.min(88, Math.round(st.startVal + deltaVh))));
+            }
+          };
+          const cleanupResize = () => {
+            resizingRef.current = null;
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onUp);
+            resizeCleanupRef.current = null;
+          };
+          const onUp = () => cleanupResize();
+          resizeCleanupRef.current?.();
+          resizeCleanupRef.current = cleanupResize;
+          window.addEventListener('pointermove', onMove);
+          window.addEventListener('pointerup', onUp);
+          window.addEventListener('pointercancel', onUp);
+        };
+
+        return (
+          <aside
+            className={`fixed z-40 panel backdrop-blur-2xl flex flex-col overflow-hidden ${
+              isBottomSheet
+                ? 'inset-x-0 bottom-0 rounded-t-[28px]'
+                : isFloatCard
+                  ? 'top-14 left-1/2 -translate-x-1/2 rounded-[28px]'
+                  : isRightDock
+                    ? 'top-5 bottom-5 right-5 rounded-[28px]'
+                    : 'top-5 bottom-5 left-5 rounded-[28px]'
+            }`}
+            style={{
+              width: isBottomSheet
+                ? '100%'
+                : isFloatCard
+                  ? `${Math.min(68, Math.max(38, aiWidthPct))}vw`
+                  : `${aiWidthPct}vw`,
+              height: isBottomSheet
+                ? `${aiHeightVh}dvh`
+                : isFloatCard
+                  ? `${aiHeightVh}dvh`
+                  : undefined,
+              backgroundColor: 'color-mix(in srgb, var(--surface) 93%, transparent)',
+              color: 'var(--text)',
+              boxShadow: '0 24px 60px -16px rgba(24, 24, 27, 0.24)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Interactive Resize Handle */}
+            {isBottomSheet && (
+              <div
+                onPointerDown={(e) => startResize(e, 'y', false)}
+                className="w-full py-2 flex justify-center cursor-ns-resize touch-none shrink-0"
+                title="上下拖动调整高度"
+              >
+                <span className="w-10 h-1 rounded-full" style={{ backgroundColor: 'var(--border-strong)' }} />
+              </div>
+            )}
+            {(isRightDock || isLeftDock) && (
+              <div
+                onPointerDown={(e) => startResize(e, 'x', isRightDock)}
+                className={`absolute inset-y-0 w-3 z-20 cursor-ew-resize touch-none flex items-center justify-center ${
+                  isRightDock ? 'left-0' : 'right-0'
+                }`}
+                title="左右拖动调整宽度"
+              >
+                <span className="w-1 h-12 rounded-full opacity-40 hover:opacity-90 transition" style={{ backgroundColor: 'var(--text-muted)' }} />
+              </div>
+            )}
+
+            {/* AI Header with Shape Switcher */}
+            <div
+              className="px-5 py-3 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Sparkles className="w-4 h-4 shrink-0" style={{ color: 'var(--tint-lilac)' }} />
+                <span className="text-sm font-semibold truncate">AI 伴读</span>
+                {isWideViewport && (
+                  <div className="inline-flex items-center gap-0.5 p-0.5 rounded-full text-[10px]" style={{ backgroundColor: 'var(--surface-2)' }}>
+                    {(
+                      [
+                        { k: 'left', l: '左页' },
+                        { k: 'right', l: '右页' },
+                        { k: 'float', l: '浮窗' },
+                        { k: 'bottom', l: '底部' },
+                      ] as const
+                    ).map((s) => (
+                      <button
+                        key={s.k}
+                        type="button"
+                        onClick={() => setAiPanelSide(s.k)}
+                        className="px-2 py-0.5 rounded-full transition"
+                        style={
+                          aiPanelSide === s.k
+                            ? { backgroundColor: 'var(--surface)', color: 'var(--text)', fontWeight: 600 }
+                            : { color: 'var(--text-muted)' }
+                        }
+                      >
+                        {s.l}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {bookPuzzles.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTocTab('puzzles');
+                    setShowToc(true);
+                  }}
+                  className="px-2.5 py-1.5 rounded-full text-[11px] font-mono inline-flex items-center gap-1 transition hover:opacity-85"
+                  style={{
+                    backgroundColor: 'var(--tint-lilac-soft)',
+                    color: 'var(--tint-lilac-ink)',
+                  }}
+                  title="查看本书已封存的历史思考拼图"
+                >
+                  <span>已封存 {bookPuzzles.length}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={savingPuzzle || chatHistory.length === 0}
+                onClick={() => void handleSavePuzzle()}
+                className="px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1 disabled:opacity-40 transition"
+                style={{
+                  backgroundColor:
+                    unsavedTurns >= 2 ? 'var(--tint-matcha-soft)' : 'var(--surface-2)',
+                  color:
+                    unsavedTurns >= 2 ? 'var(--tint-matcha-ink)' : 'var(--text)',
+                }}
+              >
+                <PuzzleIcon className="w-3.5 h-3.5" />
+                <span>{savingPuzzle ? '提炼中…' : '存为拼图'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setAiPanelSide(null)}
+                aria-label="收起 AI 伴读"
+                className="w-8 h-8 rounded-full inline-flex items-center justify-center hover:bg-[var(--surface-2)]"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
-              {!bookSearchQuery.trim() ? (
+          </div>
+
+          {/* Reading Skills Quick Pills */}
+          <div className="px-4 py-2.5 border-b flex items-center gap-1.5 overflow-x-auto shrink-0" style={{ borderColor: 'var(--border)' }}>
+            {readingSkills.map((skill) => (
+              <button
+                key={skill.id}
+                type="button"
+                disabled={sending}
+                title={skill.description ? `${skill.description} — ${skill.prompt}` : skill.prompt}
+                onClick={() => void sendAIMessage(skill.prompt, skill.name)}
+                className="px-3 py-1 rounded-full text-[11px] font-medium shrink-0 border transition hover:opacity-85 disabled:opacity-40"
+                style={{
+                  backgroundColor: 'var(--surface-2)',
+                  borderColor: 'var(--border)',
+                }}
+              >
+                {skill.name}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => setTab('settings')}
+              title="前往设置管理或启用更多阅读技能"
+              className="px-2.5 py-1 rounded-full text-[11px] font-medium shrink-0 border border-dashed transition hover:opacity-85"
+              style={{
+                borderColor: 'var(--border)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              + 技能库
+            </button>
+          </div>
+
+          {/* Chat Stream */}
+          <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3.5 text-xs">
+            {chatHistory.length === 0 && !streamingContent && (
+              <div className="py-10 text-center space-y-2">
+                <p className="text-sm font-medium">随时向这本书提问</p>
+                <p className="text-xs max-w-xs mx-auto" style={{ color: 'var(--text-muted)' }}>
+                  点击上方快捷技能，或直接输入问题；回答会自动检索本书原文与你过去的思考拼图。
+                </p>
+              </div>
+            )}
+
+            {chatHistory.map((turn, idx) => (
+              <div
+                key={idx}
+                className={`flex flex-col ${
+                  turn.role === 'user' ? 'items-end' : 'items-start'
+                }`}
+              >
                 <div
-                  className="p-6 text-center text-xs"
-                  style={{ color: 'var(--text-muted)' }}
+                  className="max-w-[90%] rounded-[18px] px-3.5 py-2.5 leading-relaxed whitespace-pre-wrap"
+                  style={
+                    turn.role === 'user'
+                      ? {
+                          backgroundColor: 'var(--text)',
+                          color: 'var(--surface)',
+                        }
+                      : {
+                          backgroundColor: 'var(--surface-2)',
+                          color: 'var(--text)',
+                        }
+                  }
                 >
-                  输入人名、概念或原话关键词，快速定位全书章节与段落。
+                  {turn.content}
                 </div>
-              ) : bookSearchHits.length === 0 ? (
-                <div
-                  className="p-6 text-center text-xs"
-                  style={{ color: 'var(--text-muted)' }}
+                {turn.timestamp > 0 && (
+                  <span
+                    className="text-[10px] font-mono tabular-nums mt-1 px-1"
+                    style={{ color: 'var(--text-muted)', opacity: 0.7 }}
+                  >
+                    {formatTimeOnly(turn.timestamp)}
+                  </span>
+                )}
+
+                {turn.citations && turn.citations.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 mt-1.5">
+                    {turn.citations.map((c, ci) => (
+                      <button
+                        key={ci}
+                        type="button"
+                        onClick={() => void jumpToCitation(c)}
+                        className="text-[10px] px-2.5 py-0.5 rounded-full inline-flex items-center gap-1 transition hover:opacity-80"
+                        style={{
+                          backgroundColor: 'var(--tint-sky-soft)',
+                          color: 'var(--tint-sky-ink)',
+                        }}
+                      >
+                        <BookOpen className="w-2.5 h-2.5" />
+                        <span className="truncate max-w-[160px]">{c.chapterTitle}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+
+            {streamingContent && (
+              <div className="max-w-[90%] rounded-[18px] px-3.5 py-2.5 leading-relaxed whitespace-pre-wrap" style={{ backgroundColor: 'var(--surface-2)' }}>
+                {streamingContent}
+              </div>
+            )}
+            <div ref={chatEndRef} />
+          </div>
+
+          {/* Quoted Excerpt + Input Bar (with Voice Input) */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              aiVoice.stop();
+              const combined = `${chatInput} ${interimChatVoice}`.trim();
+              setInterimChatVoice('');
+              void sendAIMessage(combined);
+            }}
+            className="p-3.5 border-t space-y-2 shrink-0"
+            style={{
+              borderColor: 'var(--border)',
+              paddingBottom: isWideViewport ? '14px' : 'max(var(--safe-bottom), 14px)',
+            }}
+          >
+            {activeQuoteForAI && (
+              <div
+                className="px-3 py-1.5 rounded-[12px] text-[11px] flex items-center justify-between gap-2"
+                style={{
+                  backgroundColor: 'var(--tint-butter-soft)',
+                  color: 'var(--tint-butter-ink)',
+                }}
+              >
+                <span className="truncate">引用：{activeQuoteForAI}</span>
+                <button
+                  type="button"
+                  onClick={() => setActiveQuoteForAI('')}
+                  className="shrink-0"
                 >
-                  未找到包含「{bookSearchQuery}」的段落
-                </div>
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            )}
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={aiVoice.toggle}
+                aria-label={aiVoice.listening ? '停止语音输入' : '语音提问'}
+                title={aiVoice.listening ? '点击停止语音' : '点击语音提问'}
+                className={`w-9 h-9 rounded-full inline-flex items-center justify-center shrink-0 border transition ${
+                  aiVoice.listening ? 'animate-pulse' : 'btn-ghost'
+                }`}
+                style={
+                  aiVoice.listening
+                    ? {
+                        backgroundColor: 'var(--tint-coral-soft)',
+                        borderColor: 'var(--tint-coral)',
+                        color: 'var(--tint-coral-ink)',
+                      }
+                    : undefined
+                }
+              >
+                {aiVoice.listening ? (
+                  <MicOff className="w-4 h-4" />
+                ) : (
+                  <Mic className="w-4 h-4" />
+                )}
+              </button>
+              <input
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder={
+                  interimChatVoice
+                    ? `正在识别：${interimChatVoice}`
+                    : aiVoice.listening
+                      ? '正在聆听…'
+                      : '针对当前书页打字或语音提问…'
+                }
+                className="input-field flex-1 px-3.5 py-2 rounded-full text-xs"
+              />
+              {sending ? (
+                <button
+                  type="button"
+                  onClick={() => abortRef.current?.abort()}
+                  className="btn-ghost w-9 h-9 rounded-full inline-flex items-center justify-center shrink-0"
+                  title="停止生成"
+                >
+                  <Square className="w-3.5 h-3.5" />
+                </button>
               ) : (
-                bookSearchHits.map((hit, i) => (
+                <button
+                  type="submit"
+                  disabled={!chatInput.trim() && !interimChatVoice.trim()}
+                  className="btn-primary w-9 h-9 rounded-full inline-flex items-center justify-center shrink-0 disabled:opacity-35"
+                  title="发送"
+                >
+                  <ArrowUp className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          </form>
+        </aside>
+        );
+      })()}
+
+      {/* ==================================================================== */}
+      {/* WeRead-Style Horizontal Full-Width Bottom-Up TOC Sheet               */}
+      {/* ==================================================================== */}
+      {showToc && (
+        <div
+          className="fixed inset-0 z-50 bg-black/22 backdrop-blur-[2px] flex flex-col justify-end"
+          onClick={() => setShowToc(false)}
+        >
+          <div
+            className="panel w-full h-[86dvh] rounded-t-[28px] flex flex-col overflow-hidden backdrop-blur-2xl"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--surface) 96%, transparent)',
+              color: 'var(--text)',
+              boxShadow: '0 -16px 48px -12px rgba(24, 24, 27, 0.16)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Top Book Identity Row + Search Pill (matching iPad WeRead layout) */}
+            <div className="max-w-5xl w-full mx-auto px-6 pt-5 pb-3 space-y-4 shrink-0">
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  {book.coverDataUrl ? (
+                    <img
+                      src={book.coverDataUrl}
+                      alt={book.title}
+                      className="w-11 h-14 rounded-[10px] object-cover border shrink-0"
+                      style={{ borderColor: 'var(--border)' }}
+                    />
+                  ) : (
+                    <div
+                      className="w-11 h-14 rounded-[10px] shrink-0 flex items-end justify-end p-1.5"
+                      style={{ backgroundColor: 'var(--tint-matcha-soft)' }}
+                    >
+                      <span className="w-3 h-2 rounded-[3px]" style={{ backgroundColor: 'var(--tint-matcha)' }} />
+                    </div>
+                  )}
+                  <div className="min-w-0 space-y-0.5">
+                    <h3 className="text-base font-semibold tracking-tight truncate">
+                      {book.title}
+                    </h3>
+                    <p className="text-xs truncate" style={{ color: 'var(--text-muted)' }}>
+                      {book.author || '本地精读藏书'}
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowToc(false);
+                    setShowBookSearch(true);
+                  }}
+                  className="px-3.5 py-1.5 rounded-full text-xs inline-flex items-center gap-1.5 shrink-0 transition hover:opacity-85"
+                  style={{
+                    backgroundColor: 'var(--surface-2)',
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  <span>搜全文</span>
+                </button>
+              </div>
+
+              {/* Tabs Row: 目录 · 划线 · 拼图 · 终章拼图 + 正序/倒序 */}
+              <div className="flex items-center justify-between gap-4 border-b pb-2.5" style={{ borderColor: 'var(--border)' }}>
+                <div className="flex items-baseline gap-6 text-sm">
                   <button
-                    key={`${hit.chapterIndex}-${hit.paragraphIndex}-${i}`}
+                    type="button"
+                    onClick={() => setTocTab('chapters')}
+                    style={{
+                      fontWeight: tocTab === 'chapters' ? 600 : 400,
+                      color: tocTab === 'chapters' ? 'var(--text)' : 'var(--text-muted)',
+                    }}
+                  >
+                    目录
+                    <span className="text-xs font-mono ml-1 opacity-60">{book.chapters.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTocTab('bookmarks')}
+                    style={{
+                      fontWeight: tocTab === 'bookmarks' ? 600 : 400,
+                      color: tocTab === 'bookmarks' ? 'var(--text)' : 'var(--text-muted)',
+                    }}
+                  >
+                    书签
+                    <span className="text-xs font-mono ml-1 opacity-60">{currentBookmarks.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTocTab('highlights')}
+                    style={{
+                      fontWeight: tocTab === 'highlights' ? 600 : 400,
+                      color: tocTab === 'highlights' ? 'var(--text)' : 'var(--text-muted)',
+                    }}
+                  >
+                    划线
+                    <span className="text-xs font-mono ml-1 opacity-60">{bookHighlights.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTocTab('puzzles')}
+                    style={{
+                      fontWeight: tocTab === 'puzzles' ? 600 : 400,
+                      color: tocTab === 'puzzles' ? 'var(--text)' : 'var(--text-muted)',
+                    }}
+                  >
+                    拼图
+                    <span className="text-xs font-mono ml-1 opacity-60">{bookPuzzles.length}</span>
+                  </button>
+                  <button
                     type="button"
                     onClick={() => {
-                      setShowBookSearch(false);
-                      void jumpToCitation({
-                        bookId: book.id,
-                        chapterIndex: hit.chapterIndex,
-                        chapterTitle: hit.chapterTitle,
-                        paragraphIndex: hit.paragraphIndex,
-                        quote: hit.snippet,
-                        anchor: `ch_${hit.chapterIndex}_p_${hit.paragraphIndex}`,
-                      });
+                      setShowToc(false);
+                      setShowEpilogue(true);
                     }}
-                    className="w-full panel-subtle rounded-xl p-3 text-left space-y-1 transition hover:opacity-90"
+                    className="text-xs px-2.5 py-0.5 rounded-full transition"
+                    style={{
+                      backgroundColor: 'var(--tint-matcha-soft)',
+                      color: 'var(--tint-matcha-ink)',
+                    }}
                   >
-                    <div
-                      className="text-[11px] font-medium truncate"
-                      style={{ color: 'var(--accent)' }}
-                    >
-                      {hit.chapterTitle}
-                    </div>
-                    <div className="text-xs leading-relaxed">
-                      {hit.snippet}
-                    </div>
+                    终章拼图页 →
                   </button>
-                ))
-              )}
+                </div>
+
+                {tocTab === 'chapters' && (
+                  <button
+                    type="button"
+                    onClick={() => setTocReversed((r) => !r)}
+                    className="text-xs inline-flex items-center gap-1 shrink-0 transition hover:opacity-80"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <ArrowUpDown className="w-3.5 h-3.5" />
+                    <span>{tocReversed ? '倒序' : '正序'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Full-Width Scrollable Content */}
+            <div className="flex-1 overflow-y-auto">
+              <div className="max-w-5xl w-full mx-auto px-6 py-2">
+                {tocTab === 'chapters' && (() => {
+                  const outlinesMap = book.chapterOutlines ?? {};
+                  const generatedCount = book.chapters.filter((c) => Boolean(outlinesMap[c.id])).length;
+                  const allExpanded =
+                    generatedCount > 0 &&
+                    book.chapters.every(
+                      (c) => !outlinesMap[c.id] || expandedOutlineIds.has(c.id),
+                    );
+                  return (
+                    <>
+                      {/* AI Chapter Outline Toolbar */}
+                      <div
+                        className="py-2.5 mb-1 border-b flex flex-wrap items-center justify-between gap-2"
+                        style={{ borderColor: 'var(--border)' }}
+                      >
+                        <div className="flex items-center gap-2 text-xs" style={{ color: 'var(--text-muted)' }}>
+                          <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--tint-matcha-ink)' }} />
+                          <span>AI 章节大纲</span>
+                          <span className="font-mono tabular-nums text-[11px] opacity-80">
+                            {generatedCount}/{book.chapters.length}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleGenerateChapterOutline(chapterIndex, true)}
+                            disabled={generatingOutlineIds.has(book.chapters[chapterIndex]?.id || '')}
+                            className="px-2.5 py-1 rounded-full text-[11px] font-medium transition hover:opacity-85 disabled:opacity-50"
+                            style={{
+                              backgroundColor: 'var(--surface-2)',
+                              color: 'var(--text)',
+                            }}
+                          >
+                            {generatingOutlineIds.has(book.chapters[chapterIndex]?.id || '')
+                              ? '生成当前章…'
+                              : '生成当前章'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleBatchGenerateOutlines()}
+                            className="px-2.5 py-1 rounded-full text-[11px] font-medium inline-flex items-center gap-1 transition hover:opacity-85"
+                            style={{
+                              backgroundColor: batchOutlineProgress
+                                ? 'var(--tint-coral-soft)'
+                                : 'var(--tint-matcha-soft)',
+                              color: batchOutlineProgress
+                                ? 'var(--tint-coral-ink)'
+                                : 'var(--tint-matcha-ink)',
+                            }}
+                          >
+                            <Sparkles className="w-3 h-3" />
+                            <span>
+                              {batchOutlineProgress
+                                ? `停止 (${batchOutlineProgress.current}/${batchOutlineProgress.total})`
+                                : generatedCount > 0 && generatedCount < book.chapters.length
+                                  ? '补全全书大纲'
+                                  : 'AI 生成全书大纲'}
+                            </span>
+                          </button>
+                          {generatedCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (allExpanded) {
+                                  setExpandedOutlineIds(new Set());
+                                } else {
+                                  setExpandedOutlineIds(
+                                    new Set(
+                                      book.chapters
+                                        .filter((c) => Boolean(outlinesMap[c.id]))
+                                        .map((c) => c.id),
+                                    ),
+                                  );
+                                }
+                              }}
+                              className="px-2 py-1 rounded-full text-[11px] transition hover:opacity-80"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              {allExpanded ? '全部收起' : '全部展开'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {(tocReversed
+                        ? [...book.chapters].map((ch, idx) => ({ ch, idx })).reverse()
+                        : book.chapters.map((ch, idx) => ({ ch, idx }))
+                      ).map(({ ch, idx }) => {
+                        const active = idx === chapterIndex;
+                        const markCount = chapterMarkerCounts.get(ch.id) ?? 0;
+                        const outline = outlinesMap[ch.id];
+                        const isExpanded = Boolean(outline && expandedOutlineIds.has(ch.id));
+                        const isGenerating = generatingOutlineIds.has(ch.id);
+
+                        return (
+                          <div
+                            key={ch.id}
+                            className="border-b"
+                            style={{ borderColor: 'var(--border)' }}
+                          >
+                            <div className="py-3 flex items-center justify-between gap-3">
+                              <button
+                                type="button"
+                                onClick={() => void navigateChapter(idx)}
+                                className="flex-1 min-w-0 text-left text-sm flex items-center gap-2 transition hover:opacity-80"
+                                style={{
+                                  color: active ? 'var(--tint-matcha-ink)' : 'var(--text)',
+                                  fontWeight: active ? 600 : 400,
+                                }}
+                              >
+                                <span className="truncate">{ch.title}</span>
+                              </button>
+                              <div className="flex items-center gap-2.5 shrink-0 font-mono tabular-nums text-xs">
+                                {markCount > 0 && (
+                                  <span
+                                    className="inline-flex items-center gap-1 text-[11px]"
+                                    style={{ color: 'var(--tint-matcha-ink)' }}
+                                  >
+                                    <span
+                                      className="w-1.5 h-1.5 rounded-full"
+                                      style={{ backgroundColor: 'var(--tint-matcha)' }}
+                                    />
+                                    {markCount}
+                                  </span>
+                                )}
+                                <span style={{ color: 'var(--text-muted)' }}>
+                                  {ch.charCount} 字
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={isGenerating}
+                                  onClick={() => void handleGenerateChapterOutline(idx)}
+                                  className="px-2 py-0.5 rounded-full text-[11px] font-sans inline-flex items-center gap-1 transition hover:opacity-85 disabled:opacity-50"
+                                  style={{
+                                    backgroundColor: outline
+                                      ? 'var(--tint-matcha-soft)'
+                                      : 'var(--surface-2)',
+                                    color: outline
+                                      ? 'var(--tint-matcha-ink)'
+                                      : 'var(--text-muted)',
+                                  }}
+                                  title={outline ? '查看或收起章节大纲' : '生成本章 AI 大纲'}
+                                >
+                                  <Sparkles className="w-2.5 h-2.5" />
+                                  <span>
+                                    {isGenerating ? '生成中' : outline ? '大纲' : 'AI 大纲'}
+                                  </span>
+                                  {outline &&
+                                    (isExpanded ? (
+                                      <ChevronDown className="w-3 h-3" />
+                                    ) : (
+                                      <ChevronRight className="w-3 h-3" />
+                                    ))}
+                                </button>
+                              </div>
+                            </div>
+
+                            {isExpanded && outline && (
+                              <div
+                                className="mb-3 ml-2 pl-3.5 pr-3 py-2.5 rounded-[14px] space-y-2 text-xs"
+                                style={{
+                                  backgroundColor: 'var(--surface-2)',
+                                  borderLeft: '2px solid var(--tint-matcha)',
+                                }}
+                              >
+                                <p className="font-medium leading-relaxed">{outline.summary}</p>
+                                {outline.keyPoints.length > 0 && (
+                                  <ul
+                                    className="space-y-1 text-[11px] leading-relaxed"
+                                    style={{ color: 'var(--text-muted)' }}
+                                  >
+                                    {outline.keyPoints.map((pt, pi) => (
+                                      <li key={pi} className="flex items-start gap-1.5">
+                                        <span className="mt-1 w-1 h-1 rounded-full shrink-0 bg-current opacity-60" />
+                                        <span>{pt}</span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                                <div
+                                  className="pt-1 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono"
+                                  style={{ color: 'var(--text-muted)' }}
+                                >
+                                  <span>生成于 {formatDateTime(outline.generatedAt)}</span>
+                                  <div className="flex items-center gap-2 font-sans">
+                                    <button
+                                      type="button"
+                                      disabled={isGenerating}
+                                      onClick={() => void handleGenerateChapterOutline(idx, true)}
+                                      className="inline-flex items-center gap-1 hover:opacity-80 disabled:opacity-50"
+                                    >
+                                      <RefreshCw className="w-2.5 h-2.5" />
+                                      <span>重新生成</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void navigateChapter(idx)}
+                                      className="font-medium hover:opacity-80"
+                                      style={{ color: 'var(--tint-matcha-ink)' }}
+                                    >
+                                      进入阅读 →
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </>
+                  );
+                })()}
+
+                {tocTab === 'bookmarks' &&
+                  (currentBookmarks.length === 0 ? (
+                    <p className="text-center text-xs py-16" style={{ color: 'var(--text-muted)' }}>
+                      本书暂无书签，阅读时点屏幕中央 → 顶栏书签图标即可插签
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 py-2">
+                      {currentBookmarks.map((bm) => (
+                        <div
+                          key={bm.id}
+                          onClick={() => void handleJumpToBookmark(bm)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              void handleJumpToBookmark(bm);
+                            }
+                          }}
+                          className="panel-subtle rounded-[18px] p-4 text-left flex items-start justify-between gap-3 cursor-pointer hover:opacity-90 transition"
+                        >
+                          <div className="space-y-1 min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 text-xs font-semibold">
+                              <Bookmark
+                                className="w-3.5 h-3.5 shrink-0"
+                                style={{ color: 'var(--tint-butter)' }}
+                                fill="currentColor"
+                              />
+                              <span className="truncate">{bm.chapterTitle}</span>
+                              <span
+                                className="text-[10px] font-mono shrink-0"
+                                style={{ color: 'var(--text-muted)' }}
+                              >
+                                P{bm.pageIndex + 1}
+                              </span>
+                            </div>
+                            <p
+                              className="text-[11px] line-clamp-2 leading-relaxed"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              {bm.snippet}
+                            </p>
+                            <div
+                              className="text-[10px] font-mono tabular-nums"
+                              style={{ color: 'var(--text-muted)', opacity: 0.75 }}
+                            >
+                              {formatDateTime(bm.createdAt)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteBookmark(bm.id);
+                            }}
+                            className="p-1.5 rounded-full hover:bg-[var(--surface)] shrink-0"
+                            style={{ color: 'var(--text-muted)' }}
+                            title="删除书签"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+
+                {tocTab === 'highlights' &&
+                  (bookHighlights.length === 0 ? (
+                    <p className="text-center text-xs py-16" style={{ color: 'var(--text-muted)' }}>
+                      本书暂无划线，划选正文即可高亮并写想法
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 py-2">
+                      {bookHighlights.map((h) => {
+                        const chIdx = Math.max(
+                          0,
+                          book.chapters.findIndex((c) => c.id === h.chapterId),
+                        );
+                        const pIdx = Math.max(
+                          0,
+                          book.chapters[chIdx]?.paragraphs.findIndex((p) =>
+                            p.includes(h.text),
+                          ) ?? 0,
+                        );
+                        return (
+                          <button
+                            key={h.id}
+                            type="button"
+                            onClick={() => void jumpToLocation(chIdx, pIdx)}
+                            className="panel-subtle rounded-[18px] p-4 text-left space-y-1.5 hover:opacity-90 transition"
+                          >
+                            <p className="text-xs line-clamp-3 leading-relaxed">{h.text}</p>
+                            {h.note && (
+                              <p className="text-[11px]" style={{ color: 'var(--tint-matcha-ink)' }}>
+                                💭 {h.note}
+                              </p>
+                            )}
+                            <div
+                              className="text-[10px] font-mono tabular-nums"
+                              style={{ color: 'var(--text-muted)', opacity: 0.75 }}
+                            >
+                              {formatDateTime(h.createdAt)}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
+
+                {tocTab === 'puzzles' &&
+                  (bookPuzzles.length === 0 ? (
+                    <p className="text-center text-xs py-16" style={{ color: 'var(--text-muted)' }}>
+                      本书暂无拼图，在 AI 伴读聊完点击「存为拼图」即可凝聚
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 py-2">
+                      {bookPuzzles.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() =>
+                            void jumpToLocation(
+                              p.chapterIndex,
+                              p.citations[0]?.paragraphIndex ?? 0,
+                            )
+                          }
+                          className="panel-subtle rounded-[18px] p-4 text-left space-y-1.5 hover:opacity-90 transition"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold truncate">{p.topicTitle}</span>
+                            <span
+                              className="text-[10px] font-mono tabular-nums shrink-0"
+                              style={{ color: 'var(--text-muted)', opacity: 0.8 }}
+                            >
+                              {formatDateTime(p.createdAt)}
+                            </span>
+                          </div>
+                          <p className="text-[11px] line-clamp-2" style={{ color: 'var(--text-muted)' }}>
+                            {p.aiSummary}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+                  ))}
+              </div>
+            </div>
+
+            {/* Anchored Bottom Bar (matching WeRead bottom anchor strip) */}
+            <div
+              className="border-t shrink-0"
+              style={{
+                borderColor: 'var(--border)',
+                paddingBottom: 'max(var(--safe-bottom), 8px)',
+              }}
+            >
+              <div className="max-w-2xl mx-auto grid grid-cols-4 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowToc(false)}
+                  className="py-2 flex flex-col items-center gap-1 text-[11px] font-semibold"
+                >
+                  <List className="w-4 h-4" />
+                  <span>目录</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowToc(false);
+                    openSmartAI(undefined, 'right');
+                  }}
+                  className="py-2 flex flex-col items-center gap-1 text-[11px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  <Sparkles className="w-4 h-4" />
+                  <span>AI 伴读</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleDarkMode}
+                  className="py-2 flex flex-col items-center gap-1 text-[11px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                  <span>{darkMode ? '日间' : '夜间'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowToc(false);
+                    setShowHud(true);
+                    setShowTypography(true);
+                  }}
+                  className="py-2 flex flex-col items-center gap-1 text-[11px]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  <Type className="w-4 h-4" />
+                  <span>排版</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* TOC Drawer */}
-      {showToc && (
+      {/* ==================================================================== */}
+      {/* In-Book Search Modal                                                 */}
+      {/* ==================================================================== */}
+      {showBookSearch && (
         <div
-          className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-          onClick={() => setShowToc(false)}
+          className="fixed inset-0 z-50 bg-black/25 backdrop-blur-sm flex items-start justify-center p-4 pt-16"
+          onClick={() => setShowBookSearch(false)}
         >
           <div
-            className="panel w-full sm:max-w-md max-h-[80vh] rounded-t-2xl sm:rounded-2xl flex flex-col overflow-hidden"
+            className="panel w-full max-w-lg rounded-[26px] p-4 space-y-3 max-h-[75dvh] flex flex-col backdrop-blur-2xl"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--surface) 95%, transparent)',
+              color: 'var(--text)',
+            }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div
-              className="px-5 py-4 border-b flex items-center justify-between gap-3"
-              style={{ borderColor: 'var(--border)' }}
-            >
-              <div className="min-w-0">
-                <h3 className="text-sm font-semibold truncate">{book.title}</h3>
-                <p
-                  className="text-xs mt-0.5 font-mono"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  共 {book.chapters.length} 节 · 已读 {book.readChunkIds.length} 节
-                </p>
-              </div>
+            <div className="flex items-center gap-2">
+              <Search className="w-4 h-4 shrink-0" style={{ color: 'var(--text-muted)' }} />
+              <input
+                type="search"
+                value={bookSearchQuery}
+                onChange={(e) => setBookSearchQuery(e.target.value)}
+                placeholder="搜索本书关键词…"
+                autoFocus
+                className="flex-1 bg-transparent text-sm focus:outline-none"
+              />
               <button
                 type="button"
-                onClick={() => setShowToc(false)}
-                className="btn-ghost p-1.5 rounded-lg shrink-0"
+                onClick={() => setShowBookSearch(false)}
+                className="p-1 rounded-full hover:bg-[var(--surface-2)]"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="flex-1 overflow-y-auto p-3 space-y-1">
-              {book.chapters.map((ch, idx) => {
-                const isCurrent = idx === chapterIndex;
-                const isRead = book.readChunkIds.includes(ch.id);
-                return (
-                  <button
-                    key={ch.id}
-                    type="button"
-                    onClick={() => void navigateChapter(idx)}
-                    className="w-full px-3.5 py-2.5 rounded-xl text-left flex items-center justify-between gap-3 transition"
-                    style={
-                      isCurrent
-                        ? {
-                            backgroundColor: 'var(--accent-soft)',
-                            border: '1px solid var(--accent-border)',
-                          }
-                        : {
-                            backgroundColor: 'transparent',
-                          }
-                    }
-                  >
-                    <div className="min-w-0 flex items-center gap-2">
-                      <span
-                        className="text-xs font-mono shrink-0 w-6"
-                        style={{ color: 'var(--text-muted)' }}
-                      >
-                        {idx + 1}.
-                      </span>
-                      <span
-                        className="text-xs truncate"
-                        style={{
-                          fontWeight: isCurrent ? 600 : 400,
-                          color: isCurrent ? 'var(--accent)' : 'var(--text)',
-                        }}
-                      >
-                        {ch.title}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span
-                        className="text-[11px] font-mono"
-                        style={{ color: 'var(--text-muted)' }}
-                      >
-                        {ch.charCount} 字
-                      </span>
-                      {isRead && (
-                        <Check
-                          className="w-3.5 h-3.5"
-                          style={{ color: 'var(--sage)' }}
-                        />
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
+            <div className="flex-1 overflow-y-auto space-y-1.5">
+              {bookSearchQuery.trim() && bookSearchHits.length === 0 && (
+                <p className="text-center text-xs py-8" style={{ color: 'var(--text-muted)' }}>
+                  未找到包含「{bookSearchQuery}」的段落
+                </p>
+              )}
+              {bookSearchHits.map((hit, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => void jumpToLocation(hit.chapterIndex, hit.paragraphIndex)}
+                  className="w-full panel-subtle rounded-[14px] p-3 text-left space-y-1 hover:opacity-90 transition"
+                >
+                  <div className="text-[10px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                    {hit.chapterTitle}
+                  </div>
+                  <div className="text-xs line-clamp-2">{hit.snippet}</div>
+                </button>
+              ))}
             </div>
           </div>
         </div>

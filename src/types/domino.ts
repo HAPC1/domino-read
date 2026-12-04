@@ -1,4 +1,4 @@
-export type BookFormat = 'epub' | 'txt';
+export type BookFormat = 'epub' | 'txt' | 'pdf';
 export type PlanRevealMode = 'puzzle_image' | 'custom_per_tile';
 export type PlanStatus = 'active' | 'completed';
 export type TileStatus = 'locked' | 'rest' | 'missed' | 'draft' | 'lit' | 'sealed';
@@ -11,19 +11,72 @@ export interface BookChapter {
   charCount: number;
 }
 
+export interface BookChapterOutline {
+  chapterId: string;
+  chapterIndex: number;
+  summary: string;
+  keyPoints: string[];
+  generatedAt: number;
+}
+
+export interface BookBookmark {
+  id: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  pageIndex: number;
+  snippet: string;
+  createdAt: number;
+}
+
+export interface InkStrokePoint {
+  /** Normalized 0..1 x coordinate within the annotation canvas */
+  nx: number;
+  /** Normalized 0..1 y coordinate within the annotation canvas */
+  ny: number;
+  pressure: number;
+}
+
+export interface InkStrokeRecord {
+  points: InkStrokePoint[];
+  color: string;
+  colorKey: HighlightColor;
+  tool: 'pen' | 'marker';
+}
+
 export interface BookRecord {
   id: string;
   title: string;
   author?: string;
+  category?: string;
   format: BookFormat;
   fileBlob?: Blob;
   chapters: BookChapter[];
   coverDataUrl?: string;
   totalChars: number;
   lastChapterIndex: number;
+  /** Exact paginated spread/page index within lastChapterIndex */
+  lastPageIndex?: number;
+  /** Exact vertical scrollTop offset when reading in scroll mode */
+  lastScrollTop?: number;
+  /** Timestamp of the user's most recent reading activity on this book */
+  lastReadAt?: number;
+  /** Saved bookmarks for quick jump-back */
+  bookmarks?: BookBookmark[];
+  /** Persisted freehand touch/pencil strokes keyed by `${chapterIndex}_${pageIndex}` */
+  inkAnnotations?: Record<string, InkStrokeRecord[]>;
+  /** AI-generated chapter outlines keyed by chapterId */
+  chapterOutlines?: Record<string, BookChapterOutline>;
   readChunkIds: string[];
   ragStatus?: RagStatus;
   bookSummary?: string;
+  /** Optional custom image uploaded for the end-of-book puzzle page */
+  epilogueImageDataUrl?: string;
+  /** Optional default Morandi palette index for the end-of-book puzzle page */
+  epiloguePaletteIndex?: number;
+  /** Persisted adaptive grid size (2, 3, or 4) for the end-of-book puzzle page */
+  epilogueGridSize?: number;
+  /** Timestamp when the user solved the interactive epilogue puzzle */
+  epilogueSolvedAt?: number | null;
   createdAt: number;
   updatedAt: number;
   deletedAt?: number | null;
@@ -97,6 +150,7 @@ export interface ReadingPlan {
   createdAt: number;
   updatedAt: number;
   completedAt?: number | null;
+  archivedAt?: number | null;
   deletedAt?: number | null;
 }
 
@@ -137,12 +191,18 @@ export interface ReadingSkill {
   name: string;
   prompt: string;
   isBuiltin?: boolean;
+  category?: string;
+  description?: string;
 }
 
 export interface ChatTurnSnapshot {
   role: 'user' | 'assistant';
   content: string;
   timestamp: number;
+  /** Associates the chat turn with a specific book to keep conversations isolated per book */
+  bookId?: string;
+  /** Populated once this turn has been sealed into a saved Puzzle */
+  puzzleId?: string;
   citations?: PuzzleCitation[];
   memorySources?: Array<{ puzzleId: string; topicTitle: string; dateKey: string }>;
 }
@@ -172,6 +232,97 @@ export interface AIConfig {
   dailyGoal: number;
 }
 
+export type CanvasNodeType =
+  | 'puzzle'
+  | 'note'
+  | 'sticker'
+  | 'frame'
+  | 'quote'
+  | 'ai_chat'
+  | 'domino'
+  | 'book';
+
+export type CanvasCardTone =
+  | 'auto'
+  | 'cream'
+  | 'sage'
+  | 'sky'
+  | 'lilac'
+  | 'butter'
+  | 'coral'
+  | 'ink';
+
+export type StickerFrameStyle = 'cutout' | 'polaroid' | 'tape' | 'rounded';
+export type CanvasEdgeStyle = 'solid' | 'dashed' | 'dotted';
+export type CanvasEdgeColor = 'ink' | 'lilac' | 'sage' | 'coral' | 'sky' | 'amber';
+export type CanvasInkTool = 'pen' | 'highlighter' | 'arrow';
+
+export interface CanvasNodeRecord {
+  id: string;
+  type: CanvasNodeType;
+  x: number;
+  y: number;
+  width: number;
+  height?: number;
+  scale?: number;
+  rotation?: number;
+  zIndex: number;
+  /** References Puzzle.id when type === 'puzzle' */
+  puzzleId?: string;
+  /** Optional book association (for book hub, puzzle, quote, ai_chat, note) */
+  bookId?: string;
+  bookTitle?: string;
+  /** References DominoTile.id when type === 'domino' */
+  tileId?: string;
+  planId?: string;
+  /** Inline or cached title / content / caption */
+  title?: string;
+  content?: string;
+  caption?: string;
+  /** Snapshot turns for AI Chat Thread Card (offline immutable readable) */
+  chatTurns?: ChatTurnSnapshot[];
+  /** Local Canvas-compressed sticker dataUrl (IndexedDB only, never localStorage) */
+  imageDataUrl?: string;
+  stickerFrame?: StickerFrameStyle;
+  tone?: CanvasCardTone;
+  fontStyle?: 'sans' | 'serif' | 'mono';
+  collapsed?: boolean;
+  flipped?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt?: number | null;
+}
+
+export interface CanvasEdgeRecord {
+  id: string;
+  fromNodeId: string;
+  toNodeId: string;
+  label?: string;
+  style: CanvasEdgeStyle;
+  color: CanvasEdgeColor;
+  directed?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt?: number | null;
+}
+
+export interface CanvasStrokePoint {
+  x: number;
+  y: number;
+  p?: number;
+}
+
+export interface CanvasStrokeRecord {
+  id: string;
+  tool: CanvasInkTool;
+  color: string;
+  width: number;
+  points: CanvasStrokePoint[];
+  createdAt: number;
+  updatedAt: number;
+  deletedAt?: number | null;
+}
+
 export interface BackupPayload {
   schemaVersion: number;
   exportedAt: number;
@@ -182,4 +333,7 @@ export interface BackupPayload {
   puzzles?: Puzzle[];
   userMemories?: UserMemory[];
   readingSkills?: ReadingSkill[];
+  canvasNodes?: CanvasNodeRecord[];
+  canvasEdges?: CanvasEdgeRecord[];
+  canvasStrokes?: CanvasStrokeRecord[];
 }

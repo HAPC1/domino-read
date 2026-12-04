@@ -1,6 +1,12 @@
-import { useState } from 'react';
-import { Download, Plus, RotateCcw, Trash2, Upload } from 'lucide-react';
-import { clearAllLocalData, ensureSeedData } from '../../db/repository';
+import { useEffect, useState } from 'react';
+import { BookOpen, Check, Download, Plus, Puzzle as PuzzleIcon, RotateCcw, ShieldCheck, Sparkles, Trash2, Upload } from 'lucide-react';
+import {
+  CURATED_READING_SKILLS,
+  READING_SKILL_CATEGORIES,
+  type ReadingSkillCategory,
+} from '../../data/readingSkills';
+import { clearAllLocalData, ensureSeedData, seedPublicDomainBooks } from '../../db/repository';
+import { db } from '../../db/schema';
 import { requestChatCompletion } from '../../services/ai';
 import { DEFAULT_READING_SKILLS, useAppStore } from '../../store/useAppStore';
 import type { BackupPayload } from '../../types/domino';
@@ -21,6 +27,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     setAIConfig,
     readingSkills,
     addReadingSkill,
+    toggleCuratedSkill,
     removeReadingSkill,
     setReadingSkills,
     resetLocalPreferences,
@@ -36,10 +43,27 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
 
   const [skillName, setSkillName] = useState('');
   const [skillPrompt, setSkillPrompt] = useState('');
+  const [skillCategory, setSkillCategory] = useState<'全部' | ReadingSkillCategory>('全部');
   const [confirmClear, setConfirmClear] = useState(false);
   const [daysSinceBackup, setDaysSinceBackup] = useState<number | null>(() =>
     getDaysSinceLastBackup(),
   );
+  const [localStats, setLocalStats] = useState({ books: 0, puzzles: 0 });
+
+  const refreshStats = async () => {
+    const [allBooks, puzzleCount] = await Promise.all([
+      db.books.toArray(),
+      db.puzzles.count(),
+    ]);
+    setLocalStats({
+      books: allBooks.filter((b) => !b.deletedAt).length,
+      puzzles: puzzleCount,
+    });
+  };
+
+  useEffect(() => {
+    void refreshStats();
+  }, [daysSinceBackup]);
 
   function handleSaveAI(e: React.FormEvent) {
     e.preventDefault();
@@ -104,6 +128,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
         setReadingSkills(res.readingSkills);
       }
       await onDataChanged();
+      await refreshStats();
       showToast(
         importMode === 'replace'
           ? '已覆盖恢复本地备份（含书目与思考卡片）'
@@ -123,28 +148,79 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     }
     await clearAllLocalData();
     resetLocalPreferences();
+    setBaseUrl('https://api.openai.com/v1');
+    setApiKey('');
+    setModel('gpt-4o-mini');
+    setEmbeddingModel('');
+    setDailyGoal(1500);
     setConfirmClear(false);
     await onDataChanged();
+    await refreshStats();
     showToast('已清空本地 IndexedDB 与偏好设置');
   }
 
   async function handleRestoreSample() {
     await ensureSeedData();
+    await seedPublicDomainBooks(true);
     await onDataChanged();
-    showToast('已初始化内置示例书与种子卡片');
+    await refreshStats();
+    showToast('已恢复内置示例书与 6 本公版经典');
   }
+
+  const needsBackupNudge = daysSinceBackup === null || daysSinceBackup >= 7;
 
   return (
     <section className="space-y-5 max-w-2xl">
       <div className="space-y-1">
-        <h2 className="text-lg font-semibold tracking-tight">设置与本地备份</h2>
+        <h2 className="text-xl font-semibold tracking-tight">设置与本地备份</h2>
         <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
           纯本地运行，BYOK 模型密钥与备份数据完全归你掌控
         </p>
       </div>
 
+      {/* Local Data Status Pill Card (Hardcover × Tiimo) */}
+      <div className="panel rounded-[24px] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 text-xs">
+          <span
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full font-mono tabular-nums"
+            style={{ backgroundColor: 'var(--surface-2)' }}
+          >
+            <BookOpen className="w-3.5 h-3.5" style={{ color: 'var(--tint-sky)' }} />
+            <span>{localStats.books} 本藏书</span>
+          </span>
+          <span
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full font-mono tabular-nums"
+            style={{ backgroundColor: 'var(--surface-2)' }}
+          >
+            <PuzzleIcon className="w-3.5 h-3.5" style={{ color: 'var(--tint-lilac)' }} />
+            <span>{localStats.puzzles} 块拼图</span>
+          </span>
+        </div>
+
+        <span
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium"
+          style={{
+            backgroundColor: needsBackupNudge
+              ? 'var(--tint-butter-soft)'
+              : 'var(--tint-matcha-soft)',
+            color: needsBackupNudge
+              ? 'var(--tint-butter-ink)'
+              : 'var(--tint-matcha-ink)',
+          }}
+        >
+          <ShieldCheck className="w-3.5 h-3.5" />
+          <span>
+            {daysSinceBackup === null
+              ? '建议导出首次备份'
+              : daysSinceBackup === 0
+                ? '今日已备份'
+                : `距上次备份 ${daysSinceBackup} 天`}
+          </span>
+        </span>
+      </div>
+
       {/* BYOK AI Config */}
-      <form onSubmit={handleSaveAI} className="panel rounded-2xl p-5 sm:p-6 space-y-4">
+      <form onSubmit={handleSaveAI} className="panel rounded-[24px] p-5 sm:p-6 space-y-4">
         <div className="space-y-0.5">
           <h3 className="text-sm font-semibold">BYOK AI 接口</h3>
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
@@ -259,7 +335,20 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
               className="panel-subtle rounded-xl px-3.5 py-2.5 flex items-start justify-between gap-3"
             >
               <div className="min-w-0 space-y-0.5">
-                <div className="text-xs font-semibold">{skill.name}</div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-semibold">{skill.name}</span>
+                  {skill.category && (
+                    <span
+                      className="px-1.5 py-0.5 rounded-md text-[10px]"
+                      style={{
+                        backgroundColor: 'var(--surface-2)',
+                        color: 'var(--text-muted)',
+                      }}
+                    >
+                      {skill.category}
+                    </span>
+                  )}
+                </div>
                 <div
                   className="text-[11px] leading-relaxed"
                   style={{ color: 'var(--text-muted)' }}
@@ -278,6 +367,105 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
               </button>
             </div>
           ))}
+        </div>
+
+        {/* Curated Reading Skill Library */}
+        <div className="pt-2 border-t space-y-3" style={{ borderColor: 'var(--border)' }}>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 text-xs font-semibold">
+              <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+              <span>精选阅读技能库</span>
+              <span className="text-[11px] font-normal" style={{ color: 'var(--text-muted)' }}>
+                （点击一键启用或停用，共 {CURATED_READING_SKILLS.length} 个）
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+            {(['全部', ...READING_SKILL_CATEGORIES] as const).map((cat) => {
+              const active = skillCategory === cat;
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setSkillCategory(cat)}
+                  className="px-2.5 py-1 rounded-full text-[11px] font-medium shrink-0 border transition"
+                  style={{
+                    backgroundColor: active ? 'var(--accent)' : 'var(--surface-2)',
+                    color: active ? 'var(--accent-fg)' : 'var(--text-muted)',
+                    borderColor: active ? 'var(--accent)' : 'var(--border)',
+                  }}
+                >
+                  {cat}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {CURATED_READING_SKILLS.filter(
+              (item) => skillCategory === '全部' || item.category === skillCategory,
+            ).map((item) => {
+              const enabled = readingSkills.some((s) => s.id === item.id);
+              return (
+                <div
+                  key={item.id}
+                  className="panel-subtle rounded-xl p-3 flex flex-col justify-between gap-2.5 border"
+                  style={{
+                    borderColor: enabled ? 'var(--accent)' : 'var(--border)',
+                  }}
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold">{item.name}</span>
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[10px] shrink-0"
+                        style={{
+                          backgroundColor: 'var(--surface-2)',
+                          color: 'var(--text-muted)',
+                        }}
+                      >
+                        {item.category}
+                      </span>
+                    </div>
+                    <p className="text-[11px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                      {item.description}
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-end">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (enabled && readingSkills.length <= 1) {
+                          showToast('至少保留 1 个阅读技能');
+                          return;
+                        }
+                        const added = toggleCuratedSkill(item);
+                        showToast(added ? `已启用「${item.name}」` : `已停用「${item.name}」`);
+                      }}
+                      className="px-2.5 py-1 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 transition"
+                      style={{
+                        backgroundColor: enabled ? 'var(--accent)' : 'var(--surface-2)',
+                        color: enabled ? 'var(--accent-fg)' : 'var(--text-main)',
+                      }}
+                    >
+                      {enabled ? (
+                        <>
+                          <Check className="w-3 h-3" />
+                          <span>已启用</span>
+                        </>
+                      ) : (
+                        <>
+                          <Plus className="w-3 h-3" />
+                          <span>启用</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
 
         <form onSubmit={handleAddSkill} className="space-y-2.5 pt-1">

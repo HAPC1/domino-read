@@ -98,6 +98,7 @@ export async function requestChatCompletion(
   config: AIConfig,
   messages: ChatMessage[],
   timeoutMs = 30000,
+  externalSignal?: AbortSignal,
 ): Promise<string | null> {
   if (!config.baseUrl || !config.apiKey || !config.model) {
     return null;
@@ -105,7 +106,7 @@ export async function requestChatCompletion(
 
   const endpoint = `${config.baseUrl.replace(/\/$/, '')}/chat/completions`;
   const { signal, cleanup, isTimedOut, isUserAborted } = createCombinedSignal(
-    undefined,
+    externalSignal,
     timeoutMs,
   );
 
@@ -129,17 +130,19 @@ export async function requestChatCompletion(
     throw buildFetchError(err, isTimedOut(), isUserAborted());
   }
 
-  cleanup();
+  try {
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(formatHttpError(res.status, errText));
+    }
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(formatHttpError(res.status, errText));
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    return data.choices?.[0]?.message?.content?.trim() ?? '';
+  } finally {
+    cleanup();
   }
-
-  const data = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  return data.choices?.[0]?.message?.content?.trim() ?? '';
 }
 
 export async function requestChatCompletionStream(
@@ -205,39 +208,53 @@ export async function requestChatCompletionStream(
   let buffer = '';
   let fullText = '';
 
+  const processSseLine = (rawLine: string): boolean => {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('data:')) return false;
+    const payload = line.slice(5).trim();
+    if (payload === '[DONE]') return true;
+    try {
+      const parsed = JSON.parse(payload) as {
+        choices?: Array<{
+          delta?: { content?: string };
+          message?: { content?: string };
+        }>;
+      };
+      const delta =
+        parsed.choices?.[0]?.delta?.content ??
+        parsed.choices?.[0]?.message?.content ??
+        '';
+      if (delta) {
+        fullText += delta;
+        options.onDelta(delta);
+      }
+    } catch {
+      // ignore malformed SSE keep-alive chunks
+    }
+    return false;
+  };
+
   try {
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const tailLine of buffer.split(/\r?\n/)) {
+            if (processSseLine(tailLine)) break;
+          }
+        }
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
 
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? '';
 
       for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || !line.startsWith('data:')) continue;
-        const payload = line.slice(5).trim();
-        if (payload === '[DONE]') {
+        if (processSseLine(rawLine)) {
+          void reader.cancel().catch(() => {});
           return fullText.trim();
-        }
-        try {
-          const parsed = JSON.parse(payload) as {
-            choices?: Array<{
-              delta?: { content?: string };
-              message?: { content?: string };
-            }>;
-          };
-          const delta =
-            parsed.choices?.[0]?.delta?.content ??
-            parsed.choices?.[0]?.message?.content ??
-            '';
-          if (delta) {
-            fullText += delta;
-            options.onDelta(delta);
-          }
-        } catch {
-          // ignore malformed SSE keep-alive chunks
         }
       }
     }
@@ -529,4 +546,93 @@ export async function requestEmbeddings(
     cleanup();
     return null;
   }
+}
+
+export interface ChapterOutlineResult {
+  summary: string;
+  keyPoints: string[];
+  isAi: boolean;
+}
+
+export async function generateChapterOutline(
+  config: AIConfig,
+  bookTitle: string,
+  chapterTitle: string,
+  paragraphs: string[],
+  signal?: AbortSignal,
+): Promise<ChapterOutlineResult> {
+  const cleanParas = paragraphs.map((p) => p.trim()).filter(Boolean);
+  const fullText = cleanParas.join('\n');
+  const excerpt =
+    fullText.length <= 5500
+      ? fullText
+      : `${fullText.slice(0, 3800)}\n...\n${fullText.slice(-1400)}`;
+
+  const fallbackPoints = cleanParas
+    .filter((p) => p.length >= 20)
+    .slice(0, 3)
+    .map((p) => (p.length > 64 ? `${p.slice(0, 64)}…` : p));
+
+  const fallback: ChapterOutlineResult = {
+    summary:
+      cleanParas[0]?.slice(0, 80) ||
+      `《${chapterTitle}》共 ${fullText.length} 字（配置 AI 密钥后可生成深度章节大纲）。`,
+    keyPoints:
+      fallbackPoints.length > 0
+        ? fallbackPoints
+        : [`本章共 ${cleanParas.length} 段，${fullText.length} 字。`],
+    isAi: false,
+  };
+
+  if (!config.baseUrl || !config.apiKey || !config.model || !excerpt) {
+    return fallback;
+  }
+
+  const prompt = [
+    `请为《${bookTitle}》的章节「${chapterTitle}」提炼一份精炼的“目录章节大纲”，帮助读者快速把握本章脉络：`,
+    '严格按以下格式输出（不要多余客套或 Markdown 标题）：',
+    '概括：<用 1 句话概括本章核心主旨，25~50 字>',
+    '要点1：<本章关键论点/情节推进或核心概念，15~35 字>',
+    '要点2：<本章关键论点/情节推进或核心概念，15~35 字>',
+    '要点3：<本章关键论点/情节推进或核心概念，15~35 字>',
+    '',
+    '【章节正文节选】',
+    excerpt,
+  ].join('\n');
+
+  const raw = await requestChatCompletion(
+    config,
+    [
+      {
+        role: 'system',
+        content: '你是一位擅长提炼书籍目录结构的阅读助手，输出必须简洁准确、忠于原文。',
+      },
+      { role: 'user', content: prompt },
+    ],
+    35000,
+    signal,
+  );
+
+  if (!raw) return fallback;
+
+  let summary = '';
+  const keyPoints: string[] = [];
+  for (const rawLine of raw.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('概括：') || line.startsWith('概括:')) {
+      summary = line.slice(3).trim();
+    } else if (/^要点\d*[：:]/.test(line)) {
+      const val = line.replace(/^要点\d*[：:]/, '').trim();
+      if (val) keyPoints.push(val);
+    } else if (!summary && !line.startsWith('要点')) {
+      summary = line;
+    }
+  }
+
+  return {
+    summary: summary || fallback.summary,
+    keyPoints: keyPoints.length > 0 ? keyPoints.slice(0, 4) : fallback.keyPoints,
+    isAi: true,
+  };
 }

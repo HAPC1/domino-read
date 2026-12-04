@@ -1,9 +1,31 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#0d0d0c" />
-  <rect x="36" y="36" width="440" height="440" rx="88" fill="#151413" stroke="#c7a87b" stroke-opacity="0.35" stroke-width="6" />
-  <rect x="136" y="108" width="240" height="296" rx="28" fill="none" stroke="#c7a87b" stroke-width="16" />
-  <line x1="164" y1="256" x2="348" y2="256" stroke="#c7a87b" stroke-opacity="0.45" stroke-width="10" stroke-linecap="round" />
-  <circle cx="256" cy="182" r="24" fill="#c7a87b" />
-  <circle cx="208" cy="326" r="18" fill="#7fa88c" />
-  <circle cx="304" cy="326" r="18" fill="#c7a87b" />
+  <defs>
+    <linearGradient id="tileBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#f4f4f1" />
+    </linearGradient>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#18181b" flood-opacity="0.08" />
+    </filter>
+  </defs>
+  <!-- Continuous-curvature outer canvas -->
+  <path
+    d="M 160 0 L 352 0 C 455 0 480 25 496 41 C 512 57 512 82 512 160 L 512 352 C 512 455 487 480 471 496 C 455 512 430 512 352 512 L 160 512 C 57 512 32 487 16 471 C 0 455 0 430 0 352 L 0 160 C 0 57 25 32 41 16 C 57 0 82 0 160 0 Z"
+    fill="#f7f7f5"
+  />
+  <!-- Matte ceramic domino body -->
+  <g filter="url(#softShadow)">
+    <path
+      d="M 196 86 L 316 86 C 362 86 376 100 376 146 L 376 366 C 376 412 362 426 316 426 L 196 426 C 150 426 136 412 136 366 L 136 146 C 136 100 150 86 196 86 Z"
+      fill="url(#tileBg)"
+      stroke="#e5e5e0"
+      stroke-width="6"
+    />
+  </g>
+  <!-- Tactile center divider -->
+  <line x1="176" y1="256" x2="336" y2="256" stroke="#e5e5e0" stroke-width="8" stroke-linecap="round" />
+  <!-- Playful low-saturation Morandi dots -->
+  <circle cx="256" cy="172" r="28" fill="#8fb89d" />
+  <circle cx="212" cy="336" r="22" fill="#8ab4d8" />
+  <circle cx="300" cy="336" r="22" fill="#dfa197" />
 </svg>
