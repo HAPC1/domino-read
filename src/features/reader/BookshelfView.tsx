@@ -9,6 +9,12 @@ import {
   X,
 } from 'lucide-react';
 import { db } from '../../db/schema';
+import {
+  attachBookTextIfWithinLimit,
+  cloud,
+  decodeText,
+  extractBookPlainText,
+} from '../../services/cloudSync';
 import { useAppStore } from '../../store/useAppStore';
 import type { BookRecord } from '../../types/domino';
 import { createId, formatDateTime, formatRelativeTime } from '../../utils/date';
@@ -139,6 +145,25 @@ export function BookshelfView() {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
+      const lowerName = file.name.toLowerCase();
+      let transcodedFrom: string | null = null;
+      let decodedPlainForTxt: string | null = null;
+
+      if (lowerName.endsWith('.txt')) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const isUtf16 =
+          bytes.length >= 2 &&
+          ((bytes[0] === 0xff && bytes[1] === 0xfe) ||
+            (bytes[0] === 0xfe && bytes[1] === 0xff));
+        if (!isUtf16) {
+          const decoded = decodeText(bytes);
+          decodedPlainForTxt = decoded.text;
+          if (decoded.transcoded) {
+            transcodedFrom = decoded.encoding;
+          }
+        }
+      }
+
       const parsed = await parseBookFile(file);
       const now = Date.now();
       const record: BookRecord = {
@@ -156,11 +181,29 @@ export function BookshelfView() {
         updatedAt: now,
         deletedAt: null,
       };
+
+      let tooLargeForCloud = false;
+      if (cloud.loggedIn) {
+        const plainText = decodedPlainForTxt ?? extractBookPlainText(record);
+        try {
+          const attachRes = await attachBookTextIfWithinLimit(record, plainText);
+          tooLargeForCloud = attachRes.tooLarge;
+        } catch {
+          // Offline or transient upload failure: local import still succeeds, sync retries later
+        }
+      }
+
       await db.books.put(record);
       setActiveBookId(record.id);
       setShelfCatalogOpen(false);
       await loadBooks();
-      showToast(`已导入《${record.title}》`);
+      if (tooLargeForCloud) {
+        showToast('这本书超过 15MB，仅同步元数据');
+      } else if (transcodedFrom) {
+        showToast(`已从 ${transcodedFrom} 转为 UTF-8，导入《${record.title}》`);
+      } else {
+        showToast(`已导入《${record.title}》`);
+      }
       setTab('reader');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '导入失败');

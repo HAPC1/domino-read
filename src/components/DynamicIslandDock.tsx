@@ -43,6 +43,7 @@ export function DynamicIslandDock({
     toggleDarkMode,
     shelfStatusLabel,
     setShelfCatalogOpen,
+    cloudHasConflict,
   } = useAppStore();
 
   const [expanded, setExpanded] = useState(false);
@@ -159,12 +160,13 @@ export function DynamicIslandDock({
                 '0 12px 32px -8px rgba(24, 24, 27, 0.16), 0 2px 6px rgba(24, 24, 27, 0.05), inset 0 1px 0 rgba(255,255,255,0.65)',
             }}
           >
-            {/* Contextual status pip */}
+            {/* Contextual status pip (turns red if cloud version conflict needs attention) */}
             <span
               className="w-2 h-2 rounded-full shrink-0 transition-colors"
               style={{
-                backgroundColor:
-                  goalPct >= 100
+                backgroundColor: cloudHasConflict
+                  ? '#e05252'
+                  : goalPct >= 100
                     ? 'var(--tint-matcha)'
                     : tab === 'bookshelf'
                       ? 'var(--tint-matcha)'
@@ -320,12 +322,20 @@ export function DynamicIslandDock({
                   setTab('settings');
                   setExpanded(false);
                 }}
-                className="py-2 rounded-[14px] flex flex-col items-center gap-1 text-[11px] hover:bg-[var(--surface-2)] transition"
+                className="relative py-2 rounded-[14px] flex flex-col items-center gap-1 text-[11px] hover:bg-[var(--surface-2)] transition"
                 style={{
                   color: tab === 'settings' ? 'var(--text)' : 'var(--text-muted)',
                 }}
               >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span className="relative inline-flex">
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  {cloudHasConflict && (
+                    <span
+                      className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-[#e05252]"
+                      title="云端存在版本冲突待处理"
+                    />
+                  )}
+                </span>
                 <span>设置</span>
               </button>
             </div>

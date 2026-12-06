@@ -1,3 +1,5 @@
+import { cloud, CloudError } from '../lib/domino-cloud';
+import { useAppStore } from '../store/useAppStore';
 import type { AIConfig, ChatTurnSnapshot } from '../types/domino';
 
 export interface DailyDigestResult {
@@ -94,13 +96,74 @@ function createCombinedSignal(
   };
 }
 
+export function canUseAI(config: AIConfig): boolean {
+  return Boolean(
+    (config.apiKey?.trim() && config.baseUrl?.trim() && config.model?.trim()) ||
+      cloud.loggedIn,
+  );
+}
+
+function mapCloudAIError(err: unknown, timedOut: boolean, userAborted: boolean): Error {
+  if (userAborted) {
+    return new Error('已停止生成。');
+  }
+  if (timedOut) {
+    return new Error('请求超时：公共 AI 响应过慢，请稍后重试。');
+  }
+  if (err instanceof CloudError) {
+    if (err.status === 401) {
+      useAppStore.getState().resetCloudState();
+      return new Error('登录已失效，请前往「设置」重新登录云存档。');
+    }
+    if (err.code === 'AI_RATE_LIMIT') {
+      return new Error('请求太频繁（每分钟最多 6 次），请稍后再试。');
+    }
+    if (err.code === 'AI_DAILY_LIMIT') {
+      return new Error('今日公共 AI 额度已用完（每日 40 次），请明天再试或在设置里填自己的 Key。');
+    }
+    if (err.status === 429) {
+      return new Error(err.message || '请求太频繁，请稍后再试。');
+    }
+    if (err.code === 'AI_EMPTY' || err.code === 'AI_TRUNCATED') {
+      return new Error('公共 AI 未返回有效正文（本次不扣额度），请再试一次。');
+    }
+    if (err.code === 'AI_NOT_CONFIGURED') {
+      return new Error('公共测试 AI 暂未配置，请在设置里填写自己的 API Key。');
+    }
+    if (err.code === 'AI_UPSTREAM' || err.status >= 500) {
+      return new Error('公共 AI 服务暂时繁忙，请稍后再试。');
+    }
+    return new Error(err.message || `公共 AI 返回异常 (${err.status})`);
+  }
+  if (err instanceof Error && err.name === 'AbortError') {
+    return new Error('请求已取消或超时。');
+  }
+  return new Error('网络异常，公共 AI 请求失败，请稍后重试。');
+}
+
 export async function requestChatCompletion(
   config: AIConfig,
   messages: ChatMessage[],
   timeoutMs = 30000,
   externalSignal?: AbortSignal,
 ): Promise<string | null> {
-  if (!config.baseUrl || !config.apiKey || !config.model) {
+  if (!config.apiKey?.trim()) {
+    if (!cloud.loggedIn) return null;
+    const { signal, cleanup, isTimedOut, isUserAborted } = createCombinedSignal(
+      externalSignal,
+      timeoutMs,
+    );
+    try {
+      const text = await cloud.chat(messages, { maxTokens: 2048, signal });
+      return text.trim();
+    } catch (err) {
+      throw mapCloudAIError(err, isTimedOut(), isUserAborted());
+    } finally {
+      cleanup();
+    }
+  }
+
+  if (!config.baseUrl || !config.model) {
     return null;
   }
 
@@ -150,7 +213,34 @@ export async function requestChatCompletionStream(
   messages: ChatMessage[],
   options: StreamOptions,
 ): Promise<string | null> {
-  if (!config.baseUrl || !config.apiKey || !config.model) {
+  if (!config.apiKey?.trim()) {
+    if (!cloud.loggedIn) return null;
+    const { signal, cleanup, isTimedOut, isUserAborted } = createCombinedSignal(
+      options.signal,
+      options.timeoutMs ?? 45000,
+    );
+    let accumulated = '';
+    try {
+      const text = await cloud.chat(messages, {
+        maxTokens: 2048,
+        signal,
+        onDelta: (delta) => {
+          accumulated += delta;
+          options.onDelta(delta);
+        },
+      });
+      return text.trim() || accumulated.trim();
+    } catch (err) {
+      if (isUserAborted() && accumulated.trim().length > 0) {
+        return accumulated.trim();
+      }
+      throw mapCloudAIError(err, isTimedOut(), isUserAborted());
+    } finally {
+      cleanup();
+    }
+  }
+
+  if (!config.baseUrl || !config.model) {
     return null;
   }
 
@@ -334,7 +424,7 @@ export async function distillPuzzleFromChat(
     tags: [chapterTitle.slice(0, 12)],
   };
 
-  if (!config.baseUrl || !config.apiKey || !config.model) {
+  if (!canUseAI(config)) {
     return fallback;
   }
 
@@ -354,13 +444,18 @@ export async function distillPuzzleFromChat(
       .join('\n'),
   ].join('\n');
 
-  const raw = await requestChatCompletion(config, [
-    {
-      role: 'system',
-      content: '你是一位精炼的阅读笔记提炼助手。',
-    },
-    { role: 'user', content: prompt },
-  ]);
+  let raw: string | null = null;
+  try {
+    raw = await requestChatCompletion(config, [
+      {
+        role: 'system',
+        content: '你是一位精炼的阅读笔记提炼助手。',
+      },
+      { role: 'user', content: prompt },
+    ]);
+  } catch {
+    return fallback;
+  }
 
   if (!raw) return fallback;
 
@@ -414,7 +509,7 @@ export async function generateBookSummaryFromPuzzles(
     ),
   ].join('\n');
 
-  if (!config.baseUrl || !config.apiKey || !config.model) {
+  if (!canUseAI(config)) {
     return localFallback;
   }
 
@@ -463,7 +558,7 @@ export async function distillUserPreferences(
     });
   }
 
-  if (!config.baseUrl || !config.apiKey || !config.model) {
+  if (!canUseAI(config)) {
     return localFallback;
   }
 
@@ -478,13 +573,18 @@ export async function distillUserPreferences(
     `【用户提问】${userTurns.slice(-4).join('\n') || '无'}`,
   ].join('\n');
 
-  const raw = await requestChatCompletion(config, [
-    {
-      role: 'system',
-      content: '你是一位精准提炼用户阅读偏好的助手，输出必须简短客观。',
-    },
-    { role: 'user', content: prompt },
-  ]);
+  let raw: string | null = null;
+  try {
+    raw = await requestChatCompletion(config, [
+      {
+        role: 'system',
+        content: '你是一位精准提炼用户阅读偏好的助手，输出必须简短客观。',
+      },
+      { role: 'user', content: prompt },
+    ]);
+  } catch {
+    return localFallback;
+  }
 
   if (!raw) return localFallback;
 
@@ -584,7 +684,7 @@ export async function generateChapterOutline(
     isAi: false,
   };
 
-  if (!config.baseUrl || !config.apiKey || !config.model || !excerpt) {
+  if (!canUseAI(config) || !excerpt) {
     return fallback;
   }
 

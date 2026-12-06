@@ -73,6 +73,7 @@ interface InspirationCanvasProps {
   plans: ReadingPlan[];
   darkMode: boolean;
   lens: CanvasLens;
+  editMode: boolean;
   filterBookId: string;
   filterTag: string;
   searchQuery: string;
@@ -119,6 +120,7 @@ export const InspirationCanvas = forwardRef<
     plans,
     darkMode,
     lens,
+    editMode,
     filterBookId,
     filterTag,
     searchQuery,
@@ -181,11 +183,23 @@ export const InspirationCanvas = forwardRef<
   const [liveNodeOverrides, setLiveNodeOverrides] = useState<
     Record<string, { x?: number; y?: number; width?: number; height?: number; rotation?: number }>
   >({});
+  const liveNodeOverridesRef = useRef(liveNodeOverrides);
+  liveNodeOverridesRef.current = liveNodeOverrides;
   const [liveStrokeDelta, setLiveStrokeDelta] = useState<{
     id: string;
     dx: number;
     dy: number;
   } | null>(null);
+
+  useEffect(() => {
+    if (!editMode) {
+      setSelectedNodeId(null);
+      setSelectedEdgeId(null);
+      setSelectedStrokeId(null);
+      setLinkingWire(null);
+      setLiveNodeOverrides({});
+    }
+  }, [editMode]);
 
   // Maps for O(1) lookup
   const puzzleMap = useMemo(() => new Map(puzzles.map((p) => [p.id, p])), [puzzles]);
@@ -518,6 +532,7 @@ export const InspirationCanvas = forwardRef<
         setLinkingWire(null);
         setSmartLinkCandidate(null);
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (!editMode) return;
         if (selectedEdgeId) {
           onDeleteEdge(selectedEdgeId);
           setSelectedEdgeId(null);
@@ -525,6 +540,11 @@ export const InspirationCanvas = forwardRef<
           onDeleteStroke(selectedStrokeId);
           setSelectedStrokeId(null);
         } else if (selectedNodeId) {
+          const targetNode = nodes.find((n) => n.id === selectedNodeId);
+          if (targetNode?.locked) {
+            onToast('该卡片已固定，请先取消固定后再删除');
+            return;
+          }
           onDeleteNode(selectedNodeId);
           setSelectedNodeId(null);
         }
@@ -539,14 +559,17 @@ export const InspirationCanvas = forwardRef<
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    editMode,
     lens,
     strokes,
+    nodes,
     selectedNodeId,
     selectedEdgeId,
     selectedStrokeId,
     onDeleteNode,
     onDeleteEdge,
     onDeleteStroke,
+    onToast,
   ]);
 
   // Helper: create a thinking edge cleanly
@@ -710,8 +733,8 @@ export const InspirationCanvas = forwardRef<
         }
       }
 
-      // Annotation lens: draw ink or scrub eraser directly over world coordinates
-      if (lens === 'annotate') {
+      // Annotation lens: draw ink or scrub eraser directly over world coordinates (only in editMode)
+      if (lens === 'annotate' && editMode) {
         e.currentTarget.setPointerCapture(e.pointerId);
         const pt = clientToWorld(e.clientX, e.clientY);
         setSmartLinkCandidate(null);
@@ -761,22 +784,23 @@ export const InspirationCanvas = forwardRef<
         origPanY: camRef.current.panY,
       };
     },
-    [lens, inkMode, inkColor, inkWidth, clientToWorld, strokes, onDeleteStroke],
+    [editMode, lens, inkMode, inkColor, inkWidth, clientToWorld, strokes, onDeleteStroke],
   );
 
   const handleStartNodeDrag = useCallback(
     (e: React.PointerEvent<HTMLElement>, node: CanvasNodeRecord) => {
-      if (lens === 'annotate') return;
+      if (lens === 'annotate' || !editMode) return;
+      if (node.locked) return;
       if (linkingWire && !linkingWire.isDrag) return;
       e.stopPropagation();
       viewportRef.current?.setPointerCapture(e.pointerId);
 
-      // If dragging a Section Frame, collect all non-frame nodes inside its rectangle to move harmoniously!
+      // If dragging a Section Frame, collect unlocked non-frame nodes inside its rectangle to move harmoniously!
       const carriedChildren: Array<{ id: string; origX: number; origY: number }> = [];
       if (node.type === 'frame') {
         const fSize = estimateNodeSize(node);
         for (const other of effectiveNodes) {
-          if (other.id === node.id || other.type === 'frame') continue;
+          if (other.id === node.id || other.type === 'frame' || other.locked) continue;
           const os = estimateNodeSize(other);
           const cx = other.x + os.w / 2;
           const cy = other.y + os.h / 2;
@@ -803,7 +827,7 @@ export const InspirationCanvas = forwardRef<
       };
       setDraggingNodeId(node.id);
     },
-    [lens, linkingWire, effectiveNodes],
+    [editMode, lens, linkingWire, effectiveNodes],
   );
 
   const handleStartNodeResize = useCallback(
@@ -812,6 +836,11 @@ export const InspirationCanvas = forwardRef<
       node: CanvasNodeRecord,
       axis: ResizeAxis = 'both',
     ) => {
+      if (!editMode) return;
+      if (node.locked) {
+        onToast('该卡片已固定，请先取消固定后再调整尺寸');
+        return;
+      }
       e.stopPropagation();
       viewportRef.current?.setPointerCapture(e.pointerId);
       const scale = node.scale ?? 1;
@@ -828,11 +857,12 @@ export const InspirationCanvas = forwardRef<
         origH: node.height && node.height > 40 ? node.height : unscaled.h,
       };
     },
-    [],
+    [editMode, onToast],
   );
 
   const handleStartNodeRotate = useCallback(
     (e: React.PointerEvent<HTMLElement>, node: CanvasNodeRecord) => {
+      if (!editMode || node.locked) return;
       e.stopPropagation();
       viewportRef.current?.setPointerCapture(e.pointerId);
       const rect = viewportRef.current?.getBoundingClientRect();
@@ -853,7 +883,7 @@ export const InspirationCanvas = forwardRef<
         origRot: node.rotation ?? 0,
       };
     },
-    [],
+    [editMode],
   );
 
   const handleStartPortLink = useCallback(
@@ -969,19 +999,25 @@ export const InspirationCanvas = forwardRef<
 
       if (act.kind === 'resize_node') {
         const factor = camRef.current.zoom * (act.nodeType === 'frame' ? 1 : act.scale);
-        const dx = (e.clientX - act.startClientX) / factor;
-        const dy = (e.clientY - act.startClientY) / factor;
+        const rawDx = (e.clientX - act.startClientX) / factor;
+        const rawDy = (e.clientY - act.startClientY) / factor;
+        const targetNode = effectiveNodes.find((n) => n.id === act.nodeId);
+        const rad = (((targetNode?.rotation ?? 0) * Math.PI) / 180);
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const dx = rawDx * cos + rawDy * sin;
+        const dy = -rawDx * sin + rawDy * cos;
 
-        const minW = act.nodeType === 'frame' ? 240 : act.nodeType === 'sticker' ? 64 : 170;
-        const maxW = act.nodeType === 'frame' ? 1400 : act.nodeType === 'sticker' ? 760 : 680;
-        const minH = act.nodeType === 'frame' ? 180 : 110;
-        const maxH = act.nodeType === 'frame' ? 1200 : 720;
+        const minW = act.nodeType === 'frame' ? 180 : act.nodeType === 'sticker' ? 48 : 130;
+        const maxW = act.nodeType === 'frame' ? 2400 : 1200;
+        const minH = act.nodeType === 'frame' ? 120 : act.nodeType === 'sticker' ? 48 : 72;
+        const maxH = act.nodeType === 'frame' ? 2000 : 1400;
 
         const patch: { width?: number; height?: number } = {};
         if (act.axis === 'x' || act.axis === 'both') {
           patch.width = Math.max(minW, Math.min(maxW, Math.round(act.origW + dx)));
         }
-        if ((act.axis === 'y' || act.axis === 'both') && act.nodeType !== 'sticker') {
+        if (act.axis === 'y' || act.axis === 'both') {
           patch.height = Math.max(minH, Math.min(maxH, Math.round(act.origH + dy)));
         }
 
@@ -1112,7 +1148,7 @@ export const InspirationCanvas = forwardRef<
       }
 
       if (act.kind === 'resize_node') {
-        const ov = liveNodeOverrides[act.nodeId];
+        const ov = liveNodeOverridesRef.current[act.nodeId];
         const orig = nodes.find((n) => n.id === act.nodeId);
         if (orig && ov) {
           onUpsertNode({
@@ -1126,7 +1162,7 @@ export const InspirationCanvas = forwardRef<
       }
 
       if (act.kind === 'rotate_node') {
-        const ov = liveNodeOverrides[act.nodeId];
+        const ov = liveNodeOverridesRef.current[act.nodeId];
         const orig = nodes.find((n) => n.id === act.nodeId);
         if (orig && ov && typeof ov.rotation === 'number') {
           onUpsertNode({ ...orig, rotation: ov.rotation });
@@ -1319,7 +1355,7 @@ export const InspirationCanvas = forwardRef<
       onPointerMove={handleViewportPointerMove}
       onPointerUp={handleViewportPointerUp}
       onDoubleClick={(e) => {
-        if (lens === 'annotate') return;
+        if (lens === 'annotate' || !editMode) return;
         const target = e.target as HTMLElement | null;
         if (target?.closest('[data-canvas-node]')) return;
         const wPt = clientToWorld(e.clientX, e.clientY);
@@ -1363,32 +1399,41 @@ export const InspirationCanvas = forwardRef<
         transition: 'background-color 0.3s ease',
       }}
     >
-      {/* Subtle Lens Status Indicator (tiny unobtrusive whisper when in Thinking or Annotate lens) */}
-      {lens !== 'collage' && (
-        <div
-          onPointerDown={(e) => e.stopPropagation()}
-          className="fixed left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full border backdrop-blur-xl text-[11px] font-medium flex items-center gap-2 shadow-sm pointer-events-none"
+      {/* Subtle Mode & Lens Status Indicator */}
+      <div
+        onPointerDown={(e) => e.stopPropagation()}
+        className="fixed left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full border backdrop-blur-xl text-[11px] font-medium flex items-center gap-2 shadow-sm pointer-events-none whitespace-nowrap"
+        style={{
+          top: 'max(var(--safe-top), 14px)',
+          backgroundColor: darkMode
+            ? 'rgba(22,22,26,0.82)'
+            : 'rgba(255,255,255,0.86)',
+          borderColor: 'var(--border-strong)',
+        }}
+      >
+        <span
+          className="w-2 h-2 rounded-full"
           style={{
-            top: 'max(var(--safe-top), 14px)',
-            backgroundColor: darkMode
-              ? 'rgba(22,22,26,0.82)'
-              : 'rgba(255,255,255,0.86)',
-            borderColor: 'var(--border-strong)',
+            backgroundColor:
+              lens === 'thinking'
+                ? '#816eb5'
+                : lens === 'annotate'
+                  ? '#e85d2a'
+                  : editMode
+                    ? '#4f8c66'
+                    : 'var(--text-muted)',
           }}
-        >
-          <span
-            className="w-2 h-2 rounded-full"
-            style={{
-              backgroundColor: lens === 'thinking' ? '#816eb5' : '#e85d2a',
-            }}
-          />
-          <span>
-            {lens === 'thinking'
-              ? `思路模式 · 已隐去贴纸与笔迹，展示 ${edges.length} 条思路连线`
-              : '批注模式 · 自由手绘批注，连接两张卡片可一键转为思路连线'}
-          </span>
-        </div>
-      )}
+        />
+        <span>
+          {lens === 'thinking'
+            ? `思路模式 · ${editMode ? '编辑中（可连线/调位）' : '浏览中'} · ${edges.length} 条连线`
+            : lens === 'annotate'
+              ? '批注模式 · 自由手绘批注，连接两张卡片可一键转为思路连线'
+              : editMode
+                ? '画布编辑模式 · 选中卡片可拖拽、自由调整尺寸或固定位置'
+                : '画布浏览模式 · 拖拽平移，点击下方「编辑」自由排版'}
+        </span>
+      </div>
 
       {/* ---------------- TRANSFORMED INFINITE WORLD LAYER ---------------- */}
       <div
@@ -1402,11 +1447,12 @@ export const InspirationCanvas = forwardRef<
         {effectiveNodes
           .filter((n) => n.type === 'frame')
           .map((node) => (
-            <CanvasNodeCard
+              <CanvasNodeCard
               key={node.id}
               node={node}
               darkMode={darkMode}
               lens={lens}
+              editMode={editMode}
               isSelected={selectedNodeId === node.id}
               isDragging={draggingNodeId === node.id}
               isDimmed={false}
@@ -1628,6 +1674,7 @@ export const InspirationCanvas = forwardRef<
                 plan={node.planId ? planMap.get(node.planId) : undefined}
                 darkMode={darkMode}
                 lens={lens}
+                editMode={editMode}
                 isSelected={selectedNodeId === node.id}
                 isDragging={draggingNodeId === node.id}
                 isDimmed={isDimmedByFilter || isDimmedByThinkingHover}
@@ -1689,8 +1736,8 @@ export const InspirationCanvas = forwardRef<
 
               return (
                 <g key={stroke.id}>
-                  {/* Clickable / draggable stroke hit area in Collage mode */}
-                  {lens === 'collage' && (
+                  {/* Clickable / draggable stroke hit area in Collage Edit mode */}
+                  {lens === 'collage' && editMode && (
                     <path
                       d={pathD}
                       fill="none"

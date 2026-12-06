@@ -49,6 +49,8 @@ export interface BookRecord {
   author?: string;
   category?: string;
   format: BookFormat;
+  /** Deterministic content key (`sha256:<hex>`) for cloud book text sync */
+  contentKey?: string;
   fileBlob?: Blob;
   chapters: BookChapter[];
   coverDataUrl?: string;
@@ -56,6 +58,8 @@ export interface BookRecord {
   lastChapterIndex: number;
   /** Exact paginated spread/page index within lastChapterIndex */
   lastPageIndex?: number;
+  /** Paragraph index anchor for resolution-independent resume jump */
+  lastParagraphIndex?: number;
   /** Exact vertical scrollTop offset when reading in scroll mode */
   lastScrollTop?: number;
   /** Timestamp of the user's most recent reading activity on this book */
@@ -288,6 +292,8 @@ export interface CanvasNodeRecord {
   fontStyle?: 'sans' | 'serif' | 'mono';
   collapsed?: boolean;
   flipped?: boolean;
+  /** When true, card position/size/rotation are pinned and protected from accidental drag/resize */
+  locked?: boolean;
   createdAt: number;
   updatedAt: number;
   deletedAt?: number | null;

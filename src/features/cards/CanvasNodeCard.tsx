@@ -11,6 +11,8 @@ import {
   MessageSquarePlus,
   Minus,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   Quote,
   RefreshCw,
@@ -45,6 +47,7 @@ interface CanvasNodeCardProps {
   plan?: ReadingPlan;
   darkMode: boolean;
   lens: 'collage' | 'annotate' | 'thinking';
+  editMode: boolean;
   isSelected: boolean;
   isDragging: boolean;
   isDimmed: boolean;
@@ -102,6 +105,7 @@ export function CanvasNodeCard({
   plan,
   darkMode,
   lens,
+  editMode,
   isSelected,
   isDragging,
   isDimmed,
@@ -171,9 +175,13 @@ export function CanvasNodeCard({
   }
 
   const showPortablePorts =
+    editMode &&
     isContent &&
     lens !== 'annotate' &&
     (lens === 'thinking' || hovered || isSelected || isLinkSource || isLinkTargetHover);
+
+  const isLocked = Boolean(node.locked);
+  const canEditCard = editMode && !isLocked;
 
   const fontClass =
     node.fontStyle === 'serif' || (node.type === 'puzzle' && variant === 'editorial') || node.type === 'quote'
@@ -196,13 +204,13 @@ export function CanvasNodeCard({
 
   // ---------------- 1. SECTION FRAME META-COMPONENT ----------------
   if (isFrame) {
-    const frameBaseW = Math.max(240, node.width || 480);
-    const frameBaseH = Math.max(180, node.height || 300);
+    const frameBaseW = Math.max(180, node.width || 480);
+    const frameBaseH = Math.max(120, node.height || 300);
     return (
       <div
         data-canvas-node={node.id}
         onPointerDown={(e) => {
-          if (lens === 'annotate') return;
+          if (lens === 'annotate' || !editMode) return;
           onSelect(node.id);
           onStartDrag(e, node);
         }}
@@ -225,13 +233,17 @@ export function CanvasNodeCard({
         }}
       >
         {/* Frame Header Pill (draggable handle + inline title edit) */}
-        <div className="flex items-center justify-between gap-2 px-4 pt-3 pb-1 cursor-grab active:cursor-grabbing">
+        <div
+          className={`flex items-center justify-between gap-2 px-4 pt-3 pb-1 ${
+            canEditCard ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'
+          }`}
+        >
           <div className="flex items-center gap-2 min-w-0">
             <span
               className="w-2.5 h-2.5 rounded-full shrink-0"
               style={{ backgroundColor: accent }}
             />
-            {inlineEditing ? (
+            {inlineEditing && canEditCard ? (
               <input
                 value={node.title || ''}
                 autoFocus
@@ -247,10 +259,11 @@ export function CanvasNodeCard({
             ) : (
               <span
                 onDoubleClick={(e) => {
+                  if (!canEditCard) return;
                   e.stopPropagation();
                   setInlineEditing(true);
                 }}
-                className="text-xs font-semibold tracking-tight truncate px-2 py-0.5 rounded-full"
+                className="text-xs font-semibold tracking-tight truncate px-2 py-0.5 rounded-full inline-flex items-center gap-1"
                 style={{
                   backgroundColor: darkMode
                     ? 'rgba(24,24,28,0.72)'
@@ -258,12 +271,13 @@ export function CanvasNodeCard({
                   color: darkMode ? '#f4f4f5' : '#27272a',
                 }}
               >
-                {node.title || '主题区域画框'}
+                {isLocked && <Pin className="w-2.5 h-2.5 shrink-0 opacity-75" style={{ color: accent }} />}
+                <span>{node.title || '主题区域画框'}</span>
               </span>
             )}
           </div>
 
-          {isSelected && (
+          {editMode && isSelected && (
             <div
               onPointerDown={stopProp}
               className="flex items-center gap-1 px-2 py-1 rounded-full border backdrop-blur-xl shadow-md"
@@ -287,27 +301,38 @@ export function CanvasNodeCard({
               ))}
               <button
                 type="button"
+                onClick={() => onUpdateNode(node.id, { locked: !isLocked })}
+                className="p-1 rounded-full hover:bg-[var(--surface-2)]"
+                style={{ color: isLocked ? '#e85d2a' : undefined }}
+                title={isLocked ? '取消固定画框' : '固定画框位置与尺寸'}
+              >
+                {isLocked ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
+              </button>
+              <button
+                type="button"
                 onClick={() => setInlineEditing(true)}
                 className="p-1 rounded-full hover:bg-[var(--surface-2)]"
                 title="重命名画框"
               >
                 <Pencil className="w-3 h-3" />
               </button>
-              <button
-                type="button"
-                onClick={() => onDeleteNode(node.id)}
-                className="p-1 rounded-full hover:bg-red-500/10"
-                style={{ color: '#d64545' }}
-                title="删除画框（保留内部卡片）"
-              >
-                <Trash2 className="w-3 h-3" />
-              </button>
+              {!isLocked && (
+                <button
+                  type="button"
+                  onClick={() => onDeleteNode(node.id)}
+                  className="p-1 rounded-full hover:bg-red-500/10"
+                  style={{ color: '#d64545' }}
+                  title="删除画框（保留内部卡片）"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              )}
             </div>
           )}
         </div>
 
         {/* Frame Edge & Corner Resize Handles */}
-        {isSelected && (
+        {canEditCard && isSelected && (
           <>
             <div
               onPointerDown={(e) => {
@@ -334,7 +359,7 @@ export function CanvasNodeCard({
               }}
               className="absolute -bottom-2 -right-2 w-5 h-5 rounded-full flex items-center justify-center cursor-nwse-resize opacity-90 hover:opacity-100 shadow-md"
               style={{ backgroundColor: accent, color: '#fff' }}
-              title="拖拽等比/自由调整画框大小"
+              title="拖拽自由调整画框大小"
             >
               <Maximize2 className="w-2.5 h-2.5" />
             </div>
@@ -355,7 +380,7 @@ export function CanvasNodeCard({
         onPointerEnter={() => setHovered(true)}
         onPointerLeave={() => setHovered(false)}
         onPointerDown={(e) => {
-          if (lens === 'annotate') return;
+          if (lens === 'annotate' || !editMode) return;
           onSelect(node.id);
           onStartDrag(e, node);
         }}
@@ -367,8 +392,21 @@ export function CanvasNodeCard({
           pointerEvents: lens === 'annotate' ? 'none' : 'auto',
         }}
       >
+        {isLocked && (
+          <span
+            className="pointer-events-none absolute top-1.5 right-1.5 z-30 w-5 h-5 rounded-full flex items-center justify-center shadow-sm backdrop-blur-md"
+            style={{
+              backgroundColor: 'rgba(24,24,27,0.65)',
+              color: '#fff',
+            }}
+            title="已固定贴纸"
+          >
+            <Pin className="w-2.5 h-2.5" />
+          </span>
+        )}
+
         {/* Context Floating Toolbar above selected sticker */}
-        {isSelected && (
+        {editMode && isSelected && (
           <div
             onPointerDown={stopProp}
             className="absolute -top-11 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-1 rounded-full border backdrop-blur-2xl shadow-lg whitespace-nowrap z-50"
@@ -395,23 +433,36 @@ export function CanvasNodeCard({
             ))}
             <button
               type="button"
-              onClick={() =>
-                onUpdateNode(node.id, { rotation: ((rot + 15 + 180) % 360) - 180 })
-              }
+              onClick={() => onUpdateNode(node.id, { locked: !isLocked })}
               className="p-1 rounded-full hover:bg-[var(--surface-2)]"
-              title="旋转 15°"
+              style={{ color: isLocked ? '#e85d2a' : undefined }}
+              title={isLocked ? '取消固定贴纸' : '固定贴纸'}
             >
-              <RotateCw className="w-3 h-3" />
+              {isLocked ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
             </button>
-            <button
-              type="button"
-              onClick={() => onDeleteNode(node.id)}
-              className="p-1 rounded-full hover:bg-red-500/10"
-              style={{ color: '#d64545' }}
-              title="删除贴纸"
-            >
-              <Trash2 className="w-3 h-3" />
-            </button>
+            {!isLocked && (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateNode(node.id, { rotation: ((rot + 15 + 180) % 360) - 180 })
+                  }
+                  className="p-1 rounded-full hover:bg-[var(--surface-2)]"
+                  title="旋转 15°"
+                >
+                  <RotateCw className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDeleteNode(node.id)}
+                  className="p-1 rounded-full hover:bg-red-500/10"
+                  style={{ color: '#d64545' }}
+                  title="删除贴纸"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </>
+            )}
           </div>
         )}
 
@@ -430,7 +481,7 @@ export function CanvasNodeCard({
         )}
 
         <div
-          className={`relative cursor-grab active:cursor-grabbing transition-shadow ${
+          className={`relative ${canEditCard ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'} transition-shadow ${
             frameStyle === 'polaroid'
               ? 'p-2.5 pb-7 rounded-[6px] border'
               : frameStyle === 'tape'
@@ -469,7 +520,9 @@ export function CanvasNodeCard({
               src={node.imageDataUrl}
               alt={node.caption || '本地贴纸'}
               draggable={false}
-              className={`w-full h-auto block pointer-events-none ${
+              className={`w-full block pointer-events-none ${
+                baseH && baseH > 40 ? 'object-cover' : 'h-auto'
+              } ${
                 frameStyle === 'rounded'
                   ? 'rounded-[18px]'
                   : frameStyle === 'tape'
@@ -479,6 +532,7 @@ export function CanvasNodeCard({
                       : ''
               }`}
               style={{
+                height: baseH && baseH > 40 ? baseH : undefined,
                 filter:
                   frameStyle === 'cutout'
                     ? isSelected
@@ -493,6 +547,7 @@ export function CanvasNodeCard({
             <div className="mt-2 px-1" onPointerDown={stopProp}>
               <input
                 value={node.caption ?? ''}
+                disabled={!editMode}
                 onChange={(e) => onUpdateNode(node.id, { caption: e.target.value })}
                 placeholder="写一句贴纸注脚..."
                 className="w-full bg-transparent text-[11px] font-serif-reading text-center outline-none placeholder:opacity-40"
@@ -502,17 +557,17 @@ export function CanvasNodeCard({
           )}
         </div>
 
-        {/* Resize & Rotate Knobs when selected */}
-        {isSelected && (
+        {/* Resize & Rotate Knobs when selected in edit mode */}
+        {canEditCard && isSelected && (
           <>
             <div
               onPointerDown={(e) => {
                 e.stopPropagation();
-                onStartResize(e, node, 'x');
+                onStartResize(e, node, 'both');
               }}
               className="absolute -bottom-2 -right-2 w-5 h-5 rounded-full flex items-center justify-center cursor-nwse-resize shadow-md"
               style={{ backgroundColor: '#18181b', color: '#fff' }}
-              title="拖拽调整贴纸尺寸"
+              title="自由拖拽调整贴纸尺寸"
             >
               <Maximize2 className="w-2.5 h-2.5" />
             </div>
@@ -536,6 +591,7 @@ export function CanvasNodeCard({
   // ---------------- 3. CONTENT META-COMPONENTS (Puzzle / Note / Quote / AI Chat / Domino / Book Hub) ----------------
   const rot = node.rotation ?? 0;
   const scaleFactor = (isDragging ? 1.03 : isHighlightedPulse ? 1.04 : 1) * nodeScale;
+  const hasExplicitHeight = Boolean(baseH && baseH > 40);
 
   return (
     <div
@@ -549,12 +605,14 @@ export function CanvasNodeCard({
         onHoverChange?.(null);
       }}
       onPointerDown={(e) => {
-        if (lens === 'annotate') return;
+        if (lens === 'annotate' || !editMode) return;
         onSelect(node.id);
         onTapConnectTarget(node);
         onStartDrag(e, node);
       }}
-      className="absolute top-0 left-0 rounded-[22px] border select-none group flex flex-col justify-between"
+      className={`absolute top-0 left-0 rounded-[22px] border select-none group flex flex-col justify-between ${
+        hasExplicitHeight ? 'overflow-hidden' : ''
+      }`}
       style={{
         transformOrigin: 'top left',
         transform: `translate3d(${node.x}px, ${node.y}px, 0) rotate(${isDragging ? 0 : rot}deg) scale(${scaleFactor})`,
@@ -563,7 +621,7 @@ export function CanvasNodeCard({
           ? 'box-shadow 0.16s ease'
           : 'opacity 0.22s ease, box-shadow 0.2s ease',
         width: baseW,
-        minHeight: baseH && baseH > 40 ? baseH : undefined,
+        height: hasExplicitHeight ? baseH : undefined,
         backgroundColor: bg,
         borderColor: isLinkTargetHover
           ? '#e85d2a'
@@ -586,8 +644,23 @@ export function CanvasNodeCard({
                   : '0 10px 24px -12px rgba(24,24,27,0.12), 0 2px 5px rgba(24,24,27,0.04), inset 0 1px 0 rgba(255,255,255,0.85)',
       }}
     >
+      {/* Pinned Badge */}
+      {isLocked && (
+        <span
+          className="pointer-events-none absolute top-2.5 right-2.5 z-30 w-5 h-5 rounded-full flex items-center justify-center border"
+          style={{
+            backgroundColor: darkMode ? 'rgba(24,24,28,0.75)' : 'rgba(255,255,255,0.85)',
+            borderColor: border,
+            color: '#e85d2a',
+          }}
+          title="已固定卡片位置与尺寸"
+        >
+          <Pin className="w-2.5 h-2.5" />
+        </span>
+      )}
+
       {/* Context Floating Micro-Toolbar above selected card */}
-      {isSelected && (
+      {editMode && isSelected && (
         <div
           onPointerDown={stopProp}
           className="absolute -top-11 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-1 rounded-full border backdrop-blur-2xl shadow-lg whitespace-nowrap z-50"
@@ -627,9 +700,9 @@ export function CanvasNodeCard({
             </button>
             <button
               type="button"
-              onClick={() => onUpdateNode(node.id, { scale: 1, height: undefined })}
+              onClick={() => onUpdateNode(node.id, { scale: 1, width: 268, height: undefined })}
               className="px-1 text-[10px] font-mono tabular-nums hover:opacity-75"
-              title="点击重置为 100% 标准尺度与自适应高度"
+              title="点击重置为标准尺寸与自适应高度"
             >
               {Math.round(nodeScale * 100)}%
             </button>
@@ -644,6 +717,18 @@ export function CanvasNodeCard({
           </div>
 
           <span className="w-[1px] h-3.5 mx-0.5 bg-[var(--border-strong)]" />
+
+          {/* Pin / Lock Card Position & Size */}
+          <button
+            type="button"
+            onClick={() => onUpdateNode(node.id, { locked: !isLocked })}
+            className="px-2 py-0.5 rounded-full text-[10px] font-medium inline-flex items-center gap-1 hover:bg-[var(--surface-2)]"
+            style={{ color: isLocked ? '#e85d2a' : undefined }}
+            title={isLocked ? '取消固定卡片' : '固定卡片位置与尺寸'}
+          >
+            {isLocked ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
+            <span>{isLocked ? '已固定' : '固定'}</span>
+          </button>
 
           {/* Quick Connect Button */}
           <button
@@ -699,16 +784,18 @@ export function CanvasNodeCard({
             </button>
           )}
 
-          {/* Delete Meta-Component (for puzzle, removes from canvas without deleting DB puzzle!) */}
-          <button
-            type="button"
-            onClick={() => onDeleteNode(node.id)}
-            className="p-1 rounded-full hover:bg-red-500/10"
-            style={{ color: '#d64545' }}
-            title={node.type === 'puzzle' ? '从画幕移除（保留原拼图记录）' : '删除此元组件'}
-          >
-            <Trash2 className="w-3 h-3" />
-          </button>
+          {/* Delete Meta-Component (blocked when pinned) */}
+          {!isLocked && (
+            <button
+              type="button"
+              onClick={() => onDeleteNode(node.id)}
+              className="p-1 rounded-full hover:bg-red-500/10"
+              style={{ color: '#d64545' }}
+              title={node.type === 'puzzle' ? '从画幕移除（保留原拼图记录）' : '删除此元组件'}
+            >
+              <Trash2 className="w-3 h-3" />
+            </button>
+          )}
         </div>
       )}
 
@@ -753,7 +840,9 @@ export function CanvasNodeCard({
       {/* A. PUZZLE META-COMPONENT */}
       {node.type === 'puzzle' && (
         <div
-          className="p-4 flex flex-col justify-between space-y-2.5 cursor-grab active:cursor-grabbing"
+          className={`p-4 flex flex-col justify-between space-y-2.5 ${
+            hasExplicitHeight ? 'h-full overflow-y-auto' : ''
+          } ${canEditCard ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'}`}
           onDoubleClick={(e) => {
             e.stopPropagation();
             if (puzzle && onOpenPuzzleDetail) onOpenPuzzleDetail(puzzle);
@@ -810,7 +899,11 @@ export function CanvasNodeCard({
               <h3 className={`leading-snug tracking-tight font-semibold text-[14px] ${fontClass}`}>
                 {puzzle?.topicTitle || node.title || '思考拼图'}
               </h3>
-              <p className="text-[11.5px] leading-relaxed line-clamp-4 opacity-78">
+              <p
+                className={`text-[11.5px] leading-relaxed opacity-78 ${
+                  hasExplicitHeight ? '' : 'line-clamp-4'
+                }`}
+              >
                 {puzzle?.insights[0] || puzzle?.aiSummary || node.content || ''}
               </p>
             </>
@@ -843,8 +936,11 @@ export function CanvasNodeCard({
       {/* B. FREE NOTE META-COMPONENT */}
       {node.type === 'note' && (
         <div
-          className="p-4 space-y-2 cursor-grab active:cursor-grabbing"
+          className={`p-4 space-y-2 ${
+            hasExplicitHeight ? 'h-full overflow-y-auto' : ''
+          } ${canEditCard ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'}`}
           onDoubleClick={(e) => {
+            if (!editMode) return;
             e.stopPropagation();
             setInlineEditing(true);
           }}
@@ -889,8 +985,11 @@ export function CanvasNodeCard({
       {/* C. EDITORIAL QUOTE META-COMPONENT */}
       {node.type === 'quote' && (
         <div
-          className="p-5 space-y-2.5 cursor-grab active:cursor-grabbing"
+          className={`p-5 space-y-2.5 ${
+            hasExplicitHeight ? 'h-full overflow-y-auto' : ''
+          } ${canEditCard ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'}`}
           onDoubleClick={(e) => {
+            if (!editMode) return;
             e.stopPropagation();
             setInlineEditing(true);
           }}
@@ -932,7 +1031,11 @@ export function CanvasNodeCard({
 
       {/* D. AI CHAT THREAD META-COMPONENT */}
       {node.type === 'ai_chat' && (
-        <div className="p-4 space-y-2.5 cursor-grab active:cursor-grabbing">
+        <div
+          className={`p-4 space-y-2.5 ${
+            hasExplicitHeight ? 'h-full overflow-y-auto' : ''
+          } ${canEditCard ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'}`}
+        >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
               <span
@@ -1026,7 +1129,9 @@ export function CanvasNodeCard({
       {/* E. DOMINO TILE META-COMPONENT (Miniature Teenage Engineering Flippable Tile) */}
       {node.type === 'domino' && (
         <div
-          className="p-3.5 cursor-grab active:cursor-grabbing"
+          className={`p-3.5 ${
+            hasExplicitHeight ? 'h-full overflow-y-auto' : ''
+          } ${canEditCard ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'}`}
           onDoubleClick={(e) => {
             e.stopPropagation();
             onUpdateNode(node.id, { flipped: !node.flipped });
@@ -1155,7 +1260,9 @@ export function CanvasNodeCard({
       {/* F. BOOK HUB ANCHOR META-COMPONENT (书籍封面锚点卡) */}
       {node.type === 'book' && (
         <div
-          className="p-3.5 flex items-stretch gap-3 cursor-grab active:cursor-grabbing"
+          className={`p-3.5 flex items-stretch gap-3 ${
+            hasExplicitHeight ? 'h-full overflow-y-auto' : ''
+          } ${canEditCard ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'}`}
           onDoubleClick={(e) => {
             e.stopPropagation();
             if (node.bookId && onOpenBook) onOpenBook(node.bookId);
@@ -1240,15 +1347,15 @@ export function CanvasNodeCard({
         </div>
       )}
 
-      {/* Edge & Corner Resize Handles (width / height / both when selected) */}
-      {isSelected && (
+      {/* Edge & Corner Resize Handles (width / height / both when selected in edit mode & unlocked) */}
+      {canEditCard && isSelected && (
         <>
           <div
             onPointerDown={(e) => {
               e.stopPropagation();
               onStartResize(e, node, 'x');
             }}
-            className="absolute top-1/2 -right-1.5 -translate-y-1/2 w-2 h-8 rounded-full cursor-ew-resize shadow-sm z-40 opacity-80 hover:opacity-100"
+            className="absolute top-1/2 -right-2 -translate-y-1/2 w-3 h-10 rounded-full cursor-ew-resize shadow-sm z-40 opacity-85 hover:opacity-100"
             style={{ backgroundColor: accent }}
             title="向右拖拽调整宽度"
           />
@@ -1257,7 +1364,7 @@ export function CanvasNodeCard({
               e.stopPropagation();
               onStartResize(e, node, 'y');
             }}
-            className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-8 h-2 rounded-full cursor-ns-resize shadow-sm z-40 opacity-80 hover:opacity-100"
+            className="absolute -bottom-2 left-1/2 -translate-x-1/2 w-10 h-3 rounded-full cursor-ns-resize shadow-sm z-40 opacity-85 hover:opacity-100"
             style={{ backgroundColor: accent }}
             title="向下拖拽调整高度"
           />
@@ -1266,12 +1373,21 @@ export function CanvasNodeCard({
               e.stopPropagation();
               onStartResize(e, node, 'both');
             }}
-            className="absolute -bottom-1.5 -right-1.5 w-4 h-4 rounded-full flex items-center justify-center cursor-nwse-resize shadow-md z-40"
+            className="absolute -bottom-2 -right-2 w-5 h-5 rounded-full flex items-center justify-center cursor-nwse-resize shadow-md z-40"
             style={{ backgroundColor: accent, color: '#fff' }}
             title="自由拖拽调整卡片宽高尺寸"
           >
             <Maximize2 className="w-2.5 h-2.5" />
           </div>
+          <span
+            className="pointer-events-none absolute -bottom-6 right-0 px-1.5 py-0.5 rounded text-[9.5px] font-mono tabular-nums shadow-xs"
+            style={{
+              backgroundColor: darkMode ? 'rgba(24,24,28,0.86)' : 'rgba(255,255,255,0.9)',
+              color: 'var(--text-muted)',
+            }}
+          >
+            {Math.round(baseW)} × {baseH ? Math.round(baseH) : '自适应'}
+          </span>
         </>
       )}
     </div>
