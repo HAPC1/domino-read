@@ -1,8 +1,10 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { ArrowRight, BookMarked, CheckCircle2, Cloud, Library } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Cloud } from 'lucide-react';
+import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { CloudLoginModal } from './components/CloudLoginModal';
 import { DynamicIslandDock } from './components/DynamicIslandDock';
+import { MysticGlyphIcon } from './components/MysticGlyphs';
 import { ensureSeedData, getOrCreateTodaySnapshot } from './db/repository';
 import {
   buildPreparedCloudSnapshot,
@@ -12,6 +14,15 @@ import {
   syncPendingBookContents,
 } from './services/cloudSync';
 import { playDominoClack } from './services/sound';
+import {
+  broadcastTabEvent,
+  ensurePersistentStorage,
+  formatBytesCompact,
+  getStorageQuotaInfo,
+  recordDiagnostic,
+  subscribeTabEvents,
+  withCloudSyncLock,
+} from './services/storageGuard';
 import { CLOUD_LAST_SYNC_KEY, useAppStore } from './store/useAppStore';
 
 const BookshelfView = lazy(() =>
@@ -72,28 +83,31 @@ export default function App() {
 
     bgSyncRunningRef.current = true;
     try {
-      const remote = await cloud.status();
-      useAppStore.getState().setCloudMeta(remote);
+      await withCloudSyncLock(async () => {
+        const remote = await cloud.status();
+        useAppStore.getState().setCloudMeta(remote);
 
-      if (remote.cloud_rev !== cloud.syncedRev) {
-        useAppStore.getState().setCloudHasConflict(true);
-        return;
-      }
+        if (remote.cloud_rev !== cloud.syncedRev) {
+          useAppStore.getState().setCloudHasConflict(true);
+          return;
+        }
 
-      await syncPendingBookContents();
-      const prepared = await buildPreparedCloudSnapshot();
-      if (prepared.overBudget) return;
+        await syncPendingBookContents();
+        const prepared = await buildPreparedCloudSnapshot();
+        if (prepared.overBudget) return;
 
-      const res = await cloud.upload({
-        payload: prepared.payload,
-        summary: prepared.summary,
-        expectedRev: cloud.syncedRev,
-      });
-      useAppStore.getState().markCloudSynced({
-        cloud_rev: res.cloud_rev,
-        device_name: deviceName(),
-        updated_at: res.updated_at,
-        summary: prepared.summary,
+        const res = await cloud.upload({
+          payload: prepared.payload,
+          summary: prepared.summary,
+          expectedRev: cloud.syncedRev,
+        });
+        useAppStore.getState().markCloudSynced({
+          cloud_rev: res.cloud_rev,
+          device_name: deviceName(),
+          updated_at: res.updated_at,
+          summary: prepared.summary,
+        });
+        broadcastTabEvent('cloud_synced', { cloudRev: res.cloud_rev });
       });
     } catch (err) {
       if (err instanceof CloudError && err.code === 'CONFLICT_REV') {
@@ -102,6 +116,11 @@ export default function App() {
       } else if (err instanceof CloudError && err.status === 401) {
         useAppStore.getState().resetCloudState();
       } else {
+        recordDiagnostic(
+          'warn',
+          'cloud.bgSync',
+          err instanceof Error ? err.message : 'Background sync deferred',
+        );
         useAppStore.getState().setCloudPending(true);
       }
     } finally {
@@ -118,8 +137,24 @@ export default function App() {
         void runForegroundCloudSync(false);
       }
     };
+    const unsubscribeTabs = subscribeTabEvents((ev) => {
+      if (ev.type === 'cloud_synced' && cloud.loggedIn) {
+        void cloud
+          .status()
+          .then((meta) => {
+            useAppStore.getState().setCloudMeta(meta);
+            useAppStore.getState().setCloudHasConflict(meta.cloud_rev !== cloud.syncedRev);
+          })
+          .catch(() => {
+            // ignore offline tab broadcast refresh
+          });
+      }
+    });
     document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      unsubscribeTabs();
+    };
   }, [ready, runForegroundCloudSync]);
 
   const refreshTodayWords = useCallback(async () => {
@@ -131,7 +166,7 @@ export default function App() {
     document.documentElement.classList.toggle('dark', darkMode);
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute('content', darkMode ? '#111112' : '#f7f7f5');
+      meta.setAttribute('content', darkMode ? '#151311' : '#f3f0ea');
     }
   }, [darkMode]);
 
@@ -140,7 +175,23 @@ export default function App() {
       try {
         await ensureSeedData();
         await refreshTodayWords();
+        // Request persistent storage & check browser quota safely in background
+        void ensurePersistentStorage();
+        void getStorageQuotaInfo().then((quota) => {
+          if (quota.nearLimit) {
+            useAppStore
+              .getState()
+              .showToast(
+                `本地存储已使用 ${Math.round(quota.ratio * 100)}%（${formatBytesCompact(quota.usageBytes)}），建议前往设置导出备份`,
+              );
+          }
+        });
       } catch (err) {
+        recordDiagnostic(
+          'error',
+          'db.init',
+          err instanceof Error ? err.message : 'IndexedDB initialization failed',
+        );
         setInitError(
           err instanceof Error
             ? err.message
@@ -172,64 +223,82 @@ export default function App() {
   if (showGateway) {
     return (
       <div
-        className="relative min-h-dvh w-full flex flex-col items-center justify-center p-6 sm:p-10 select-none overflow-hidden transition-colors duration-300"
+        className="relative min-h-dvh w-full flex flex-col items-center justify-center p-5 sm:p-10 select-none overflow-hidden transition-colors duration-300"
         style={{
           paddingTop: 'max(var(--safe-top), 24px)',
           paddingBottom: 'max(var(--safe-bottom), 24px)',
         }}
       >
-        {/* Ambient Morandi Light Field */}
+        {/* Quiet Naoshima Nordic Natural Window Sunlight */}
+        <div className="gallery-window-light" aria-hidden="true" />
+
+        {/* Pale Nordic Skylight Ambient Wash */}
         <div
-          className="pointer-events-none absolute top-1/4 left-1/2 -translate-x-1/2 w-[620px] h-[340px] rounded-full blur-3xl ambient-aura -z-10"
+          className="pointer-events-none absolute top-[10%] left-1/2 -translate-x-1/2 w-[700px] h-[360px] rounded-full blur-3xl ambient-aura z-0"
           style={{
             background:
-              'radial-gradient(circle, var(--tint-matcha-soft) 0%, var(--tint-lilac-soft) 50%, transparent 76%)',
+              'radial-gradient(circle, rgba(255, 253, 248, 0.78) 0%, var(--tint-matcha-soft) 48%, transparent 78%)',
           }}
         />
 
-        <div className="w-full max-w-xl space-y-8 text-center">
-          {/* Minimal Breathing Domino Signature */}
+        <div className="relative z-10 w-full max-w-[650px] space-y-9 sm:space-y-10 text-center">
+          {/* Bold Minimalist Monolith Totem & Aesop Nordic Wordmark */}
           <motion.div
-            initial={{ y: -14, opacity: 0 }}
+            initial={{ y: -12, opacity: 0 }}
             animate={{ y: 0, opacity: 1 }}
-            transition={{ type: 'spring', stiffness: 360, damping: 28 }}
-            className="space-y-3"
+            transition={{ type: 'spring', stiffness: 320, damping: 28 }}
+            className="space-y-4"
           >
-            <div className="inline-flex items-center justify-center gap-2">
-              <span
-                className="w-2.5 h-2.5 rounded-full animate-pulse"
-                style={{ backgroundColor: 'var(--tint-matcha)' }}
-              />
-              <span
-                className="w-2.5 h-2.5 rounded-full animate-pulse"
+            {/* Sculptural Heavy Minimalist Monolith Brand Sigil */}
+            <div className="inline-flex flex-col items-center gap-3">
+              <div
+                className="w-14 h-14 rounded-[18px] flex items-center justify-center border"
                 style={{
-                  backgroundColor: 'var(--tint-sky)',
-                  animationDelay: '180ms',
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text)',
+                  boxShadow:
+                    '0 12px 28px -12px rgba(34, 30, 26, 0.16), inset 0 1px 0 rgba(255, 254, 250, 0.9)',
                 }}
-              />
-              <span
-                className="w-2.5 h-2.5 rounded-full animate-pulse"
-                style={{
-                  backgroundColor: 'var(--tint-coral)',
-                  animationDelay: '360ms',
-                }}
-              />
+              >
+                <MysticGlyphIcon kind="monolith" size={32} />
+              </div>
             </div>
-            <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight">
-              DominoRead
-            </h1>
-            <p className="text-xs sm:text-sm" style={{ color: 'var(--text-muted)' }}>
-              选择此刻的阅读方式
-            </p>
+
+            <div className="space-y-2.5">
+              <h1 className="font-editorial letterpress-ink text-3xl sm:text-[42px] leading-none font-normal tracking-[0.04em]">
+                DominoRead
+              </h1>
+              <div className="flex items-center justify-center gap-3.5 pt-0.5">
+                <span
+                  className="text-[11px] opacity-40"
+                  aria-hidden="true"
+                >
+                  ◐
+                </span>
+                <p
+                  className="text-xs sm:text-[13px] tracking-[0.14em]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  选择此刻的阅读方式
+                </p>
+                <span
+                  className="text-[11px] opacity-40"
+                  aria-hidden="true"
+                >
+                  ✦
+                </span>
+              </div>
+            </div>
           </motion.div>
 
-          {/* Dual Gateway Cards: Double-Bezel Machined Ceramic Trays */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-left">
+          {/* Dual Gateway Cards: Pale Nordic Stone Trays × Bold Mystical Symbols */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-5 text-left">
             <motion.div
-              initial={{ y: 24, opacity: 0, scale: 0.96 }}
+              initial={{ y: 20, opacity: 0, scale: 0.97 }}
               animate={{ y: 0, opacity: 1, scale: 1 }}
-              transition={{ type: 'spring', stiffness: 380, damping: 26, delay: 0.08 }}
-              className="bezel-tray rounded-[32px]"
+              transition={{ type: 'spring', stiffness: 340, damping: 28, delay: 0.08 }}
+              className="bezel-tray rounded-[30px]"
             >
               <button
                 type="button"
@@ -239,52 +308,75 @@ export default function App() {
                   setTab('bookshelf');
                   setShowGateway(false);
                 }}
-                className="bezel-core spotlight-card group w-full rounded-[24px] p-5 sm:p-6 space-y-4 flex flex-col justify-between min-h-[192px] text-left"
+                className="bezel-core spotlight-card group w-full rounded-[24px] p-6 sm:p-7 flex flex-col justify-between min-h-[222px] text-left relative"
               >
-                <div className="relative z-[3] flex items-center justify-between">
+                <div className="relative z-[3] flex items-start justify-between gap-3">
+                  {/* Bold Architectural Portal Glyph */}
                   <div
-                    className="w-10 h-10 rounded-[14px] flex items-center justify-center transition-transform duration-300 group-hover:scale-105"
+                    className="w-12 h-12 rounded-[15px] flex items-center justify-center transition-transform duration-300 group-hover:scale-105"
                     style={{
-                      backgroundColor: 'var(--tint-matcha-soft)',
-                      color: 'var(--tint-matcha-ink)',
+                      backgroundColor: 'var(--accent)',
+                      color: 'var(--accent-ink)',
+                      boxShadow: '0 10px 22px -10px rgba(34, 41, 36, 0.5)',
                     }}
                   >
-                    <Library className="w-5 h-5" />
+                    <MysticGlyphIcon kind="portal" size={26} />
                   </div>
-                  <span
-                    className="text-[10px] font-mono px-2.5 py-0.5 rounded-full inline-flex items-center gap-1"
-                    style={{
-                      backgroundColor: threePreloaded
-                        ? 'var(--tint-matcha-soft)'
-                        : 'var(--surface-2)',
-                      color: threePreloaded
-                        ? 'var(--tint-matcha-ink)'
-                        : 'var(--text-muted)',
-                    }}
-                  >
+
+                  <div className="flex flex-col items-end gap-1.5">
                     <span
-                      className="w-1.5 h-1.5 rounded-full"
+                      className="font-editorial text-xs tracking-[0.18em]"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      I
+                    </span>
+                    <span
+                      className="text-[10px] font-mono px-2.5 py-0.5 rounded-full inline-flex items-center gap-1.5 border"
                       style={{
                         backgroundColor: threePreloaded
-                          ? 'var(--tint-matcha)'
-                          : 'var(--tint-butter)',
+                          ? 'var(--tint-matcha-soft)'
+                          : 'var(--surface-2)',
+                        borderColor: 'var(--border)',
+                        color: threePreloaded
+                          ? 'var(--tint-matcha-ink)'
+                          : 'var(--text-muted)',
                       }}
-                    />
-                    {threePreloaded ? '3D 已就绪' : '预热中…'}
-                  </span>
-                </div>
-
-                <div className="relative z-[3] space-y-1.5">
-                  <div className="text-base font-semibold tracking-tight flex items-center justify-between gap-2">
-                    <span>进入 3D 书廊</span>
-                    <span
-                      className="w-7 h-7 rounded-full flex items-center justify-center transition-transform duration-300 group-hover:translate-x-1"
-                      style={{ backgroundColor: 'var(--surface-2)' }}
                     >
-                      <ArrowRight className="w-3.5 h-3.5 opacity-75" />
+                      <span
+                        className="w-1.5 h-1.5 rounded-full"
+                        style={{
+                          backgroundColor: threePreloaded
+                            ? 'var(--tint-matcha)'
+                            : 'var(--tint-butter)',
+                        }}
+                      />
+                      {threePreloaded ? '3D 已就绪' : '铺陈中…'}
                     </span>
                   </div>
-                  <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                </div>
+
+                {/* Quiet Nordic Hairline Rule */}
+                <div
+                  className="relative z-[3] w-full h-px my-4"
+                  style={{ backgroundColor: 'var(--border)' }}
+                />
+
+                <div className="relative z-[3] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-editorial letterpress-ink text-[20px] font-semibold tracking-[0.02em]">
+                      进入 3D 书廊
+                    </span>
+                    <span
+                      className="w-8 h-8 rounded-full flex items-center justify-center border transition-all duration-300 group-hover:translate-x-1"
+                      style={{
+                        backgroundColor: 'var(--surface-2)',
+                        borderColor: 'var(--border)',
+                      }}
+                    >
+                      <ArrowRight className="w-3.5 h-3.5 opacity-80" strokeWidth={1.75} />
+                    </span>
+                  </div>
+                  <p className="text-xs leading-[1.72]" style={{ color: 'var(--text-muted)' }}>
                     沉浸式双页电子书精读、划词覆对页伴读与终章拼图
                   </p>
                 </div>
@@ -292,10 +384,10 @@ export default function App() {
             </motion.div>
 
             <motion.div
-              initial={{ y: 24, opacity: 0, scale: 0.96 }}
+              initial={{ y: 20, opacity: 0, scale: 0.97 }}
               animate={{ y: 0, opacity: 1, scale: 1 }}
-              transition={{ type: 'spring', stiffness: 380, damping: 26, delay: 0.15 }}
-              className="bezel-tray rounded-[32px]"
+              transition={{ type: 'spring', stiffness: 340, damping: 28, delay: 0.15 }}
+              className="bezel-tray rounded-[30px]"
             >
               <button
                 type="button"
@@ -305,40 +397,63 @@ export default function App() {
                   setTab('paper_ai');
                   setShowGateway(false);
                 }}
-                className="bezel-core spotlight-card group w-full rounded-[24px] p-5 sm:p-6 space-y-4 flex flex-col justify-between min-h-[192px] text-left"
+                className="bezel-core spotlight-card group w-full rounded-[24px] p-6 sm:p-7 flex flex-col justify-between min-h-[222px] text-left relative"
               >
-                <div className="relative z-[3] flex items-center justify-between">
+                <div className="relative z-[3] flex items-start justify-between gap-3">
+                  {/* Bold Celestial Oracle Star Glyph */}
                   <div
-                    className="w-10 h-10 rounded-[14px] flex items-center justify-center transition-transform duration-300 group-hover:scale-105"
+                    className="w-12 h-12 rounded-[15px] flex items-center justify-center transition-transform duration-300 group-hover:scale-105"
                     style={{
-                      backgroundColor: 'var(--tint-lilac-soft)',
-                      color: 'var(--tint-lilac-ink)',
+                      backgroundColor: '#96613d',
+                      color: '#faf6ef',
+                      boxShadow: '0 10px 22px -10px rgba(150, 97, 61, 0.45)',
                     }}
                   >
-                    <BookMarked className="w-5 h-5" />
+                    <MysticGlyphIcon kind="oracle" size={26} />
                   </div>
-                  <span
-                    className="text-[10px] font-mono px-2.5 py-0.5 rounded-full"
-                    style={{
-                      backgroundColor: 'var(--surface-2)',
-                      color: 'var(--text-muted)',
-                    }}
-                  >
-                    免导电子书
-                  </span>
-                </div>
 
-                <div className="relative z-[3] space-y-1.5">
-                  <div className="text-base font-semibold tracking-tight flex items-center justify-between gap-2">
-                    <span>实体书 · 直接问 AI</span>
+                  <div className="flex flex-col items-end gap-1.5">
                     <span
-                      className="w-7 h-7 rounded-full flex items-center justify-center transition-transform duration-300 group-hover:translate-x-1"
-                      style={{ backgroundColor: 'var(--surface-2)' }}
+                      className="font-editorial text-xs tracking-[0.18em]"
+                      style={{ color: 'var(--text-muted)' }}
                     >
-                      <ArrowRight className="w-3.5 h-3.5 opacity-75" />
+                      II
+                    </span>
+                    <span
+                      className="text-[10px] font-mono px-2.5 py-0.5 rounded-full border"
+                      style={{
+                        backgroundColor: 'var(--tint-butter-soft)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--tint-butter-ink)',
+                      }}
+                    >
+                      免导电子书
                     </span>
                   </div>
-                  <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                </div>
+
+                {/* Quiet Nordic Hairline Rule */}
+                <div
+                  className="relative z-[3] w-full h-px my-4"
+                  style={{ backgroundColor: 'var(--border)' }}
+                />
+
+                <div className="relative z-[3] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-editorial letterpress-ink text-[20px] font-semibold tracking-[0.02em]">
+                      实体书 · 直接问 AI
+                    </span>
+                    <span
+                      className="w-8 h-8 rounded-full flex items-center justify-center border transition-all duration-300 group-hover:translate-x-1"
+                      style={{
+                        backgroundColor: 'var(--surface-2)',
+                        borderColor: 'var(--border)',
+                      }}
+                    >
+                      <ArrowRight className="w-3.5 h-3.5 opacity-80" strokeWidth={1.75} />
+                    </span>
+                  </div>
+                  <p className="text-xs leading-[1.72]" style={{ color: 'var(--text-muted)' }}>
                     边读纸质书边联网问答，一键存为思考拼图并点亮今日多米诺
                   </p>
                 </div>
@@ -346,12 +461,12 @@ export default function App() {
             </motion.div>
           </div>
 
-          {/* Direct Cloud Sync Entry on Gateway */}
+          {/* Direct Cloud Sync Entry & Quiet Mystic Symbol Cadence */}
           <motion.div
             initial={{ y: 12, opacity: 0 }}
             animate={{ y: 0, opacity: 1 }}
-            transition={{ type: 'spring', stiffness: 360, damping: 28, delay: 0.22 }}
-            className="flex flex-wrap items-center justify-center gap-3 pt-1"
+            transition={{ type: 'spring', stiffness: 340, damping: 28, delay: 0.22 }}
+            className="flex flex-col items-center justify-center gap-4 pt-1"
           >
             <button
               type="button"
@@ -359,9 +474,10 @@ export default function App() {
               className="inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-medium transition-all hover:opacity-90 active:scale-[0.98]"
               style={{
                 backgroundColor: 'var(--surface)',
-                border: '1px solid var(--line-subtle)',
+                border: '1px solid var(--border-strong)',
                 color: cloudLoggedIn ? 'var(--tint-matcha-ink)' : 'var(--text)',
-                boxShadow: '0 6px 20px -10px rgba(24, 24, 27, 0.16)',
+                boxShadow:
+                  '0 8px 22px -12px rgba(34, 30, 26, 0.2), inset 0 1px 0 rgba(255, 254, 250, 0.85)',
               }}
             >
               {cloudLoggedIn ? (
@@ -382,6 +498,16 @@ export default function App() {
                 />
               )}
             </button>
+
+            <div
+              className="inline-flex items-center gap-5 opacity-30"
+              style={{ color: 'var(--text)' }}
+              aria-hidden="true"
+            >
+              <MysticGlyphIcon kind="eclipse" size={14} />
+              <MysticGlyphIcon kind="cairn" size={14} />
+              <MysticGlyphIcon kind="solstice" size={14} />
+            </div>
           </motion.div>
         </div>
 
@@ -442,20 +568,45 @@ export default function App() {
             </button>
           </div>
         ) : (
-          <Suspense fallback={null}>
-            {ready && tab === 'bookshelf' && <BookshelfView />}
-            {ready && tab === 'reader' && (
-              <ReaderView onWordsUpdated={refreshTodayWords} />
-            )}
-            {ready && tab === 'paper_ai' && (
-              <PaperBookAIView onWordsUpdated={refreshTodayWords} />
-            )}
-            {ready && tab === 'domino' && <DominoView />}
-            {ready && tab === 'cards' && <CardsView />}
-            {ready && tab === 'settings' && (
-              <SettingsView onDataChanged={refreshTodayWords} />
-            )}
-          </Suspense>
+          <AppErrorBoundary
+            key={tab}
+            scope={
+              tab === 'bookshelf'
+                ? '3D 书廊'
+                : tab === 'reader'
+                  ? '电子书阅读器'
+                  : tab === 'paper_ai'
+                    ? '实体书伴读'
+                    : tab === 'domino'
+                      ? '多米诺计划'
+                      : tab === 'cards'
+                        ? '灵感画布与思考卡片'
+                        : '设置与备份'
+            }
+            onGoHome={tab !== 'bookshelf' ? () => setTab('bookshelf') : undefined}
+          >
+            <Suspense fallback={null}>
+              <div
+                key={tab}
+                className={
+                  isFullViewportSpace ? 'w-full h-full view-stage-enter' : 'w-full view-stage-enter'
+                }
+              >
+                {ready && tab === 'bookshelf' && <BookshelfView />}
+                {ready && tab === 'reader' && (
+                  <ReaderView onWordsUpdated={refreshTodayWords} />
+                )}
+                {ready && tab === 'paper_ai' && (
+                  <PaperBookAIView onWordsUpdated={refreshTodayWords} />
+                )}
+                {ready && tab === 'domino' && <DominoView />}
+                {ready && tab === 'cards' && <CardsView />}
+                {ready && tab === 'settings' && (
+                  <SettingsView onDataChanged={refreshTodayWords} />
+                )}
+              </div>
+            </Suspense>
+          </AppErrorBoundary>
         )}
       </main>
 

@@ -11,8 +11,10 @@ import {
   Sun,
   X,
 } from 'lucide-react';
+import { useVirtualKeyboardOpen } from '../hooks/useVirtualKeyboardOpen';
 import { playDominoClack } from '../services/sound';
 import { type TabKey, useAppStore } from '../store/useAppStore';
+import { MysticGlyphIcon } from './MysticGlyphs';
 
 interface DynamicIslandDockProps {
   todayWords: number;
@@ -50,12 +52,14 @@ export function DynamicIslandDock({
   const [swipeOffset, setSwipeOffset] = useState(0);
   const startXRef = useRef<number | null>(null);
   const swipedRef = useRef(false);
+  const keyboardOpen = useVirtualKeyboardOpen();
+  const effectiveHidden = hidden || keyboardOpen;
 
   useEffect(() => {
-    if (hidden && expanded) {
+    if (effectiveHidden && expanded) {
       setExpanded(false);
     }
-  }, [hidden, expanded]);
+  }, [effectiveHidden, expanded]);
 
   useEffect(() => {
     if (!expanded) return;
@@ -107,7 +111,7 @@ export function DynamicIslandDock({
 
       <div
         className={`fixed bottom-4 sm:bottom-6 inset-x-0 z-50 flex justify-center px-4 pointer-events-none transition-all duration-300 ${
-          hidden ? 'translate-y-24 opacity-0' : 'translate-y-0 opacity-100'
+          effectiveHidden ? 'translate-y-24 opacity-0' : 'translate-y-0 opacity-100'
         }`}
         style={{ paddingBottom: 'var(--safe-bottom)' }}
       >
@@ -154,29 +158,38 @@ export function DynamicIslandDock({
             aria-label="展开灵动岛导航（左右滑动切换展厅）"
             className="pointer-events-auto group flex items-center gap-2.5 pl-3.5 pr-4 h-11 rounded-full border backdrop-blur-2xl select-none touch-none"
             style={{
-              backgroundColor: 'color-mix(in srgb, var(--surface) 84%, transparent)',
+              backgroundColor: 'color-mix(in srgb, var(--surface) 88%, transparent)',
               borderColor: 'var(--border-strong)',
               boxShadow:
-                '0 12px 32px -8px rgba(24, 24, 27, 0.16), 0 2px 6px rgba(24, 24, 27, 0.05), inset 0 1px 0 rgba(255,255,255,0.65)',
+                '0 14px 34px -10px rgba(46, 38, 30, 0.2), 0 2px 6px rgba(46, 38, 30, 0.06), inset 0 1px 0 rgba(255, 252, 245, 0.78)',
             }}
           >
-            {/* Contextual status pip (turns red if cloud version conflict needs attention) */}
+            {/* Contextual bold minimalist mystical glyph + status indicator */}
             <span
-              className="w-2 h-2 rounded-full shrink-0 transition-colors"
+              className="inline-flex items-center justify-center shrink-0 transition-colors"
               style={{
-                backgroundColor: cloudHasConflict
-                  ? '#e05252'
+                color: cloudHasConflict
+                  ? 'var(--semantic-danger)'
                   : goalPct >= 100
                     ? 'var(--tint-matcha)'
-                    : tab === 'bookshelf'
-                      ? 'var(--tint-matcha)'
-                      : tab === 'domino'
-                        ? 'var(--tint-sky)'
-                        : 'var(--tint-lilac)',
+                    : 'var(--text)',
               }}
-            />
+            >
+              <MysticGlyphIcon
+                kind={
+                  tab === 'bookshelf'
+                    ? 'portal'
+                    : tab === 'domino'
+                      ? 'monolith'
+                      : tab === 'cards' || tab === 'paper_ai'
+                        ? 'oracle'
+                        : 'eclipse'
+                }
+                size={15}
+              />
+            </span>
 
-            <span className="text-xs font-medium tracking-tight tabular-nums whitespace-nowrap">
+            <span className="text-xs font-medium tracking-[0.02em] tabular-nums whitespace-nowrap">
               {collapsedText}
             </span>
 
@@ -190,7 +203,7 @@ export function DynamicIslandDock({
                     width: tab === s.key ? 10 : 4,
                     height: 4,
                     backgroundColor:
-                      tab === s.key ? 'var(--text)' : 'var(--text-muted)',
+                      tab === s.key ? 'var(--accent)' : 'var(--text-muted)',
                   }}
                 />
               ))}
@@ -206,23 +219,25 @@ export function DynamicIslandDock({
             transition={{ type: 'spring', stiffness: 460, damping: 28, mass: 0.95 }}
             className="pointer-events-auto w-full max-w-[360px] rounded-[28px] border backdrop-blur-2xl p-3.5 space-y-3"
             style={{
-              backgroundColor: 'color-mix(in srgb, var(--surface) 92%, transparent)',
+              backgroundColor: 'color-mix(in srgb, var(--surface) 94%, transparent)',
               borderColor: 'var(--border-strong)',
               boxShadow:
-                '0 22px 54px -14px rgba(24, 24, 27, 0.24), 0 4px 12px rgba(24, 24, 27, 0.06), inset 0 1px 0 rgba(255,255,255,0.75)',
+                '0 24px 54px -16px rgba(46, 38, 30, 0.28), 0 4px 12px rgba(46, 38, 30, 0.08), inset 0 1px 0 rgba(255, 252, 245, 0.82)',
             }}
           >
             {/* Header strip: DominoRead + Today's progress bar + close */}
             <div className="flex items-center justify-between gap-2 px-1">
               <div className="flex items-center gap-2 min-w-0">
                 <span
-                  className="w-2 h-2 rounded-full shrink-0"
+                  className="inline-flex items-center justify-center shrink-0"
                   style={{
-                    backgroundColor:
-                      goalPct >= 100 ? 'var(--tint-matcha)' : 'var(--tint-butter)',
+                    color:
+                      goalPct >= 100 ? 'var(--tint-matcha)' : 'var(--text)',
                   }}
-                />
-                <span className="text-xs font-semibold tracking-tight">
+                >
+                  <MysticGlyphIcon kind="monolith" size={16} />
+                </span>
+                <span className="font-editorial text-[13px] font-semibold tracking-[0.02em]">
                   DominoRead
                 </span>
                 <span

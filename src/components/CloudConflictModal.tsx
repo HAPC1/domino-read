@@ -12,6 +12,7 @@ import {
   formatCloudTimestamp,
   syncPendingBookContents,
 } from '../services/cloudSync';
+import { broadcastTabEvent } from '../services/storageGuard';
 import { useAppStore } from '../store/useAppStore';
 
 interface CloudConflictModalProps {
@@ -50,6 +51,7 @@ export function CloudConflictModal({
         return;
       }
       markCloudSynced(conflict.remote);
+      broadcastTabEvent('cloud_synced', { cloudRev: snap.cloud_rev });
       showToast(`已从云端 rev ${snap.cloud_rev} 恢复本地数据，正在刷新...`);
       window.location.reload();
     } catch (err) {
@@ -88,6 +90,7 @@ export function CloudConflictModal({
         summary: prepared.summary,
       }));
       markCloudSynced(latest);
+      broadcastTabEvent('cloud_synced', { cloudRev: res.cloud_rev });
       await onResolved();
       showToast(`已用本机覆盖云端 · rev ${res.cloud_rev}`);
     } catch (err) {

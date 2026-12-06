@@ -31,6 +31,7 @@ import {
   StickyNote,
   Tag,
   Trash2,
+  Undo2,
   X,
 } from 'lucide-react';
 import { db } from '../../db/schema';
@@ -92,6 +93,15 @@ import {
   type AssetPickerTab,
 } from './CanvasOverlays';
 import {
+  cloneCanvasSnapshot,
+  createHistoryStack,
+  diffCanvasSnapshots,
+  pushHistoryEntry,
+  redoHistoryStack,
+  undoHistoryStack,
+  type CanvasSnapshot,
+} from './canvasHistory';
+import {
   InspirationCanvas,
   type CanvasLens,
   type InspirationCanvasHandle,
@@ -136,6 +146,19 @@ export function CardsView() {
   const [canvasNodes, setCanvasNodes] = useState<CanvasNodeRecord[]>([]);
   const [canvasEdges, setCanvasEdges] = useState<CanvasEdgeRecord[]>([]);
   const [canvasStrokes, setCanvasStrokes] = useState<CanvasStrokeRecord[]>([]);
+  const canvasStateRef = useRef<CanvasSnapshot>({ nodes: [], edges: [], strokes: [] });
+  canvasStateRef.current = {
+    nodes: canvasNodes,
+    edges: canvasEdges,
+    strokes: canvasStrokes,
+  };
+  const canvasHistoryRef = useRef(createHistoryStack<CanvasSnapshot>(40));
+  const [canvasHistoryMeta, setCanvasHistoryMeta] = useState({
+    canUndo: false,
+    canRedo: false,
+  });
+  const [undoBannerText, setUndoBannerText] = useState<string | null>(null);
+  const undoBannerTimerRef = useRef<number | null>(null);
   const [canvasLens, setCanvasLens] = useState<CanvasLens>('collage');
   const [canvasEditMode, setCanvasEditMode] = useState(false);
   const [filterBookId, setFilterBookId] = useState<string>('all');
@@ -194,22 +217,123 @@ export function CardsView() {
     setCanvasStrokes(syncedCanvas.strokes);
   }, []);
 
-  // Global Canvas Meta-Component CRUD Handlers (optimistic + Dexie IndexedDB)
-  const handleUpsertCanvasNode = useCallback((node: CanvasNodeRecord) => {
-    setCanvasNodes((prev) => {
-      const idx = prev.findIndex((n) => n.id === node.id);
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = node;
-        return copy;
-      }
-      return [...prev, node];
+  const syncHistoryMeta = useCallback(() => {
+    setCanvasHistoryMeta({
+      canUndo: canvasHistoryRef.current.past.length > 0,
+      canRedo: canvasHistoryRef.current.future.length > 0,
     });
-    void upsertCanvasNode(node);
   }, []);
+
+  const showUndoBanner = useCallback((text: string) => {
+    setUndoBannerText(text);
+    if (undoBannerTimerRef.current) {
+      window.clearTimeout(undoBannerTimerRef.current);
+    }
+    undoBannerTimerRef.current = window.setTimeout(() => {
+      setUndoBannerText(null);
+      undoBannerTimerRef.current = null;
+    }, 5500);
+  }, []);
+
+  const recordCanvasHistory = useCallback(
+    (label: string, coalesceKey?: string) => {
+      canvasHistoryRef.current = pushHistoryEntry(
+        canvasHistoryRef.current,
+        cloneCanvasSnapshot(canvasStateRef.current),
+        label,
+        { coalesceKey },
+      );
+      syncHistoryMeta();
+    },
+    [syncHistoryMeta],
+  );
+
+  const persistCanvasDiff = useCallback(
+    async (fromSnap: CanvasSnapshot, toSnap: CanvasSnapshot) => {
+      const diff = diffCanvasSnapshots(fromSnap, toSnap);
+      const now = Date.now();
+      await db.transaction(
+        'rw',
+        [db.canvasNodes, db.canvasEdges, db.canvasStrokes],
+        async () => {
+          for (const n of diff.nodesToUpsert) {
+            await db.canvasNodes.put({ ...n, deletedAt: null, updatedAt: now });
+          }
+          for (const id of diff.nodeIdsToDelete) {
+            await db.canvasNodes.update(id, { deletedAt: now, updatedAt: now });
+          }
+          for (const e of diff.edgesToUpsert) {
+            await db.canvasEdges.put({ ...e, deletedAt: null, updatedAt: now });
+          }
+          for (const id of diff.edgeIdsToDelete) {
+            await db.canvasEdges.update(id, { deletedAt: now, updatedAt: now });
+          }
+          for (const s of diff.strokesToUpsert) {
+            await db.canvasStrokes.put({ ...s, deletedAt: null, updatedAt: now });
+          }
+          for (const id of diff.strokeIdsToDelete) {
+            await db.canvasStrokes.update(id, { deletedAt: now, updatedAt: now });
+          }
+        },
+      );
+    },
+    [],
+  );
+
+  const handleUndoCanvas = useCallback(() => {
+    const current = cloneCanvasSnapshot(canvasStateRef.current);
+    const { nextStack, restored } = undoHistoryStack(canvasHistoryRef.current, current);
+    if (!restored) return;
+    canvasHistoryRef.current = nextStack;
+    syncHistoryMeta();
+    setUndoBannerText(null);
+    setCanvasNodes(restored.snapshot.nodes);
+    setCanvasEdges(restored.snapshot.edges);
+    setCanvasStrokes(restored.snapshot.strokes);
+    void persistCanvasDiff(current, restored.snapshot);
+    showToast(`已撤销：${restored.label}`);
+  }, [persistCanvasDiff, showToast, syncHistoryMeta]);
+
+  const handleRedoCanvas = useCallback(() => {
+    const current = cloneCanvasSnapshot(canvasStateRef.current);
+    const { nextStack, restored } = redoHistoryStack(canvasHistoryRef.current, current);
+    if (!restored) return;
+    canvasHistoryRef.current = nextStack;
+    syncHistoryMeta();
+    setUndoBannerText(null);
+    setCanvasNodes(restored.snapshot.nodes);
+    setCanvasEdges(restored.snapshot.edges);
+    setCanvasStrokes(restored.snapshot.strokes);
+    void persistCanvasDiff(current, restored.snapshot);
+    showToast(`已重做：${restored.label}`);
+  }, [persistCanvasDiff, showToast, syncHistoryMeta]);
+
+  // Global Canvas Meta-Component CRUD Handlers (optimistic + Dexie IndexedDB + Undo stack)
+  const handleUpsertCanvasNode = useCallback(
+    (node: CanvasNodeRecord) => {
+      const exists = canvasStateRef.current.nodes.some((n) => n.id === node.id);
+      recordCanvasHistory(
+        exists ? '修改卡片' : '新增卡片',
+        exists ? `node:${node.id}` : undefined,
+      );
+      setCanvasNodes((prev) => {
+        const idx = prev.findIndex((n) => n.id === node.id);
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = node;
+          return copy;
+        }
+        return [...prev, node];
+      });
+      void upsertCanvasNode(node);
+    },
+    [recordCanvasHistory],
+  );
 
   const handleBatchMoveCanvasNodes = useCallback(
     (updates: Array<{ id: string; x: number; y: number }>) => {
+      if (updates.length === 0) return;
+      recordCanvasHistory(updates.length > 1 ? '移动画框与卡片' : '移动卡片');
       const map = new Map(updates.map((u) => [u.id, u]));
       const now = Date.now();
       setCanvasNodes((prev) =>
@@ -222,66 +346,87 @@ export function CardsView() {
         }),
       );
     },
-    [],
+    [recordCanvasHistory],
   );
 
   const handleDeleteCanvasNode = useCallback(
     (nodeId: string) => {
+      recordCanvasHistory('移除画布卡片');
       setCanvasNodes((prev) => prev.filter((n) => n.id !== nodeId));
       setCanvasEdges((prev) =>
         prev.filter((e) => e.fromNodeId !== nodeId && e.toNodeId !== nodeId),
       );
       void softDeleteCanvasNode(nodeId);
-      showToast('已从画幕移除该元组件');
+      showUndoBanner('已从画幕移除该元组件');
     },
-    [showToast],
+    [recordCanvasHistory, showUndoBanner],
   );
 
-  const handleUpsertCanvasEdge = useCallback((edge: CanvasEdgeRecord) => {
-    setCanvasEdges((prev) => {
-      const idx = prev.findIndex((e) => e.id === edge.id);
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = edge;
-        return copy;
-      }
-      return [...prev, edge];
-    });
-    void upsertCanvasEdge(edge);
-  }, []);
+  const handleUpsertCanvasEdge = useCallback(
+    (edge: CanvasEdgeRecord) => {
+      const exists = canvasStateRef.current.edges.some((e) => e.id === edge.id);
+      recordCanvasHistory(
+        exists ? '编辑思路连线' : '新建思路连线',
+        exists ? `edge:${edge.id}` : undefined,
+      );
+      setCanvasEdges((prev) => {
+        const idx = prev.findIndex((e) => e.id === edge.id);
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = edge;
+          return copy;
+        }
+        return [...prev, edge];
+      });
+      void upsertCanvasEdge(edge);
+    },
+    [recordCanvasHistory],
+  );
 
   const handleDeleteCanvasEdge = useCallback(
     (edgeId: string) => {
+      recordCanvasHistory('删除思路连线');
       setCanvasEdges((prev) => prev.filter((e) => e.id !== edgeId));
       void softDeleteCanvasEdge(edgeId);
-      showToast('已删除思路连线');
+      showUndoBanner('已删除思路连线');
     },
-    [showToast],
+    [recordCanvasHistory, showUndoBanner],
   );
 
-  const handleUpsertCanvasStroke = useCallback((stroke: CanvasStrokeRecord) => {
-    setCanvasStrokes((prev) => {
-      const idx = prev.findIndex((s) => s.id === stroke.id);
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = stroke;
-        return copy;
-      }
-      return [...prev, stroke];
-    });
-    void upsertCanvasStroke(stroke);
-  }, []);
+  const handleUpsertCanvasStroke = useCallback(
+    (stroke: CanvasStrokeRecord) => {
+      const exists = canvasStateRef.current.strokes.some((s) => s.id === stroke.id);
+      recordCanvasHistory(exists ? '调整手绘笔迹' : '手绘批注');
+      setCanvasStrokes((prev) => {
+        const idx = prev.findIndex((s) => s.id === stroke.id);
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = stroke;
+          return copy;
+        }
+        return [...prev, stroke];
+      });
+      void upsertCanvasStroke(stroke);
+    },
+    [recordCanvasHistory],
+  );
 
-  const handleDeleteCanvasStroke = useCallback((strokeId: string) => {
-    setCanvasStrokes((prev) => prev.filter((s) => s.id !== strokeId));
-    void softDeleteCanvasStroke(strokeId);
-  }, []);
+  const handleDeleteCanvasStroke = useCallback(
+    (strokeId: string) => {
+      recordCanvasHistory('擦除手绘笔迹');
+      setCanvasStrokes((prev) => prev.filter((s) => s.id !== strokeId));
+      void softDeleteCanvasStroke(strokeId);
+    },
+    [recordCanvasHistory],
+  );
 
   const handleClearAllCanvasStrokes = useCallback(() => {
+    if (canvasStateRef.current.strokes.length === 0) return;
+    recordCanvasHistory('清空全部手写批注');
     setCanvasStrokes([]);
     void clearAllCanvasStrokes();
-    showToast('已清空画幕手写批注');
-  }, [showToast]);
+    showUndoBanner('已清空画幕手写批注');
+  }, [recordCanvasHistory, showUndoBanner]);
 
   const handleDropMetaAsset = useCallback(
     (payload: Partial<CanvasNodeRecord>, toastText: string) => {
@@ -883,6 +1028,11 @@ export function CardsView() {
           onOpenPuzzleDetail={openPuzzleDetail}
           onOpenBook={handleOpenBookFromCanvas}
           onContinueChat={handleContinueChatFromCanvas}
+          onEnterEditMode={() => setCanvasEditMode(true)}
+          canUndo={canvasHistoryMeta.canUndo}
+          canRedo={canvasHistoryMeta.canRedo}
+          onUndo={handleUndoCanvas}
+          onRedo={handleRedoCanvas}
           onToast={showToast}
         />
       ) : (
@@ -3038,6 +3188,35 @@ export function CardsView() {
               </>
             )}
           </div>
+        </div>
+      )}
+      {undoBannerText && (
+        <div
+          className="fixed left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-full border backdrop-blur-2xl shadow-xl flex items-center gap-2.5 text-xs font-medium"
+          style={{
+            top: 'calc(max(var(--safe-top), 14px) + 46px)',
+            backgroundColor: darkMode ? 'rgba(24,24,28,0.95)' : 'rgba(255,255,255,0.97)',
+            borderColor: 'var(--border-strong)',
+          }}
+        >
+          <span>{undoBannerText}</span>
+          <button
+            type="button"
+            onClick={handleUndoCanvas}
+            className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 transition active:scale-95"
+            style={{ backgroundColor: '#e85d2a', color: '#ffffff' }}
+          >
+            <Undo2 className="w-3 h-3" />
+            <span>撤销</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setUndoBannerText(null)}
+            className="p-0.5 rounded-full hover:bg-[var(--surface-2)] opacity-60 hover:opacity-100"
+            aria-label="关闭撤回提示"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
     </section>
