@@ -32,6 +32,8 @@ import {
 } from 'lucide-react';
 import { BookEpiloguePuzzlePage } from './BookEpiloguePuzzlePage';
 import { TouchAnnotationLayer } from './TouchAnnotationLayer';
+import { MysticGlyphIcon } from '../../components/MysticGlyphs';
+import { pickMysticGlyph } from '../../utils/mysticGlyphs';
 import {
   PuzzleDropSealOverlay,
   type SealedPuzzleCeremony,
@@ -55,7 +57,13 @@ import {
   generateChapterOutline,
   requestChatCompletionStream,
   requestEmbeddings,
+  type StreamMetrics,
 } from '../../services/ai';
+import {
+  buildCompanionSystemPrompt,
+  COMPANION_PERSONAS,
+  verifyCitationGrounding,
+} from '../../services/aiPrompts';
 import { cloud, rebuildChaptersFromText } from '../../services/cloudSync';
 import { indexBookInBackground, routeAndRetrieve } from '../../services/rag';
 import { playDominoClack, playPageTurnSound } from '../../services/sound';
@@ -105,11 +113,11 @@ const PAPER_THEMES: Array<{
   bg: string;
   fg: string;
 }> = [
-  { key: 'snow', label: '极简白', bg: '#FFFFFF', fg: '#18181B' },
-  { key: 'fog', label: '柔雾灰', bg: '#F7F7F5', fg: '#27272A' },
-  { key: 'sage', label: '淡抹茶', bg: '#EEF4F0', fg: '#1E2D24' },
-  { key: 'parchment', label: '微暖米', bg: '#F9F6EE', fg: '#2C2822' },
-  { key: 'ink', label: '夜间炭', bg: '#111112', fg: '#E4E4E7' },
+  { key: 'snow', label: '纯棉白', bg: '#FAF8F4', fg: '#1C1A18' },
+  { key: 'fog', label: '宣纸石', bg: '#F1EDE5', fg: '#24211E' },
+  { key: 'sage', label: '尤加利', bg: '#E7ECE6', fg: '#1F2A23' },
+  { key: 'parchment', label: '温润宣', bg: '#EFE6D5', fg: '#29221B' },
+  { key: 'ink', label: '静夜墨', bg: '#151311', fg: '#E6DFD4' },
 ];
 
 const PAGE_MODES: Array<{ key: PageMode; label: string }> = [
@@ -341,6 +349,21 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   const [activeQuoteForAI, setActiveQuoteForAI] = useState('');
   const [chatHistory, setChatHistory] = useState<ChatTurnSnapshot[]>([]);
   const [streamingContent, setStreamingContent] = useState('');
+  const [streamingReasoning, setStreamingReasoning] = useState('');
+  const [bookPersonaOverride, setBookPersonaOverride] = useState<
+    'socratic' | 'editor' | 'feynman' | 'literary' | null
+  >(null);
+  const [bookAntiSpoilerOverride, setBookAntiSpoilerOverride] = useState<boolean | null>(
+    null,
+  );
+  const [steeringBias, setSteeringBias] = useState<'shorter' | 'sharper' | null>(null);
+
+  useEffect(() => {
+    setBookPersonaOverride(null);
+    setBookAntiSpoilerOverride(null);
+    setSteeringBias(null);
+    setStreamingReasoning('');
+  }, [activeBookId]);
   const [chatInput, setChatInput] = useState('');
   const [interimChatVoice, setInterimChatVoice] = useState('');
   const [sending, setSending] = useState(false);
@@ -1386,13 +1409,24 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     setActiveQuoteForAI('');
     setSending(true);
     setStreamingContent('');
+    setStreamingReasoning('');
 
     const controller = new AbortController();
     abortRef.current = controller;
 
-    // Include the underlined/quoted phrase in RAG retrieval so Book & Puzzle RAG lock onto it
+    const effectivePersona = bookPersonaOverride ?? aiConfig.persona ?? 'editor';
+    const effectiveAntiSpoiler =
+      bookAntiSpoilerOverride ??
+      (effectivePersona === 'literary' ? true : aiConfig.antiSpoiler !== false);
+
+    // Include the underlined/quoted phrase in RAG retrieval; hard-filter future chapters when Anti-Spoiler is ON!
     const ragQuery = quotedText ? `${quotedText} ${q}` : q;
-    const retrieval = await routeAndRetrieve(book.id, ragQuery, aiConfig);
+    const retrieval = await routeAndRetrieve(
+      book.id,
+      ragQuery,
+      aiConfig,
+      effectiveAntiSpoiler ? chapterIndex : undefined,
+    );
 
     // Build exact local reading context anchored on the underlined quote OR the currently visible page!
     let localContext = '';
@@ -1456,16 +1490,26 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       .map((m) => `- ${m.content}`)
       .join('\n');
 
-    const systemPrompt = [
-      `你正在陪用户精读《${book.title}》，当前位于「${currentChapter?.title ?? '正文'}」（第 ${pageIndex + 1}/${totalPages} 屏）。`,
-      '请基于下方提供的【当前阅读页及划线周边原文】给出克制、敏锐且有启发性的回答。若引用书中内容请标注「来自原文」，若结合用户过往拼图请标注「来自你过去的想法」，严禁把个人偏好当成书内事实。',
-      localContext ? `\n【当前阅读页及划线周边原文】\n${localContext}` : '',
-      ragBookBlock ? `\n【全书 RAG 补充召回】\n${ragBookBlock}` : '',
-      ragPuzzleBlock ? `\n【对话记忆 RAG 召回】\n${ragPuzzleBlock}` : '',
-      userMemBlock ? `\n【用户阅读画像（仅作启发参考）】\n${userMemBlock}` : '',
-    ].join('\n');
+    const systemPrompt = buildCompanionSystemPrompt({
+      bookTitle: book.title,
+      chapterTitle: currentChapter?.title ?? '正文',
+      chapterIndex,
+      pageLabel: `第 ${pageIndex + 1}/${totalPages} 屏`,
+      localContext,
+      ragBookBlock,
+      ragPuzzleBlock,
+      userMemBlock,
+      config: aiConfig,
+      personaOverride: effectivePersona,
+      antiSpoilerOverride: effectiveAntiSpoiler,
+      steeringBias,
+    });
+    const usedBias = steeringBias;
+    if (usedBias) setSteeringBias(null);
 
     let accumulated = '';
+    let accumulatedReasoning = '';
+    let liveMetrics: StreamMetrics | null = null;
     try {
       const liveReply = await requestChatCompletionStream(
         aiConfig,
@@ -1478,6 +1522,13 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           onDelta: (delta) => {
             accumulated += delta;
             setStreamingContent(accumulated);
+          },
+          onReasoningDelta: (delta) => {
+            accumulatedReasoning += delta;
+            setStreamingReasoning(accumulatedReasoning);
+          },
+          onMetrics: (m) => {
+            liveMetrics = m;
           },
         },
       );
@@ -1496,6 +1547,12 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 : '对话结束后可点击右上角「存为拼图」沉淀到本书知识拼图墙；登录后可使用公共测试 AI，或在设置里填自己的 Key。',
             ].join('\n\n');
 
+      const grounding = verifyCitationGrounding(finalText, [
+        localContext,
+        ...retrieval.bookHits.map((h) => h.text),
+      ]);
+      const capturedMetrics = liveMetrics as StreamMetrics | null;
+
       const assistantTurn: ChatTurnSnapshot = {
         role: 'assistant',
         content: finalText,
@@ -1507,9 +1564,24 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           topicTitle: p.topicTitle,
           dateKey: p.dateKey,
         })),
+        ...(accumulatedReasoning.trim()
+          ? {
+              reasoning: accumulatedReasoning.trim(),
+              reasoningMs: capturedMetrics?.reasoningMs,
+            }
+          : {}),
+        ...(capturedMetrics
+          ? {
+              ttftMs: capturedMetrics.ttftMs,
+              charsPerSec: capturedMetrics.charsPerSec,
+            }
+          : {}),
+        groundingStatus: grounding.status,
+        groundedCount: grounding.groundedCount,
       };
       setChatHistory((prev) => [...prev, assistantTurn]);
       setStreamingContent('');
+      setStreamingReasoning('');
       setUnsavedTurns((n) => n + 2);
       await appendChatTurns([userTurn, assistantTurn]);
     } catch (err) {
@@ -1519,6 +1591,9 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           content: `${accumulated.trim()}\n\n[已中断]`,
           timestamp: Date.now(),
           bookId: book.id,
+          ...(accumulatedReasoning.trim()
+            ? { reasoning: accumulatedReasoning.trim() }
+            : {}),
         };
         setChatHistory((prev) => [...prev, partialTurn]);
         await appendChatTurns([userTurn, partialTurn]);
@@ -1532,6 +1607,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         setChatHistory((prev) => [...prev, errTurn]);
       }
       setStreamingContent('');
+      setStreamingReasoning('');
     } finally {
       setSending(false);
       abortRef.current = null;
@@ -1972,15 +2048,18 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           paddingRight: `${pageMarginX}px`,
         }}
       >
-        {/* Subtle Center Book-Fold Shadow in 2-Page Spread Mode */}
+        {/* Tactile Center Book-Spine Binding Gutter Shadow in 2-Page Spread Mode */}
         {isSpreadActive && (
           <div
-            className="pointer-events-none absolute inset-y-4 left-1/2 -translate-x-1/2 w-10 z-10"
-            style={{
-              background:
-                'linear-gradient(90deg, transparent 0%, rgba(24,24,27,0.035) 48%, rgba(24,24,27,0.06) 50%, rgba(24,24,27,0.025) 54%, transparent 100%)',
-            }}
-          />
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-2 left-1/2 -translate-x-1/2 w-16 z-10 reader-spread-gutter"
+          >
+            {/* Whisper-fine sewn spine centerline */}
+            <div
+              className="absolute inset-y-6 left-1/2 -translate-x-1/2 w-px opacity-30"
+              style={{ backgroundColor: 'var(--paper-border)' }}
+            />
+          </div>
         )}
 
         {/* Curl Animation Overlay */}
@@ -2014,13 +2093,28 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
             }}
             className="h-full overflow-y-auto max-w-2xl mx-auto pb-20 pr-1"
           >
-            <h2
-              className={`text-xl sm:text-2xl font-bold mb-6 tracking-tight ${
-                fontStyle === 'serif' ? 'font-serif-reading' : ''
-              }`}
-            >
-              {currentChapter?.title}
-            </h2>
+            <div className="mb-7 space-y-2.5">
+              <div
+                className="inline-flex items-center gap-2.5 opacity-60"
+                style={{ color: 'var(--paper-fg)' }}
+              >
+                <MysticGlyphIcon kind={pickMysticGlyph(chapterIndex)} size={16} />
+                <span className="text-[10px] font-mono tracking-[0.22em] uppercase">
+                  CH · {String(chapterIndex + 1).padStart(2, '0')}
+                </span>
+              </div>
+              <h2
+                className={`text-xl sm:text-2xl font-semibold tracking-tight ${
+                  fontStyle === 'serif' ? 'font-serif-reading' : 'font-editorial'
+                }`}
+              >
+                {currentChapter?.title}
+              </h2>
+              <div
+                className="w-10 h-px opacity-45"
+                style={{ backgroundColor: 'var(--paper-fg)' }}
+              />
+            </div>
             <div
               className={fontStyle === 'serif' ? 'font-serif-reading' : ''}
               style={{ fontSize: `${fontSize}px`, lineHeight }}
@@ -2111,9 +2205,24 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                     : 'transform 0.16s ease-out',
               }}
             >
-              <h2 className="text-xl sm:text-2xl font-bold mb-5 tracking-tight break-after-avoid">
-                {currentChapter?.title}
-              </h2>
+              <div className="mb-6 space-y-2 break-after-avoid">
+                <div
+                  className="inline-flex items-center gap-2 opacity-60"
+                  style={{ color: 'var(--paper-fg)' }}
+                >
+                  <MysticGlyphIcon kind={pickMysticGlyph(chapterIndex)} size={15} />
+                  <span className="text-[10px] font-mono tracking-[0.22em] uppercase">
+                    CH · {String(chapterIndex + 1).padStart(2, '0')}
+                  </span>
+                </div>
+                <h2 className="font-editorial text-xl sm:text-2xl font-semibold tracking-tight break-after-avoid">
+                  {currentChapter?.title}
+                </h2>
+                <div
+                  className="w-9 h-px opacity-40"
+                  style={{ backgroundColor: 'var(--paper-fg)' }}
+                />
+              </div>
               {currentChapter?.paragraphs.map((para, pIdx) => {
                 const paraNotes = chapterHighlights.filter(
                   (h) => h.note && para.includes(h.text),
@@ -3041,6 +3150,63 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
             </div>
           </div>
 
+          {/* Per-Book Companion Persona & Anti-Spoiler Quick Strip */}
+          <div
+            className="px-4 py-1.5 border-b flex items-center justify-between gap-2 overflow-x-auto no-scrollbar shrink-0"
+            style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-2)' }}
+          >
+            <div className="flex items-center gap-1 shrink-0">
+              {COMPANION_PERSONAS.map((p) => {
+                const cur = bookPersonaOverride ?? aiConfig.persona ?? 'editor';
+                const active = cur === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      setBookPersonaOverride(p.id);
+                      if (p.forceAntiSpoiler) setBookAntiSpoilerOverride(true);
+                    }}
+                    className="px-2 py-0.5 rounded-full text-[10.5px] font-medium transition shrink-0"
+                    style={
+                      active
+                        ? { backgroundColor: 'var(--text)', color: 'var(--surface)' }
+                        : { color: 'var(--text-muted)' }
+                    }
+                    title={p.tagline}
+                  >
+                    {p.name.slice(0, 4)}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                setBookAntiSpoilerOverride((prev) => {
+                  const cur = prev ?? (aiConfig.antiSpoiler !== false);
+                  return !cur;
+                })
+              }
+              className="px-2 py-0.5 rounded-full text-[10.5px] font-medium shrink-0 border transition"
+              style={{
+                borderColor:
+                  (bookAntiSpoilerOverride ?? (aiConfig.antiSpoiler !== false))
+                    ? 'var(--tint-matcha)'
+                    : 'var(--border)',
+                color:
+                  (bookAntiSpoilerOverride ?? (aiConfig.antiSpoiler !== false))
+                    ? 'var(--tint-matcha-ink)'
+                    : 'var(--text-muted)',
+              }}
+              title="防剧透模式：RAG 仅召回当前章节及之前的原文"
+            >
+              {(bookAntiSpoilerOverride ?? (aiConfig.antiSpoiler !== false))
+                ? '防剧透 ✓'
+                : '防剧透 关'}
+            </button>
+          </div>
+
           {/* Reading Skills Quick Pills */}
           <div className="px-4 py-2.5 border-b flex items-center gap-1.5 overflow-x-auto shrink-0" style={{ borderColor: 'var(--border)' }}>
             {readingSkills.map((skill) => (
@@ -3084,61 +3250,162 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
               </div>
             )}
 
-            {chatHistory.map((turn, idx) => (
-              <div
-                key={idx}
-                className={`flex flex-col ${
-                  turn.role === 'user' ? 'items-end' : 'items-start'
-                }`}
-              >
+            {chatHistory.map((turn, idx) => {
+              const isLatestAssistant =
+                turn.role === 'assistant' && idx === chatHistory.length - 1;
+              return (
                 <div
-                  className="max-w-[90%] rounded-[18px] px-3.5 py-2.5 leading-relaxed whitespace-pre-wrap"
-                  style={
-                    turn.role === 'user'
-                      ? {
-                          backgroundColor: 'var(--text)',
-                          color: 'var(--surface)',
-                        }
-                      : {
-                          backgroundColor: 'var(--surface-2)',
-                          color: 'var(--text)',
-                        }
-                  }
+                  key={idx}
+                  className={`flex flex-col ${
+                    turn.role === 'user' ? 'items-end' : 'items-start'
+                  }`}
                 >
-                  {turn.content}
-                </div>
-                {turn.timestamp > 0 && (
-                  <span
-                    className="text-[10px] font-mono tabular-nums mt-1 px-1"
-                    style={{ color: 'var(--text-muted)', opacity: 0.7 }}
-                  >
-                    {formatTimeOnly(turn.timestamp)}
-                  </span>
-                )}
+                  {turn.role === 'assistant' && turn.reasoning && (
+                    <details
+                      open={aiConfig.collapseReasoning === false}
+                      className="max-w-[90%] mb-1.5 rounded-2xl border px-3 py-1.5 text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--surface)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text-muted)',
+                      }}
+                    >
+                      <summary className="cursor-pointer select-none font-medium">
+                        思考过程
+                        {turn.reasoningMs
+                          ? ` · ${(turn.reasoningMs / 1000).toFixed(1)}s`
+                          : ''}
+                      </summary>
+                      <div className="mt-1.5 pt-1.5 border-t whitespace-pre-wrap leading-relaxed max-h-40 overflow-y-auto" style={{ borderColor: 'var(--border)' }}>
+                        {turn.reasoning}
+                      </div>
+                    </details>
+                  )}
 
-                {turn.citations && turn.citations.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 mt-1.5">
-                    {turn.citations.map((c, ci) => (
-                      <button
-                        key={ci}
-                        type="button"
-                        onClick={() => void jumpToCitation(c)}
-                        className="text-[10px] px-2.5 py-0.5 rounded-full inline-flex items-center gap-1 transition hover:opacity-80"
+                  <div
+                    className="max-w-[90%] rounded-[18px] px-3.5 py-2.5 leading-relaxed whitespace-pre-wrap"
+                    style={
+                      turn.role === 'user'
+                        ? {
+                            backgroundColor: 'var(--text)',
+                            color: 'var(--surface)',
+                          }
+                        : {
+                            backgroundColor: 'var(--surface-2)',
+                            color: 'var(--text)',
+                          }
+                    }
+                  >
+                    {turn.content}
+                  </div>
+
+                  {/* Timestamp + Telemetry + Zero-Token Citation Grounding Badge */}
+                  <div className="flex flex-wrap items-center gap-2 mt-1 px-1 text-[10px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                    {turn.timestamp > 0 && (
+                      <span className="opacity-75">{formatTimeOnly(turn.timestamp)}</span>
+                    )}
+                    {turn.role === 'assistant' && turn.ttftMs && (
+                      <span className="opacity-75">
+                        首字 {(turn.ttftMs / 1000).toFixed(1)}s
+                        {turn.charsPerSec ? ` · ${turn.charsPerSec}字/s` : ''}
+                      </span>
+                    )}
+                    {turn.role === 'assistant' && turn.groundingStatus === 'grounded' && (
+                      <span
+                        className="px-1.5 py-0.5 rounded-full font-sans font-medium"
                         style={{
-                          backgroundColor: 'var(--tint-sky-soft)',
-                          color: 'var(--tint-sky-ink)',
+                          backgroundColor: 'var(--tint-matcha-soft)',
+                          color: 'var(--tint-matcha-ink)',
+                        }}
+                        title="回答中引用的句子已在当前书段上下文中核验命中"
+                      >
+                        原文锚定 ✓{turn.groundedCount ? ` (${turn.groundedCount})` : ''}
+                      </span>
+                    )}
+                    {turn.role === 'assistant' && turn.groundingStatus === 'inferred' && (
+                      <span
+                        className="px-1.5 py-0.5 rounded-full font-sans"
+                        style={{
+                          backgroundColor: 'var(--tint-butter-soft)',
+                          color: 'var(--tint-butter-ink)',
+                        }}
+                        title="回答包含较多模型推论或未在当前段落逐字命中的引述"
+                      >
+                        含推论参考
+                      </span>
+                    )}
+                  </div>
+
+                  {/* 1-Tap Live Micro-Steering Pills on Latest Assistant Turn */}
+                  {isLatestAssistant && !sending && (
+                    <div className="flex items-center gap-1.5 mt-1.5 px-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSteeringBias('shorter');
+                          showToast('已标记：下一轮回答将更精简凝练');
+                        }}
+                        className="px-2 py-0.5 rounded-full text-[10px] border transition hover:bg-[var(--surface-2)]"
+                        style={{
+                          borderColor:
+                            steeringBias === 'shorter'
+                              ? 'var(--semantic-focus)'
+                              : 'var(--border)',
+                          color:
+                            steeringBias === 'shorter'
+                              ? 'var(--semantic-focus)'
+                              : 'var(--text-muted)',
                         }}
                       >
-                        <BookOpen className="w-2.5 h-2.5" />
-                        <span className="truncate max-w-[160px]">{c.chapterTitle}</span>
+                        再简短点
                       </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ))}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSteeringBias('sharper');
+                          showToast('已标记：下一轮将更犀利地挑战前提');
+                        }}
+                        className="px-2 py-0.5 rounded-full text-[10px] border transition hover:bg-[var(--surface-2)]"
+                        style={{
+                          borderColor:
+                            steeringBias === 'sharper'
+                              ? 'var(--semantic-focus)'
+                              : 'var(--border)',
+                          color:
+                            steeringBias === 'sharper'
+                              ? 'var(--semantic-focus)'
+                              : 'var(--text-muted)',
+                        }}
+                      >
+                        更犀利些
+                      </button>
+                    </div>
+                  )}
 
-            {sending && !streamingContent && (
+                  {turn.citations && turn.citations.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 mt-1.5">
+                      {turn.citations.map((c, ci) => (
+                        <button
+                          key={ci}
+                          type="button"
+                          onClick={() => void jumpToCitation(c)}
+                          className="text-[10px] px-2.5 py-0.5 rounded-full inline-flex items-center gap-1 transition hover:opacity-80"
+                          style={{
+                            backgroundColor: 'var(--tint-sky-soft)',
+                            color: 'var(--tint-sky-ink)',
+                          }}
+                        >
+                          <BookOpen className="w-2.5 h-2.5" />
+                          <span className="truncate max-w-[160px]">{c.chapterTitle}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {sending && !streamingContent && !streamingReasoning && (
               <div
                 className="max-w-[90%] rounded-[18px] px-3.5 py-2.5 leading-relaxed inline-flex items-center gap-2"
                 style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}
@@ -3146,6 +3413,25 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ backgroundColor: 'var(--accent)' }} />
                 <span>正在检索原文与思考中…</span>
               </div>
+            )}
+
+            {streamingReasoning && (
+              <details
+                open={!streamingContent}
+                className="max-w-[90%] rounded-2xl border px-3 py-1.5 text-[11px]"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text-muted)',
+                }}
+              >
+                <summary className="cursor-pointer select-none font-medium">
+                  {streamingContent ? '思考过程（已完成）' : '深度思考中…'}
+                </summary>
+                <div className="mt-1.5 pt-1.5 border-t whitespace-pre-wrap leading-relaxed max-h-36 overflow-y-auto" style={{ borderColor: 'var(--border)' }}>
+                  {streamingReasoning}
+                </div>
+              </details>
             )}
 
             {streamingContent && (

@@ -28,6 +28,7 @@ import {
   requestChatCompletionStream,
   requestEmbeddings,
 } from '../../services/ai';
+import { buildCompanionSystemPrompt } from '../../services/aiPrompts';
 import { playDominoClack } from '../../services/sound';
 import { useAppStore } from '../../store/useAppStore';
 import type { BookRecord, ChatTurnSnapshot } from '../../types/domino';
@@ -170,10 +171,11 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
     const controller = new AbortController();
     abortRef.current = controller;
 
-    const systemPrompt = [
-      `用户正在阅读实体纸质书《${currentTitle}》，没有导入电子书全文。`,
-      '请结合你的知识（若模型支持联网搜索可主动查证原书观点与背景），给出克制、敏锐、有启发性的回答，帮助用户把思考沉淀为个人读书拼图。',
-    ].join('\n');
+    const systemPrompt = buildCompanionSystemPrompt({
+      bookTitle: currentTitle,
+      pageLabel: '实体纸质书伴读（未导入全文）',
+      config: aiConfig,
+    });
 
     let accumulated = '';
     try {

@@ -203,55 +203,94 @@ export async function buildPreparedCloudSnapshot(): Promise<{
   payload.books = rawBooks;
 
   const slim = slimPayload(payload as Record<string, any[]>);
-  if (slim.stripped.length > 0) {
-    console.info('剔除封面:', slim.stripped);
+  let finalPayload = slim.payload;
+  let finalBytes = slim.bytes;
+  let finalOverBudget = slim.overBudget;
+  const stripped = [...slim.stripped];
+
+  // If non-book inline data: images (large stickers / plan covers / tile custom art) still push
+  // snapshot past the 8 MB limit, strip oversized inline data URLs cleanly so sync never locks up with 413.
+  if (finalOverBudget) {
+    const stripHeavyDataUrl = (
+      rows: unknown[] | undefined,
+      field: string,
+      prefix: string,
+    ) => {
+      if (!Array.isArray(rows)) return;
+      for (const item of rows) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const v = rec[field];
+        if (typeof v === 'string' && v.startsWith('data:') && v.length > 2048) {
+          delete rec[field];
+          stripped.push(`${prefix}:${String(rec.id ?? '?')}:${field}`);
+        }
+      }
+    };
+    stripHeavyDataUrl(finalPayload.readingPlans, 'coverImageDataUrl', 'plan');
+    stripHeavyDataUrl(finalPayload.dominoTiles, 'customImageDataUrl', 'tile');
+    stripHeavyDataUrl(finalPayload.canvasNodes, 'imageDataUrl', 'canvas');
+    finalBytes = utf8ByteLength(JSON.stringify(finalPayload));
+    finalOverBudget = finalBytes > MAX_SNAPSHOT_BYTES;
+  }
+
+  if (stripped.length > 0) {
+    console.info('剔除大图以保云快照体积:', stripped);
   }
 
   const summary = await computeLocalCloudSummary();
   return {
-    payload: slim.payload,
+    payload: finalPayload,
     summary,
-    stripped: slim.stripped,
-    bytes: slim.bytes,
-    overBudget: slim.overBudget,
+    stripped,
+    bytes: finalBytes,
+    overBudget: finalOverBudget,
   };
 }
 
 /**
  * Applies cloud snapshot using `cloud.downloadAndApply(db)` so `syncedRev` is only recorded
- * after the core IndexedDB transaction succeeds, then restores v5 Canvas tables if present.
+ * after the core IndexedDB transaction succeeds, then restores v5 Canvas tables atomically
+ * (rolling back `syncedRev` if canvas table persistence throws).
  */
 export async function downloadAndApplyCloudSnapshot(): Promise<CloudSnapshot | null> {
+  const prevRev = cloud.syncedRev;
   const snap = await cloud.downloadAndApply(db);
   if (!snap) return null;
 
   const payload = (snap.payload ?? {}) as Record<string, unknown>;
   const hasCanvasData = CANVAS_TABLES.some((t) => Array.isArray(payload[t]));
   if (hasCanvasData) {
-    await db.transaction(
-      'rw',
-      [db.canvasNodes, db.canvasEdges, db.canvasStrokes],
-      async () => {
-        if (Array.isArray(payload.canvasNodes)) {
-          await db.canvasNodes.clear();
-          if (payload.canvasNodes.length > 0) {
-            await db.canvasNodes.bulkPut(payload.canvasNodes as never[]);
+    try {
+      await db.transaction(
+        'rw',
+        [db.canvasNodes, db.canvasEdges, db.canvasStrokes],
+        async () => {
+          if (Array.isArray(payload.canvasNodes)) {
+            await db.canvasNodes.clear();
+            if (payload.canvasNodes.length > 0) {
+              await db.canvasNodes.bulkPut(payload.canvasNodes as never[]);
+            }
           }
-        }
-        if (Array.isArray(payload.canvasEdges)) {
-          await db.canvasEdges.clear();
-          if (payload.canvasEdges.length > 0) {
-            await db.canvasEdges.bulkPut(payload.canvasEdges as never[]);
+          if (Array.isArray(payload.canvasEdges)) {
+            await db.canvasEdges.clear();
+            if (payload.canvasEdges.length > 0) {
+              await db.canvasEdges.bulkPut(payload.canvasEdges as never[]);
+            }
           }
-        }
-        if (Array.isArray(payload.canvasStrokes)) {
-          await db.canvasStrokes.clear();
-          if (payload.canvasStrokes.length > 0) {
-            await db.canvasStrokes.bulkPut(payload.canvasStrokes as never[]);
+          if (Array.isArray(payload.canvasStrokes)) {
+            await db.canvasStrokes.clear();
+            if (payload.canvasStrokes.length > 0) {
+              await db.canvasStrokes.bulkPut(payload.canvasStrokes as never[]);
+            }
           }
-        }
-      },
-    );
+        },
+      );
+    } catch (err) {
+      // Roll back syncedRev so next sync never silently overwrites cloud with partial state
+      cloud.setSyncedRev(prevRev);
+      throw err;
+    }
   }
 
   return snap;

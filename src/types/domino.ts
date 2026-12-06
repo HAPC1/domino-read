@@ -209,6 +209,29 @@ export interface ChatTurnSnapshot {
   puzzleId?: string;
   citations?: PuzzleCitation[];
   memorySources?: Array<{ puzzleId: string; topicTitle: string; dateKey: string }>;
+  /** Optional reasoning trace from DeepSeek-R1 / QwQ / o-series models */
+  reasoning?: string;
+  reasoningMs?: number;
+  /** Live response telemetry (TTFT & throughput) */
+  ttftMs?: number;
+  charsPerSec?: number;
+  /** Deterministic zero-token citation grounding audit */
+  groundingStatus?: 'grounded' | 'inferred' | 'none';
+  groundedCount?: number;
+}
+
+export type AICompanionPersona = 'socratic' | 'editor' | 'feynman' | 'literary';
+export type AIReplyLength = 'concise' | 'standard' | 'deep';
+
+export interface AIModelProfile {
+  id: string;
+  name: string;
+  providerId?: string;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  fastModel?: string;
+  embeddingModel?: string;
 }
 
 export interface DailyThoughtSnapshot {
@@ -232,8 +255,23 @@ export interface AIConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  /** Optional lighter/faster model for background extraction (puzzle distill, daily digest, memory) */
+  fastModel?: string;
   embeddingModel?: string;
   dailyGoal: number;
+  /** Reading companion persona & guardrails */
+  persona?: AICompanionPersona;
+  replyLength?: AIReplyLength;
+  antiSpoiler?: boolean;
+  antiSlop?: boolean;
+  socraticGuard?: boolean;
+  collapseReasoning?: boolean;
+  chatTemperature?: number;
+  extractionTemperature?: number;
+  customSystemAddon?: string;
+  /** Saved BYOK model profiles for 1-click switching & Eval Lab comparison */
+  profiles?: AIModelProfile[];
+  activeProfileId?: string;
 }
 
 export type CanvasNodeType =

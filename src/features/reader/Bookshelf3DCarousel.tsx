@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { BookOpen, ChevronLeft, ChevronRight } from 'lucide-react';
 import { playDominoClack } from '../../services/sound';
 import { useAppStore } from '../../store/useAppStore';
 import type { BookRecord } from '../../types/domino';
 import { formatRelativeTime } from '../../utils/date';
+import { drawMysticGlyphCanvas, pickMysticGlyph } from '../../utils/mysticGlyphs';
 
 interface Bookshelf3DCarouselProps {
   books: BookRecord[];
@@ -14,64 +16,235 @@ interface Bookshelf3DCarouselProps {
   onSelectBook?: (book: BookRecord) => void;
 }
 
-// Low-saturation Nordic / Tiimo hardcover palette + dynamic ambient gallery backdrops
-const BOOK_PALETTES = [
+// Editorial Paper Craft & Archival Clothbound Palette (Kinfolk × Aesop × Penguin Clothbound)
+interface BookPalette {
+  cover: string;
+  spine: string;
+  ink: string;
+  spineInk: string;
+  foil: string;
+  paperLabel: string;
+  labelInk: string;
+  ambientLight: string;
+  ambientDark: string;
+  isLightCover?: boolean;
+}
+
+const BOOK_PALETTES: BookPalette[] = [
   {
-    cover: '#e6efe9',
-    spine: '#8fb89d',
-    ink: '#1e3527',
-    spineInk: '#ffffff',
-    ambientLight: '#edf4ef',
-    ambientDark: '#131a16',
-  }, // Matcha
+    cover: '#2b3d33',
+    spine: '#202e26',
+    ink: '#f2ece0',
+    spineInk: '#f2ece0',
+    foil: '#dcc9a3',
+    paperLabel: '#f6f2ea',
+    labelInk: '#1d241f',
+    ambientLight: '#f1efe9',
+    ambientDark: '#141715',
+  }, // Deep Eucalyptus Moss Linen
   {
-    cover: '#e5eef6',
-    spine: '#8ab4d8',
-    ink: '#1e3447',
-    spineInk: '#ffffff',
-    ambientLight: '#ecf2f7',
-    ambientDark: '#13181e',
-  }, // Sky
+    cover: '#966540',
+    spine: '#794f2f',
+    ink: '#faf4ea',
+    spineInk: '#faf4ea',
+    foil: '#f0dfc4',
+    paperLabel: '#f8f4ec',
+    labelInk: '#2f2116',
+    ambientLight: '#f4f0e8',
+    ambientDark: '#181411',
+  }, // Raw Caramel Kraft Cloth
   {
-    cover: '#f5efe0',
-    spine: '#dcc079',
-    ink: '#3d3113',
-    spineInk: '#2f250d',
-    ambientLight: '#f6f2e7',
-    ambientDark: '#1b1812',
-  }, // Butter
+    cover: '#263547',
+    spine: '#1c2836',
+    ink: '#f0e9dc',
+    spineInk: '#f0e9dc',
+    foil: '#dfd0b2',
+    paperLabel: '#f5f2ec',
+    labelInk: '#1b2531',
+    ambientLight: '#eff0ec',
+    ambientDark: '#121519',
+  }, // Nordic Slate Indigo
   {
-    cover: '#f4e6e3',
-    spine: '#d99a90',
-    ink: '#47221d',
-    spineInk: '#ffffff',
-    ambientLight: '#f6ecea',
-    ambientDark: '#1c1414',
-  }, // Coral
+    cover: '#ebe5d9',
+    spine: '#2e2a26',
+    ink: '#1d1a17',
+    spineInk: '#f1ebe0',
+    foil: '#7d6245',
+    paperLabel: '#f8f5ef',
+    labelInk: '#1d1a17',
+    ambientLight: '#f3f0ea',
+    ambientDark: '#171513',
+    isLightCover: true,
+  }, // Pale Cotton Plaster (Espresso Spine)
   {
-    cover: '#ebe7f4',
-    spine: '#afa1cf',
-    ink: '#2c2345',
-    spineInk: '#ffffff',
-    ambientLight: '#f0edf6',
-    ambientDark: '#17151e',
-  }, // Lilac
+    cover: '#8c4e3f',
+    spine: '#6d3b2f',
+    ink: '#f8f0e6',
+    spineInk: '#f8f0e6',
+    foil: '#ecd8bc',
+    paperLabel: '#f7f2ea',
+    labelInk: '#331d17',
+    ambientLight: '#f3efea',
+    ambientDark: '#1a1412',
+  }, // Smoked Terracotta Clay
   {
-    cover: '#ededeb',
-    spine: '#4a4a50',
-    ink: '#18181b',
-    spineInk: '#f4f4f5',
-    ambientLight: '#f2f2ef',
-    ambientDark: '#151517',
-  }, // Slate
+    cover: '#32302d',
+    spine: '#242220',
+    ink: '#efe9dd',
+    spineInk: '#efe9dd',
+    foil: '#d8c5a3',
+    paperLabel: '#f6f2eb',
+    labelInk: '#1e1c1a',
+    ambientLight: '#f1efe9',
+    ambientDark: '#141312',
+  }, // Basalt Stone Charcoal
 ];
 
-function getBookPalette(id: string, indexFallback = 0) {
+function hashBookId(id: string): number {
   let hash = 0;
   for (let i = 0; i < id.length; i++) {
     hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
   }
-  return BOOK_PALETTES[(hash + indexFallback) % BOOK_PALETTES.length];
+  return hash;
+}
+
+function getBookPalette(id: string, indexFallback = 0): BookPalette {
+  return BOOK_PALETTES[(hashBookId(id) + indexFallback) % BOOK_PALETTES.length];
+}
+
+const SERIF_FONT =
+  '"Iowan Old Style", "Palatino Linotype", "Songti SC", "Noto Serif SC", "STSong", Georgia, serif';
+const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, monospace';
+
+/**
+ * Generates a shared seamless cross-hatch woven linen / cotton-rag bump map
+ * so raking museum light reveals authentic fabric warp & weft threads.
+ */
+function createLinenBumpTexture(): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#808080';
+    ctx.fillRect(0, 0, size, size);
+
+    // Deterministic LCG PRNG for organic cotton-linen irregularity
+    let seed = 133791;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 0xffffffff;
+    };
+
+    // Warp (horizontal) & weft (vertical) interlaced linen threads
+    for (let y = 0; y < size; y += 3) {
+      const shade = Math.round(118 + rand() * 24);
+      ctx.fillStyle = `rgba(${shade}, ${shade}, ${shade}, 0.52)`;
+      ctx.fillRect(0, y, size, 1.5);
+    }
+    for (let x = 0; x < size; x += 3) {
+      const shade = Math.round(112 + rand() * 30);
+      ctx.fillStyle = `rgba(${shade}, ${shade}, ${shade}, 0.48)`;
+      ctx.fillRect(x, 0, 1.5, size);
+    }
+
+    // Subtle slub threads (natural linen thickening) & cotton flecks
+    for (let i = 0; i < 650; i++) {
+      const x = Math.floor(rand() * size);
+      const y = Math.floor(rand() * size);
+      const isHoriz = rand() > 0.5;
+      const len = 3 + Math.floor(rand() * 14);
+      const v = rand() > 0.5 ? 168 : 92;
+      ctx.fillStyle = `rgba(${v}, ${v}, ${v}, 0.24)`;
+      if (isHoriz) ctx.fillRect(x, y, len, 1);
+      else ctx.fillRect(x, y, 1, len);
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3.2, 4.6);
+  return tex;
+}
+
+/** Paint subtle cloth fibers & organic paper warmth onto a 2D canvas */
+function paintWovenClothGrain(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  seedInit: number,
+  isLight: boolean,
+) {
+  let seed = seedInit || 42;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0xffffffff;
+  };
+
+  ctx.save();
+  // Fine horizontal/vertical weave sheen
+  for (let y = 0; y < h; y += 4) {
+    ctx.fillStyle = isLight
+      ? `rgba(74, 58, 42, ${0.014 + rand() * 0.018})`
+      : `rgba(255, 248, 236, ${0.016 + rand() * 0.02})`;
+    ctx.fillRect(0, y, w, 1);
+  }
+  for (let x = 0; x < w; x += 5) {
+    ctx.fillStyle = isLight
+      ? `rgba(64, 50, 36, ${0.01 + rand() * 0.014})`
+      : `rgba(0, 0, 0, ${0.025 + rand() * 0.028})`;
+    ctx.fillRect(x, 0, 1, h);
+  }
+  // Tiny cotton rag specks
+  for (let i = 0; i < 420; i++) {
+    const x = rand() * w;
+    const y = rand() * h;
+    ctx.fillStyle =
+      rand() > 0.5
+        ? isLight
+          ? 'rgba(90, 72, 52, 0.05)'
+          : 'rgba(255, 248, 235, 0.055)'
+        : 'rgba(0, 0, 0, 0.05)';
+    ctx.fillRect(x, y, 1.4, 1.4);
+  }
+  ctx.restore();
+}
+
+/** Draw letterpress-debossed text (1px inner dark depression + crisp ink/foil face) */
+function drawLetterpressText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  color: string,
+  darkBase: boolean,
+) {
+  ctx.save();
+  ctx.fillStyle = darkBase ? 'rgba(0, 0, 0, 0.42)' : 'rgba(255, 252, 245, 0.72)';
+  ctx.fillText(text, x, y + (darkBase ? -1.2 : 1.2));
+  ctx.fillStyle = color;
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
+const ROMAN_NUMERALS = [
+  'I',
+  'II',
+  'III',
+  'IV',
+  'V',
+  'VI',
+  'VII',
+  'VIII',
+  'IX',
+  'X',
+  'XI',
+  'XII',
+];
+
+function toRoman(n: number): string {
+  return ROMAN_NUMERALS[n % ROMAN_NUMERALS.length] ?? String(n + 1).padStart(2, '0');
 }
 
 /**
@@ -118,25 +291,6 @@ function sampleSpineFromCoverImage(
   }
 }
 
-/** 100% cross-browser rounded rect (safe on older iPadOS Safari & Android WebViews) */
-function drawRoundedRect(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  r: number,
-): void {
-  const radius = Math.min(r, w / 2, h / 2);
-  ctx.beginPath();
-  ctx.moveTo(x + radius, y);
-  ctx.arcTo(x + w, y, x + w, y + h, radius);
-  ctx.arcTo(x + w, y + h, x, y + h, radius);
-  ctx.arcTo(x, y + h, x, y, radius);
-  ctx.arcTo(x, y, x + w, y, radius);
-  ctx.closePath();
-}
-
 function wrapText(
   ctx: CanvasRenderingContext2D,
   text: string,
@@ -159,144 +313,365 @@ function wrapText(
   return lines.slice(0, maxLines);
 }
 
-function createProceduralCoverTexture(
+function createProceduralCoverTextures(
   book: BookRecord,
-  palette: (typeof BOOK_PALETTES)[number],
+  palette: BookPalette,
+  bookNumber: number,
   compact: boolean,
   anisotropy: number,
-): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
+): { map: THREE.CanvasTexture; roughnessMap: THREE.CanvasTexture } {
   const scale = compact ? 0.65 : 1;
-  canvas.width = Math.round(512 * scale);
-  canvas.height = Math.round(740 * scale);
+  const w = 512;
+  const h = 740;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
   const ctx = canvas.getContext('2d');
-  if (ctx) {
+
+  // Paired roughness map: matte woven linen = #ececec (~0.92), bold symbol/foil = #343434 (~0.20)
+  const rCanvas = document.createElement('canvas');
+  rCanvas.width = Math.round(w * scale);
+  rCanvas.height = Math.round(h * scale);
+  const rCtx = rCanvas.getContext('2d');
+
+  if (ctx && rCtx) {
     ctx.scale(scale, scale);
+    rCtx.scale(scale, scale);
 
+    const hash = hashBookId(book.id);
+    const layoutVariant = (hash + bookNumber) % 3;
+    const glyphKind = pickMysticGlyph(hash + bookNumber);
+    const darkCloth = !palette.isLightCover;
+    const roman = toRoman(bookNumber);
+
+    // 1. Base woven bookcloth fill & pale Nordic skylight falloff
     ctx.fillStyle = palette.cover;
-    ctx.fillRect(0, 0, 512, 740);
+    ctx.fillRect(0, 0, w, h);
 
-    const grad = ctx.createLinearGradient(0, 0, 512, 740);
-    grad.addColorStop(0, 'rgba(255,255,255,0.34)');
-    grad.addColorStop(1, 'rgba(24,24,27,0.045)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 512, 740);
+    rCtx.fillStyle = '#ececec';
+    rCtx.fillRect(0, 0, w, h);
 
-    const crease = ctx.createLinearGradient(0, 0, 26, 0);
-    crease.addColorStop(0, 'rgba(24,24,27,0.13)');
-    crease.addColorStop(0.45, 'rgba(24,24,27,0.03)');
-    crease.addColorStop(1, 'rgba(24,24,27,0)');
-    ctx.fillStyle = crease;
-    ctx.fillRect(0, 0, 26, 740);
+    paintWovenClothGrain(ctx, w, h, hash, !darkCloth);
 
-    // Top-right minimal domino badge (Stripe Press corner mark motif)
-    ctx.fillStyle = palette.spine;
-    drawRoundedRect(ctx, 512 - 86, 40, 46, 62, 10);
-    ctx.fill();
-    ctx.fillStyle = palette.spineInk;
-    ctx.beginPath();
-    ctx.arc(512 - 63, 59, 4.5, 0, Math.PI * 2);
-    ctx.arc(512 - 63, 83, 4.5, 0, Math.PI * 2);
-    ctx.fill();
+    const lightGrad = ctx.createLinearGradient(0, 0, w, h);
+    lightGrad.addColorStop(
+      0,
+      darkCloth ? 'rgba(255,252,244,0.1)' : 'rgba(255,254,250,0.42)',
+    );
+    lightGrad.addColorStop(0.55, 'rgba(0,0,0,0)');
+    lightGrad.addColorStop(
+      1,
+      darkCloth ? 'rgba(0,0,0,0.22)' : 'rgba(54,44,34,0.07)',
+    );
+    ctx.fillStyle = lightGrad;
+    ctx.fillRect(0, 0, w, h);
 
-    ctx.fillStyle = palette.ink;
-    ctx.globalAlpha = 0.52;
-    ctx.font = '600 18px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillText(book.format.toUpperCase(), 54, 78);
-    ctx.globalAlpha = 1;
+    // 2. Physical French-groove hinge crease along spine edge
+    const hinge = ctx.createLinearGradient(0, 0, 34, 0);
+    hinge.addColorStop(0, 'rgba(0,0,0,0.34)');
+    hinge.addColorStop(0.32, 'rgba(0,0,0,0.1)');
+    hinge.addColorStop(0.54, 'rgba(0,0,0,0.24)');
+    hinge.addColorStop(0.64, 'rgba(255,250,240,0.14)');
+    hinge.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = hinge;
+    ctx.fillRect(0, 0, 34, h);
 
-    ctx.fillStyle = palette.ink;
-    ctx.font = '700 44px "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif';
-    const titleLines = wrapText(ctx, book.title, 392, 4);
-    let y = 178;
-    for (const line of titleLines) {
-      ctx.fillText(line, 54, y);
-      y += 60;
+    const contentCx = (34 + w) / 2;
+
+    if (layoutVariant === 0) {
+      // STYLE 0: Nordic Monolith Monograph — Huge Bold Sculptural Mystical Symbol + Minimal Editorial Foot
+      // Top quiet Roman folio mark & format
+      ctx.font = `500 13px ${MONO_FONT}`;
+      ctx.fillStyle = palette.foil;
+      ctx.globalAlpha = 0.72;
+      ctx.textAlign = 'left';
+      ctx.fillText(roman, 62, 64);
+      ctx.textAlign = 'right';
+      ctx.fillText(book.format.toUpperCase(), w - 44, 64);
+      ctx.globalAlpha = 1;
+
+      // Commanding centered sculptural bold mystical symbol with subtle deboss shadow
+      drawMysticGlyphCanvas(
+        ctx,
+        glyphKind,
+        contentCx,
+        244 - 2,
+        178,
+        darkCloth ? 'rgba(0,0,0,0.34)' : 'rgba(255,252,246,0.7)',
+      );
+      drawMysticGlyphCanvas(
+        ctx,
+        glyphKind,
+        contentCx,
+        244,
+        178,
+        darkCloth ? palette.foil : palette.ink,
+        darkCloth ? palette.ink : palette.foil,
+      );
+      // Satin sheen on the bold glyph
+      drawMysticGlyphCanvas(rCtx, glyphKind, contentCx, 244, 178, '#363636', '#363636');
+
+      // Single stark Nordic hairline rule
+      ctx.fillStyle = palette.foil;
+      ctx.globalAlpha = 0.36;
+      ctx.fillRect(62, 404, w - 106, 1.2);
+      ctx.globalAlpha = 1;
+
+      // Editorial Serif Title left-aligned (Aesop gallery quietness)
+      ctx.textAlign = 'left';
+      ctx.font = `600 40px ${SERIF_FONT}`;
+      rCtx.textAlign = 'left';
+      rCtx.font = `600 40px ${SERIF_FONT}`;
+      rCtx.fillStyle = '#3a3a3a';
+      const lines = wrapText(ctx, book.title, w - 110, 3);
+      let ty = 468;
+      for (const line of lines) {
+        drawLetterpressText(ctx, line, 62, ty, palette.ink, darkCloth);
+        rCtx.fillText(line, 62, ty);
+        ty += 54;
+      }
+
+      // Quiet author footer
+      ctx.font = `500 20px ${SERIF_FONT}`;
+      ctx.fillStyle = palette.foil;
+      ctx.globalAlpha = 0.8;
+      ctx.fillText((book.author || 'DominoRead').slice(0, 24), 62, h - 52);
+      ctx.globalAlpha = 1;
+    } else if (layoutVariant === 1) {
+      // STYLE 1: Aesop Apothecary Cotton Band × Embossed Upper Mystical Totem
+      // Upper quiet linen field with sculptural bold mystical glyph
+      drawMysticGlyphCanvas(
+        ctx,
+        glyphKind,
+        contentCx,
+        186 - 2,
+        136,
+        darkCloth ? 'rgba(0,0,0,0.32)' : 'rgba(255,252,246,0.68)',
+      );
+      drawMysticGlyphCanvas(
+        ctx,
+        glyphKind,
+        contentCx,
+        186,
+        136,
+        darkCloth ? palette.foil : palette.ink,
+        darkCloth ? palette.ink : palette.foil,
+      );
+      drawMysticGlyphCanvas(rCtx, glyphKind, contentCx, 186, 136, '#363636', '#363636');
+
+      // Clean Aesop-inspired pale unbleached cotton horizontal band (zero ornate borders)
+      const by = 336;
+      const bh = 278;
+      ctx.save();
+      ctx.shadowColor = 'rgba(18, 14, 10, 0.24)';
+      ctx.shadowBlur = 16;
+      ctx.shadowOffsetY = 5;
+      ctx.fillStyle = palette.paperLabel;
+      ctx.fillRect(0, by, w, bh);
+      ctx.restore();
+
+      // Re-apply subtle spine hinge shadow across cotton band
+      const bandCrease = ctx.createLinearGradient(0, 0, 34, 0);
+      bandCrease.addColorStop(0, 'rgba(30,22,14,0.22)');
+      bandCrease.addColorStop(0.54, 'rgba(30,22,14,0.12)');
+      bandCrease.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = bandCrease;
+      ctx.fillRect(0, by, 34, bh);
+
+      rCtx.fillStyle = '#dcdcdc';
+      rCtx.fillRect(0, by, w, bh);
+
+      // Clean Roman index + format top of band
+      ctx.textAlign = 'left';
+      ctx.font = `500 13px ${MONO_FONT}`;
+      ctx.fillStyle = 'rgba(34, 30, 26, 0.52)';
+      ctx.fillText(`${roman}  ·  ${book.format.toUpperCase()}`, 62, by + 44);
+
+      // Single thin Swiss-Nordic rule inside band
+      ctx.fillStyle = 'rgba(34, 30, 26, 0.16)';
+      ctx.fillRect(62, by + 62, w - 106, 1);
+
+      // Crisp dark ink Serif Title
+      ctx.font = `600 38px ${SERIF_FONT}`;
+      const lines = wrapText(ctx, book.title, w - 112, 3);
+      let ty = by + 118;
+      for (const line of lines) {
+        drawLetterpressText(ctx, line, 62, ty, palette.labelInk, false);
+        ty += 50;
+      }
+
+      // Author at band bottom
+      ctx.font = `500 19px ${SERIF_FONT}`;
+      ctx.fillStyle = 'rgba(34, 30, 26, 0.66)';
+      ctx.fillText((book.author || 'DominoRead').slice(0, 24), 62, by + bh - 28);
+    } else {
+      // STYLE 2: Split Pale Stone Plinth × Pitch-Ink Bold Mystical Symbol (Architectural Contrast)
+      const splitY = 408;
+
+      // Upper pale raw cotton plaster field
+      ctx.fillStyle = palette.paperLabel;
+      ctx.fillRect(0, 0, w, splitY);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, w, splitY);
+      ctx.clip();
+      paintWovenClothGrain(ctx, w, h, hash + 51, true);
+      ctx.restore();
+      rCtx.fillStyle = '#dddddd';
+      rCtx.fillRect(0, 0, w, splitY);
+
+      // Re-apply left hinge shading over upper plaster half
+      const topCrease = ctx.createLinearGradient(0, 0, 34, 0);
+      topCrease.addColorStop(0, 'rgba(30,22,14,0.2)');
+      topCrease.addColorStop(0.54, 'rgba(30,22,14,0.1)');
+      topCrease.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = topCrease;
+      ctx.fillRect(0, 0, 34, splitY);
+
+      // Pitch-ink sculptural bold mystical symbol dominating the pale upper canvas
+      drawMysticGlyphCanvas(
+        ctx,
+        glyphKind,
+        contentCx,
+        208,
+        168,
+        '#1c1a18',
+        palette.cover === '#eae1d1' ? '#8f6942' : palette.cover,
+      );
+      drawMysticGlyphCanvas(rCtx, glyphKind, contentCx, 208, 168, '#464646', '#464646');
+
+      // Lower deep linen title plinth (always high contrast even for light-cover palette)
+      const lowerBg = darkCloth ? palette.cover : '#2b2724';
+      const lowerInk = darkCloth ? palette.ink : '#f3ece0';
+      const lowerSub = darkCloth ? palette.foil : '#d5c09b';
+      ctx.fillStyle = lowerBg;
+      ctx.fillRect(0, splitY, w, h - splitY);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, splitY, w, h - splitY);
+      ctx.clip();
+      paintWovenClothGrain(ctx, w, h, hash + 91, false);
+      ctx.restore();
+      ctx.fillStyle = hinge;
+      ctx.fillRect(0, splitY, 34, h - splitY);
+
+      // Minimal Roman index top-right of lower plinth
+      ctx.textAlign = 'right';
+      ctx.font = `500 14px ${MONO_FONT}`;
+      ctx.fillStyle = lowerSub;
+      ctx.globalAlpha = 0.72;
+      ctx.fillText(roman, w - 44, splitY + 46);
+      ctx.globalAlpha = 1;
+
+      // Crisp left-aligned serif title
+      ctx.textAlign = 'left';
+      ctx.font = `600 38px ${SERIF_FONT}`;
+      rCtx.textAlign = 'left';
+      rCtx.font = `600 38px ${SERIF_FONT}`;
+      rCtx.fillStyle = '#3a3a3a';
+      const lines = wrapText(ctx, book.title, w - 116, 3);
+      let ty = splitY + 96;
+      for (const line of lines) {
+        drawLetterpressText(ctx, line, 62, ty, lowerInk, true);
+        rCtx.fillText(line, 62, ty);
+        ty += 52;
+      }
+
+      ctx.font = `500 19px ${SERIF_FONT}`;
+      ctx.fillStyle = lowerSub;
+      ctx.globalAlpha = 0.82;
+      ctx.fillText((book.author || 'DominoRead').slice(0, 24), 62, h - 46);
+      ctx.globalAlpha = 1;
     }
 
-    ctx.fillStyle = palette.spine;
-    ctx.globalAlpha = 0.85;
-    drawRoundedRect(ctx, 54, y + 24, 96, 10, 5);
-    ctx.fill();
-    ctx.globalAlpha = 0.35;
-    drawRoundedRect(ctx, 54, y + 48, 52, 10, 5);
-    ctx.fill();
-    ctx.globalAlpha = 1;
-
-    ctx.fillStyle = palette.ink;
-    ctx.globalAlpha = 0.72;
-    ctx.font = '500 24px "PingFang SC", -apple-system, sans-serif';
-    ctx.fillText(book.author || 'DominoRead 本地藏书', 54, 740 - 72);
-    ctx.globalAlpha = 1;
+    ctx.textAlign = 'left';
   }
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = anisotropy;
-  return tex;
+  const map = new THREE.CanvasTexture(canvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = anisotropy;
+
+  const roughnessMap = new THREE.CanvasTexture(rCanvas);
+  roughnessMap.anisotropy = anisotropy;
+
+  return { map, roughnessMap };
 }
 
 function createSpineTexture(
   book: BookRecord,
-  palette: (typeof BOOK_PALETTES)[number],
+  palette: BookPalette,
   compact: boolean,
   anisotropy: number,
 ): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   const scale = compact ? 0.65 : 1;
-  canvas.width = Math.round(160 * scale);
-  canvas.height = Math.round(740 * scale);
+  const w = 160;
+  const h = 740;
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
   const ctx = canvas.getContext('2d');
   if (ctx) {
     ctx.scale(scale, scale);
+    const hash = hashBookId(book.id);
+    const glyphKind = pickMysticGlyph(hash);
 
     ctx.fillStyle = palette.spine;
-    ctx.fillRect(0, 0, 160, 740);
+    ctx.fillRect(0, 0, w, h);
 
-    // Subtle cylindrical spine shading + crisp physical hinge creases
-    const grad = ctx.createLinearGradient(0, 0, 160, 0);
-    grad.addColorStop(0, 'rgba(0,0,0,0.22)');
-    grad.addColorStop(0.08, 'rgba(255,255,255,0.16)');
-    grad.addColorStop(0.22, 'rgba(255,255,255,0.06)');
-    grad.addColorStop(0.84, 'rgba(0,0,0,0.03)');
-    grad.addColorStop(0.94, 'rgba(0,0,0,0.14)');
-    grad.addColorStop(1, 'rgba(0,0,0,0.28)');
+    paintWovenClothGrain(ctx, w, h, hash + 19, false);
+
+    // Cylindrical book-spine shading + crisp hinge shoulders
+    const grad = ctx.createLinearGradient(0, 0, w, 0);
+    grad.addColorStop(0, 'rgba(0,0,0,0.34)');
+    grad.addColorStop(0.1, 'rgba(255,250,242,0.14)');
+    grad.addColorStop(0.28, 'rgba(255,250,242,0.05)');
+    grad.addColorStop(0.8, 'rgba(0,0,0,0.04)');
+    grad.addColorStop(0.92, 'rgba(0,0,0,0.18)');
+    grad.addColorStop(1, 'rgba(0,0,0,0.36)');
     ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 160, 740);
+    ctx.fillRect(0, 0, w, h);
 
+    // Subtle woven cotton headband strips at very top & bottom edges
+    ctx.fillStyle = 'rgba(244, 238, 228, 0.2)';
+    ctx.fillRect(10, 0, w - 20, 10);
+    ctx.fillRect(10, h - 10, w - 20, 10);
+
+    // Vertical author imprint (quiet Nordic upper spine)
     ctx.save();
-    ctx.translate(80, 104);
+    ctx.translate(80, 106);
     ctx.rotate(Math.PI / 2);
-    ctx.fillStyle = palette.spineInk;
+    ctx.fillStyle = palette.foil;
     ctx.globalAlpha = 0.72;
-    ctx.font = '500 18px "PingFang SC", -apple-system, sans-serif';
+    ctx.font = `500 15px ${SERIF_FONT}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const shortAuthor = (book.author || book.format.toUpperCase()).slice(0, 12);
     ctx.fillText(shortAuthor, 0, 0);
     ctx.restore();
 
+    // Vertical editorial serif title with subtle letterpress deboss
     ctx.save();
-    ctx.translate(80, 382);
+    ctx.translate(80, 368);
     ctx.rotate(Math.PI / 2);
-    ctx.fillStyle = palette.spineInk;
-    ctx.globalAlpha = 0.96;
-    ctx.font = '600 28px "PingFang SC", -apple-system, sans-serif';
+    ctx.font = `600 26px ${SERIF_FONT}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const shortTitle =
       book.title.length > 16 ? `${book.title.slice(0, 15)}…` : book.title;
-    ctx.fillText(shortTitle, 0, 0);
+    drawLetterpressText(ctx, shortTitle, 0, 0, palette.spineInk, true);
     ctx.restore();
 
-    ctx.fillStyle = palette.spineInk;
-    ctx.globalAlpha = 0.85;
-    ctx.beginPath();
-    ctx.arc(80, 740 - 74, 5, 0, Math.PI * 2);
-    ctx.arc(71, 740 - 52, 4, 0, Math.PI * 2);
-    ctx.arc(89, 740 - 52, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.globalAlpha = 1;
+    // Bold minimalist mystical symbol stamped cleanly at spine foot
+    drawMysticGlyphCanvas(
+      ctx,
+      glyphKind,
+      80,
+      h - 72,
+      46,
+      palette.foil,
+      palette.spineInk,
+    );
   }
 
   const tex = new THREE.CanvasTexture(canvas);
@@ -307,15 +682,30 @@ function createSpineTexture(
 
 function createPageEdgeTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
-  canvas.width = 64;
+  canvas.width = 96;
   canvas.height = 256;
   const ctx = canvas.getContext('2d');
   if (ctx) {
-    ctx.fillStyle = '#f3f1ea';
+    // Warm unbleached cotton page-block
+    ctx.fillStyle = '#ece4d4';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    for (let x = 3; x < canvas.width; x += 5) {
-      ctx.fillStyle = x % 10 === 0 ? 'rgba(24,24,27,0.065)' : 'rgba(24,24,27,0.025)';
-      ctx.fillRect(x, 0, 1.2, canvas.height);
+
+    // Subtle edge aging towards front/back covers
+    const edgeGrad = ctx.createLinearGradient(0, 0, canvas.width, 0);
+    edgeGrad.addColorStop(0, 'rgba(64, 50, 36, 0.16)');
+    edgeGrad.addColorStop(0.14, 'rgba(255, 250, 240, 0.08)');
+    edgeGrad.addColorStop(0.86, 'rgba(255, 250, 240, 0.08)');
+    edgeGrad.addColorStop(1, 'rgba(64, 50, 36, 0.16)');
+    ctx.fillStyle = edgeGrad;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Layered signatures / page striations
+    for (let x = 2; x < canvas.width; x += 3) {
+      const strong = x % 12 === 0;
+      ctx.fillStyle = strong
+        ? 'rgba(58, 46, 34, 0.11)'
+        : 'rgba(58, 46, 34, 0.04)';
+      ctx.fillRect(x, 0, strong ? 1.3 : 0.9, canvas.height);
     }
   }
   const tex = new THREE.CanvasTexture(canvas);
@@ -323,17 +713,25 @@ function createPageEdgeTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-function createSoftShadowTexture(darkMode: boolean): THREE.CanvasTexture {
+function createSoftShadowTexture(darkMode: boolean, tight = false): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
   canvas.height = 128;
   const ctx = canvas.getContext('2d');
   if (ctx) {
-    const grad = ctx.createRadialGradient(128, 64, 12, 128, 64, 122);
-    const alpha = darkMode ? 0.45 : 0.14;
-    grad.addColorStop(0, `rgba(24, 24, 27, ${alpha})`);
-    grad.addColorStop(0.55, `rgba(24, 24, 27, ${alpha * 0.4})`);
-    grad.addColorStop(1, 'rgba(24, 24, 27, 0)');
+    const grad = ctx.createRadialGradient(
+      128,
+      64,
+      tight ? 8 : 14,
+      128,
+      64,
+      tight ? 118 : 124,
+    );
+    const alpha = darkMode ? (tight ? 0.58 : 0.36) : tight ? 0.24 : 0.11;
+    // Warm architectural umber contact shadow (never cold pure black)
+    grad.addColorStop(0, `rgba(42, 32, 22, ${alpha})`);
+    grad.addColorStop(0.45, `rgba(42, 32, 22, ${alpha * 0.48})`);
+    grad.addColorStop(1, 'rgba(42, 32, 22, 0)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, 256, 128);
   }
@@ -640,25 +1038,35 @@ export default function Bookshelf3DCarousel({
       renderer.capabilities.getMaxAnisotropy(),
     );
 
+    // Soft architectural IBL so satin foil stamping & linen weave catch warm skylight
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    const roomEnv = new RoomEnvironment();
+    const envRT = pmremGenerator.fromScene(roomEnv, 0.045);
+    scene.environment = envRT.texture;
+    scene.environmentIntensity = darkMode ? 0.28 : 0.44;
+    roomEnv.dispose();
+    pmremGenerator.dispose();
+
     const hemiLight = new THREE.HemisphereLight(
-      0xffffff,
-      darkMode ? 0x1e1e22 : 0xe5e5e0,
-      darkMode ? 1.1 : 1.38,
+      0xfff9ef,
+      darkMode ? 0x201c18 : 0xdccfb9,
+      darkMode ? 0.92 : 1.24,
     );
     hemiLight.position.set(0, 9, 2);
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(0xfffdf8, darkMode ? 1.25 : 1.38);
-    keyLight.position.set(3.8, 7.2, 6.8);
+    // Warm afternoon museum clerestory key light (angled from upper-left to match window slats)
+    const keyLight = new THREE.DirectionalLight(0xfff3de, darkMode ? 1.32 : 1.54);
+    keyLight.position.set(-4.2, 7.6, 6.4);
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0xeef4ff, darkMode ? 0.45 : 0.55);
-    rimLight.position.set(-4.8, 3.2, -3.5);
+    const rimLight = new THREE.DirectionalLight(0xf3e8d8, darkMode ? 0.42 : 0.46);
+    rimLight.position.set(4.8, 3.0, -3.6);
     scene.add(rimLight);
 
-    // Baked ultra-light studio floor contact shadow
-    const shadowTex = createSoftShadowTexture(darkMode);
-    const floorGeo = new THREE.PlaneGeometry(14, 4.6);
+    // Wide ambient plinth wash beneath the row
+    const shadowTex = createSoftShadowTexture(darkMode, false);
+    const floorGeo = new THREE.PlaneGeometry(14.5, 4.8);
     const floorMat = new THREE.MeshBasicMaterial({
       map: shadowTex,
       transparent: true,
@@ -666,17 +1074,38 @@ export default function Bookshelf3DCarousel({
     });
     const floor = new THREE.Mesh(floorGeo, floorMat);
     floor.rotation.x = -Math.PI / 2;
-    floor.position.set(0, -bookH / 2 - 0.04, 0.2);
+    floor.position.set(0, -bookH / 2 - 0.045, 0.2);
     scene.add(floor);
+
+    // Shared tight contact shadow texture + woven linen bump maps
+    const contactShadowTex = createSoftShadowTexture(darkMode, true);
+    const contactShadowGeo = new THREE.PlaneGeometry(2.55, 1.05);
+    const contactShadowMat = new THREE.MeshBasicMaterial({
+      map: contactShadowTex,
+      transparent: true,
+      depthWrite: false,
+    });
+
+    const linenBumpCoverTex = createLinenBumpTexture();
+    const linenBumpSpineTex = linenBumpCoverTex.clone();
+    linenBumpSpineTex.repeat.set(1.1, 4.6);
+    linenBumpSpineTex.needsUpdate = true;
 
     const pageTex = createPageEdgeTexture();
     const disposables: Array<{ dispose: () => void }> = [
+      envRT,
       shadowTex,
       floorGeo,
       floorMat,
+      contactShadowTex,
+      contactShadowGeo,
+      contactShadowMat,
+      linenBumpCoverTex,
+      linenBumpSpineTex,
       pageTex,
     ];
     const bookMeshes: THREE.Mesh[] = [];
+    const bookShadowMeshes: THREE.Mesh[] = [];
     const textureLoader = new THREE.TextureLoader();
     let isDisposed = false;
 
@@ -698,28 +1127,38 @@ export default function Bookshelf3DCarousel({
           isTouchOrCompact,
           maxAnisotropy,
         );
-        let frontTex: THREE.Texture = createProceduralCoverTexture(
+        const proceduralCover = createProceduralCoverTextures(
           book,
           palette,
+          idx,
           isTouchOrCompact,
           maxAnisotropy,
         );
+        let frontTex: THREE.Texture = proceduralCover.map;
+        const frontRoughTex: THREE.Texture = proceduralCover.roughnessMap;
 
         const frontMat = new THREE.MeshStandardMaterial({
           map: frontTex,
-          roughness: 0.68,
-          metalness: 0.04,
+          roughnessMap: frontRoughTex,
+          bumpMap: linenBumpCoverTex,
+          bumpScale: 0.018,
+          roughness: 0.96,
+          metalness: 0.14,
         });
 
         const spineMat = new THREE.MeshStandardMaterial({
           map: spineTex,
-          roughness: 0.72,
-          metalness: 0.04,
+          bumpMap: linenBumpSpineTex,
+          bumpScale: 0.017,
+          roughness: 0.86,
+          metalness: 0.08,
         });
         const backMat = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(palette.spine).multiplyScalar(0.86),
-          roughness: 0.78,
-          metalness: 0.03,
+          color: new THREE.Color(palette.spine).multiplyScalar(0.88),
+          bumpMap: linenBumpCoverTex,
+          bumpScale: 0.016,
+          roughness: 0.9,
+          metalness: 0.04,
         });
 
         if (book.coverDataUrl) {
@@ -733,6 +1172,10 @@ export default function Bookshelf3DCarousel({
             frontTex.dispose();
             frontTex = loaded;
             frontMat.map = loaded;
+            frontMat.roughnessMap = null;
+            frontMat.roughness = 0.72;
+            frontMat.metalness = 0.04;
+            frontMat.bumpScale = 0.009;
             frontMat.needsUpdate = true;
             disposables.push(loaded);
 
@@ -761,7 +1204,7 @@ export default function Bookshelf3DCarousel({
         }
         const pageMat = new THREE.MeshStandardMaterial({
           map: pageTex,
-          roughness: 0.9,
+          roughness: 0.94,
           metalness: 0,
         });
 
@@ -769,32 +1212,40 @@ export default function Bookshelf3DCarousel({
         const mesh = new THREE.Mesh(geo, mats);
         mesh.userData = { bookIndex: idx };
 
+        const contactShadow = new THREE.Mesh(contactShadowGeo, contactShadowMat);
+        contactShadow.rotation.x = -Math.PI / 2;
+
         const offset = idx - focusedRef.current;
         if (offset === 0) {
           mesh.position.set(0, 0.04, 0.85);
           mesh.rotation.set(0, 0, 0);
+          contactShadow.position.set(0, -bookH / 2 - 0.025, 0.85);
+          contactShadow.scale.set(1.06, 1.0, 1);
         } else if (offset < 0) {
-          mesh.position.set(
-            -centerSideGap + (offset + 1) * spineGap,
-            0,
-            -0.2 - Math.abs(offset) * 0.035,
-          );
+          const sx = -centerSideGap + (offset + 1) * spineGap;
+          const sz = -0.2 - Math.abs(offset) * 0.035;
+          mesh.position.set(sx, 0, sz);
           mesh.rotation.set(0, Math.PI / 2 - 0.13, 0);
+          contactShadow.position.set(sx, -bookH / 2 - 0.025, sz);
+          contactShadow.scale.set(0.42, 1.85, 1);
         } else {
-          mesh.position.set(
-            centerSideGap + (offset - 1) * spineGap,
-            0,
-            -0.2 - Math.abs(offset) * 0.035,
-          );
+          const sx = centerSideGap + (offset - 1) * spineGap;
+          const sz = -0.2 - Math.abs(offset) * 0.035;
+          mesh.position.set(sx, 0, sz);
           mesh.rotation.set(0, Math.PI / 2 + 0.13, 0);
+          contactShadow.position.set(sx, -bookH / 2 - 0.025, sz);
+          contactShadow.scale.set(0.42, 1.85, 1);
         }
 
+        scene.add(contactShadow);
         scene.add(mesh);
         bookMeshes.push(mesh);
+        bookShadowMeshes.push(contactShadow);
         disposables.push(
           geo,
           spineTex,
           frontTex,
+          frontRoughTex,
           frontMat,
           spineMat,
           backMat,
@@ -824,7 +1275,7 @@ export default function Bookshelf3DCarousel({
     const tick = (now: number) => {
       const dt = Math.min(0.05, (now - lastTime) / 1000);
       lastTime = now;
-      // Snappy yet silky damping (balanced between Family restraint & Not Boring spring)
+      // Snappy yet silky damping (balanced between editorial poise & tactile spring)
       const alpha = 1 - Math.exp(-9.5 * dt);
       const active = focusedRef.current;
       const isOpening = openingRef.current;
@@ -832,6 +1283,7 @@ export default function Bookshelf3DCarousel({
 
       for (let i = 0; i < bookMeshes.length; i++) {
         const mesh = bookMeshes[i];
+        const shadowMesh = bookShadowMeshes[i];
         const offset = i - active;
 
         let tx = 0;
@@ -839,6 +1291,8 @@ export default function Bookshelf3DCarousel({
         let tz = 0;
         let rx = 0;
         let ry = 0;
+        let shScaleX = 0.42;
+        let shScaleY = 1.85;
 
         if (offset === 0) {
           tx = 0;
@@ -846,6 +1300,8 @@ export default function Bookshelf3DCarousel({
           tz = isOpening ? 2.6 : 0.85;
           rx = isOpening ? 0 : hoverTiltX;
           ry = isOpening ? -0.18 : hoverTiltY;
+          shScaleX = 1.06;
+          shScaleY = 1.0;
         } else if (offset < 0) {
           tx = -centerSideGap + (offset + 1) * spineGap - (isOpening ? 0.8 : 0);
           ty = 0;
@@ -871,6 +1327,13 @@ export default function Bookshelf3DCarousel({
         mesh.position.z += dz * alpha;
         mesh.rotation.x += drx * alpha;
         mesh.rotation.y += dry * alpha;
+
+        if (shadowMesh) {
+          shadowMesh.position.x = mesh.position.x + 0.08;
+          shadowMesh.position.z = mesh.position.z + 0.05;
+          shadowMesh.scale.x += (shScaleX - shadowMesh.scale.x) * alpha;
+          shadowMesh.scale.y += (shScaleY - shadowMesh.scale.y) * alpha;
+        }
 
         maxDelta = Math.max(
           maxDelta,
@@ -1071,11 +1534,17 @@ export default function Bookshelf3DCarousel({
           ? activePalette.ambientDark
           : activePalette.ambientLight,
         backgroundImage: darkMode
-          ? 'radial-gradient(ellipse 80% 65% at 50% 48%, rgba(255,255,255,0.06) 0%, transparent 100%)'
-          : 'radial-gradient(ellipse 80% 65% at 50% 48%, rgba(255,255,255,0.78) 0%, transparent 100%)',
+          ? 'radial-gradient(ellipse 80% 60% at 28% 18%, rgba(235,214,178,0.08) 0%, transparent 72%)'
+          : 'radial-gradient(ellipse 84% 62% at 26% 18%, rgba(255,252,244,0.82) 0%, transparent 74%)',
       }}
     >
-      {/* Stripe Press Top Horizontal Title Rail (left faded · center crisp · right faded) */}
+      {/* Travertine Museum Shelf Plinth Horizon */}
+      <div className="gallery-plinth-horizon" aria-hidden="true" />
+
+      {/* Naoshima Museum Natural Clerestory Window Sunlight Projection */}
+      <div className="gallery-window-light" aria-hidden="true" />
+
+      {/* Editorial Top Horizontal Title Rail (left faded · center crisp serif · right faded) */}
       <div
         className="absolute top-0 inset-x-0 z-20 px-6 sm:px-10 flex items-baseline justify-between gap-6 pointer-events-none"
         style={{ paddingTop: 'max(var(--safe-top), 22px)' }}
@@ -1084,18 +1553,18 @@ export default function Bookshelf3DCarousel({
           type="button"
           disabled={!prevBook}
           onClick={() => goTo(focusedIndex - 1)}
-          className="pointer-events-auto hidden md:block text-base font-medium truncate max-w-[26%] transition-opacity duration-300 hover:opacity-75 disabled:opacity-0 text-left"
-          style={{ color: 'var(--text-muted)', opacity: prevBook ? 0.35 : 0 }}
+          className="pointer-events-auto hidden md:block font-editorial text-base font-normal truncate max-w-[26%] transition-opacity duration-300 hover:opacity-75 disabled:opacity-0 text-left"
+          style={{ color: 'var(--text-muted)', opacity: prevBook ? 0.42 : 0 }}
         >
           {prevBook?.title || ''}
         </button>
 
         <div className="flex-1 text-center min-w-0">
-          <h1 className="text-lg sm:text-2xl font-semibold tracking-tight truncate">
+          <h1 className="font-editorial letterpress-ink text-xl sm:text-[26px] font-semibold tracking-[0.02em] truncate">
             {activeBook.title}
           </h1>
           <p
-            className="text-[11px] font-mono tabular-nums mt-1 truncate"
+            className="text-[11px] font-mono tabular-nums mt-1.5 tracking-[0.03em] truncate"
             style={{ color: 'var(--text-muted)' }}
           >
             {activeBook.author || '本地藏书'}
@@ -1109,15 +1578,15 @@ export default function Bookshelf3DCarousel({
           type="button"
           disabled={!nextBook}
           onClick={() => goTo(focusedIndex + 1)}
-          className="pointer-events-auto hidden md:block text-base font-medium truncate max-w-[26%] transition-opacity duration-300 hover:opacity-75 disabled:opacity-0 text-right"
-          style={{ color: 'var(--text-muted)', opacity: nextBook ? 0.35 : 0 }}
+          className="pointer-events-auto hidden md:block font-editorial text-base font-normal truncate max-w-[26%] transition-opacity duration-300 hover:opacity-75 disabled:opacity-0 text-right"
+          style={{ color: 'var(--text-muted)', opacity: nextBook ? 0.42 : 0 }}
         >
           {nextBook?.title || ''}
         </button>
       </div>
 
       {/* Full-Viewport 3D Cinema Stage */}
-      <div className="relative w-full h-full">
+      <div className="relative z-10 w-full h-full">
         {useCssFallback ? (
           <Css3DFallbackStage
             books={books}
@@ -1132,25 +1601,30 @@ export default function Bookshelf3DCarousel({
           />
         )}
 
-        {/* Centered Frosted Pill Floating Over Active Cover (Stripe Press "+ Open book +" homage) */}
+        {/* Centered Archival Cloth Pill Floating Over Active Cover */}
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-20">
           <button
             type="button"
             onClick={() => triggerOpenBook(activeBook)}
-            className="pointer-events-auto mt-14 px-4 py-2 rounded-full text-xs font-medium inline-flex items-center gap-1.5 backdrop-blur-xl border transition-all duration-200 hover:scale-105 active:scale-95"
+            className="pointer-events-auto mt-16 px-4.5 py-2.5 rounded-full text-xs font-medium tracking-[0.06em] inline-flex items-center gap-2 backdrop-blur-xl border transition-all duration-300 hover:scale-[1.04] active:scale-95"
             style={{
-              backgroundColor: 'color-mix(in srgb, var(--text) 76%, transparent)',
-              borderColor: 'rgba(255, 255, 255, 0.18)',
-              color: 'var(--surface)',
-              boxShadow: '0 10px 28px -8px rgba(24, 24, 27, 0.35)',
+              backgroundColor: darkMode
+                ? 'rgba(232, 222, 204, 0.9)'
+                : 'rgba(38, 52, 43, 0.88)',
+              borderColor: darkMode
+                ? 'rgba(255, 250, 240, 0.4)'
+                : 'rgba(238, 226, 202, 0.28)',
+              color: darkMode ? '#181512' : '#f7f1e5',
+              boxShadow:
+                '0 14px 32px -10px rgba(26, 21, 16, 0.42), inset 0 1px 0 rgba(255, 250, 238, 0.22)',
             }}
           >
-            <BookOpen className="w-3.5 h-3.5" />
+            <BookOpen className="w-3.5 h-3.5" strokeWidth={1.7} />
             <span>{pct > 0 ? '继续阅读' : '打开阅读'}</span>
           </button>
         </div>
 
-        {/* Whisper-light Edge Arrows for Desktop / Tablet Tap */}
+        {/* Whisper-light Cotton-Frosted Edge Arrows for Desktop / Tablet Tap */}
         {books.length > 1 && (
           <>
             <button
@@ -1160,12 +1634,13 @@ export default function Bookshelf3DCarousel({
               aria-label="上一本书"
               className="hidden sm:inline-flex absolute left-5 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full items-center justify-center border backdrop-blur-md transition hover:scale-105 active:scale-95 disabled:opacity-0"
               style={{
-                backgroundColor: 'color-mix(in srgb, var(--surface) 74%, transparent)',
-                borderColor: 'var(--border)',
+                backgroundColor: 'color-mix(in srgb, var(--surface) 78%, transparent)',
+                borderColor: 'var(--border-strong)',
                 color: 'var(--text)',
+                boxShadow: '0 8px 20px -10px rgba(46, 38, 30, 0.2)',
               }}
             >
-              <ChevronLeft className="w-4 h-4" />
+              <ChevronLeft className="w-4 h-4" strokeWidth={1.7} />
             </button>
             <button
               type="button"
@@ -1174,12 +1649,13 @@ export default function Bookshelf3DCarousel({
               aria-label="下一本书"
               className="hidden sm:inline-flex absolute right-5 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full items-center justify-center border backdrop-blur-md transition hover:scale-105 active:scale-95 disabled:opacity-0"
               style={{
-                backgroundColor: 'color-mix(in srgb, var(--surface) 74%, transparent)',
-                borderColor: 'var(--border)',
+                backgroundColor: 'color-mix(in srgb, var(--surface) 78%, transparent)',
+                borderColor: 'var(--border-strong)',
                 color: 'var(--text)',
+                boxShadow: '0 8px 20px -10px rgba(46, 38, 30, 0.2)',
               }}
             >
-              <ChevronRight className="w-4 h-4" />
+              <ChevronRight className="w-4 h-4" strokeWidth={1.7} />
             </button>
           </>
         )}

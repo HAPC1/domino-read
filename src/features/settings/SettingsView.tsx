@@ -3,19 +3,27 @@ import {
   AlertCircle,
   BookOpen,
   Check,
+  ChevronDown,
+  ChevronUp,
   Cloud,
   CloudOff,
+  Copy,
   Download,
+  FileText,
+  FlaskConical,
+  HardDrive,
   LogOut,
   Plus,
   Puzzle as PuzzleIcon,
   RefreshCw,
   RotateCcw,
+  Save,
   ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
+import { AIEvalLabModal } from '../../components/AIEvalLabModal';
 import { CloudConflictModal } from '../../components/CloudConflictModal';
 import {
   CURATED_READING_SKILLS,
@@ -24,7 +32,13 @@ import {
 } from '../../data/readingSkills';
 import { clearAllLocalData, ensureSeedData, seedPublicDomainBooks } from '../../db/repository';
 import { db } from '../../db/schema';
-import { requestChatCompletion } from '../../services/ai';
+import { testAIConnectionWithMetrics } from '../../services/ai';
+import { loadEvalHistory, type EvalRunRecord } from '../../services/aiEval';
+import {
+  AI_PROVIDER_PRESETS,
+  COMPANION_PERSONAS,
+  REPLY_LENGTH_OPTIONS,
+} from '../../services/aiPrompts';
 import {
   buildPreparedCloudSnapshot,
   cloud,
@@ -36,14 +50,34 @@ import {
   formatCloudTimestamp,
   syncPendingBookContents,
 } from '../../services/cloudSync';
+import {
+  broadcastTabEvent,
+  buildDiagnosticReport,
+  ensurePersistentStorage,
+  formatBytesCompact,
+  getStorageQuotaInfo,
+  withCloudSyncLock,
+  type StorageQuotaInfo,
+} from '../../services/storageGuard';
 import { DEFAULT_READING_SKILLS, useAppStore } from '../../store/useAppStore';
-import type { BackupPayload } from '../../types/domino';
+import type {
+  AICompanionPersona,
+  AIConfig,
+  AIModelProfile,
+  AIReplyLength,
+  BackupPayload,
+} from '../../types/domino';
 import {
   downloadBackupFile,
   exportLocalBackup,
   getDaysSinceLastBackup,
   importLocalBackup,
 } from '../../utils/backup';
+import { createId, formatDateKey } from '../../utils/date';
+import {
+  buildReadingNotesMarkdown,
+  downloadMarkdownFile,
+} from '../../utils/markdownExport';
 
 interface SettingsViewProps {
   onDataChanged: () => Promise<void>;
@@ -75,8 +109,42 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   const [baseUrl, setBaseUrl] = useState(aiConfig.baseUrl);
   const [apiKey, setApiKey] = useState(aiConfig.apiKey);
   const [model, setModel] = useState(aiConfig.model);
+  const [fastModel, setFastModel] = useState(aiConfig.fastModel || '');
   const [embeddingModel, setEmbeddingModel] = useState(aiConfig.embeddingModel || '');
   const [dailyGoal, setDailyGoal] = useState(aiConfig.dailyGoal);
+  const [persona, setPersona] = useState<AICompanionPersona>(aiConfig.persona ?? 'editor');
+  const [replyLength, setReplyLength] = useState<AIReplyLength>(
+    aiConfig.replyLength ?? 'standard',
+  );
+  const [antiSpoiler, setAntiSpoiler] = useState<boolean>(aiConfig.antiSpoiler !== false);
+  const [antiSlop, setAntiSlop] = useState<boolean>(aiConfig.antiSlop !== false);
+  const [socraticGuard, setSocraticGuard] = useState<boolean>(
+    Boolean(aiConfig.socraticGuard),
+  );
+  const [collapseReasoning, setCollapseReasoning] = useState<boolean>(
+    aiConfig.collapseReasoning !== false,
+  );
+  const [chatTemperature, setChatTemperature] = useState<number>(
+    aiConfig.chatTemperature ?? 0.55,
+  );
+  const [extractionTemperature, setExtractionTemperature] = useState<number>(
+    aiConfig.extractionTemperature ?? 0.2,
+  );
+  const [customSystemAddon, setCustomSystemAddon] = useState<string>(
+    aiConfig.customSystemAddon ?? '',
+  );
+  const [profiles, setProfiles] = useState<AIModelProfile[]>(aiConfig.profiles ?? []);
+  const [activeProfileId, setActiveProfileId] = useState<string | undefined>(
+    aiConfig.activeProfileId,
+  );
+  const [profileNameDraft, setProfileNameDraft] = useState('');
+  const [showAdvancedAI, setShowAdvancedAI] = useState(false);
+  const [testingAI, setTestingAI] = useState(false);
+  const [evalModalOpen, setEvalModalOpen] = useState(false);
+  const [evalAutoMode, setEvalAutoMode] = useState<'quick' | 'full' | null>(null);
+  const [latestEval, setLatestEval] = useState<EvalRunRecord | null>(
+    () => loadEvalHistory()[0] ?? null,
+  );
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
 
   const [cloudUser, setCloudUser] = useState('');
@@ -92,16 +160,22 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     getDaysSinceLastBackup(),
   );
   const [localStats, setLocalStats] = useState({ books: 0, puzzles: 0 });
+  const [storagePersisted, setStoragePersisted] = useState<boolean | null>(null);
+  const [storageQuota, setStorageQuota] = useState<StorageQuotaInfo | null>(null);
 
   const refreshStats = async () => {
-    const [allBooks, puzzleCount] = await Promise.all([
+    const [allBooks, puzzleCount, persistStatus, quota] = await Promise.all([
       db.books.toArray(),
       db.puzzles.count(),
+      ensurePersistentStorage(),
+      getStorageQuotaInfo(),
     ]);
     setLocalStats({
       books: allBooks.filter((b) => !b.deletedAt).length,
       puzzles: puzzleCount,
     });
+    setStoragePersisted(persistStatus.supported ? persistStatus.persisted : null);
+    setStorageQuota(quota.supported ? quota : null);
   };
 
   useEffect(() => {
@@ -132,16 +206,88 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     };
   }, [cloudLoggedIn, resetCloudState, setCloudHasConflict, setCloudLoggedIn, setCloudMeta]);
 
-  function handleSaveAI(e: React.FormEvent) {
-    e.preventDefault();
-    setAIConfig({
+  function buildDraftAIConfig(): AIConfig {
+    return {
       baseUrl: baseUrl.trim(),
       apiKey: apiKey.trim(),
       model: model.trim(),
+      fastModel: fastModel.trim(),
       embeddingModel: embeddingModel.trim(),
       dailyGoal: Math.max(100, Number(dailyGoal) || 1500),
+      persona,
+      replyLength,
+      antiSpoiler,
+      antiSlop,
+      socraticGuard,
+      collapseReasoning,
+      chatTemperature,
+      extractionTemperature,
+      customSystemAddon: customSystemAddon.trim(),
+      profiles,
+      activeProfileId,
+    };
+  }
+
+  function handleSaveAI(e: React.FormEvent) {
+    e.preventDefault();
+    setAIConfig(buildDraftAIConfig());
+    showToast('AI 伴读与路由配置已保存');
+  }
+
+  function handleApplyPreset(presetId: string) {
+    const preset = AI_PROVIDER_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    setBaseUrl(preset.baseUrl);
+    setModel(preset.defaultModel);
+    setFastModel(preset.defaultFastModel);
+    showToast(`已填充 ${preset.label} 端点与推荐双模型`);
+  }
+
+  function handleSaveCurrentProfile() {
+    const label =
+      profileNameDraft.trim() || model.trim() || `配置槽 ${profiles.length + 1}`;
+    const nextProfile: AIModelProfile = {
+      id: createId('aiprof'),
+      name: label,
+      baseUrl: baseUrl.trim(),
+      apiKey: apiKey.trim(),
+      model: model.trim(),
+      fastModel: fastModel.trim() || undefined,
+      embeddingModel: embeddingModel.trim() || undefined,
+    };
+    const nextList = [nextProfile, ...profiles].slice(0, 8);
+    setProfiles(nextList);
+    setActiveProfileId(nextProfile.id);
+    setProfileNameDraft('');
+    setAIConfig({ ...buildDraftAIConfig(), profiles: nextList, activeProfileId: nextProfile.id });
+    showToast(`已保存模型配置槽「${label}」`);
+  }
+
+  function handleSwitchProfile(p: AIModelProfile) {
+    setBaseUrl(p.baseUrl);
+    setApiKey(p.apiKey);
+    setModel(p.model);
+    setFastModel(p.fastModel || '');
+    setEmbeddingModel(p.embeddingModel || '');
+    setActiveProfileId(p.id);
+    setAIConfig({
+      ...buildDraftAIConfig(),
+      baseUrl: p.baseUrl,
+      apiKey: p.apiKey,
+      model: p.model,
+      fastModel: p.fastModel || '',
+      embeddingModel: p.embeddingModel || '',
+      activeProfileId: p.id,
     });
-    showToast('AI 与阅读配置已保存');
+    showToast(`已切换至「${p.name}」`);
+  }
+
+  function handleDeleteProfile(id: string) {
+    const nextList = profiles.filter((p) => p.id !== id);
+    const nextActive = activeProfileId === id ? undefined : activeProfileId;
+    setProfiles(nextList);
+    setActiveProfileId(nextActive);
+    setAIConfig({ ...buildDraftAIConfig(), profiles: nextList, activeProfileId: nextActive });
   }
 
   async function handleTestAI() {
@@ -149,20 +295,19 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       showToast('请先填写 API Key，或登录云存档使用公共测试 AI');
       return;
     }
-    showToast(apiKey.trim() ? '正在测试连接...' : '正在测试公共 AI 网关...');
+    if (testingAI) return;
+    setTestingAI(true);
     try {
-      const reply = await requestChatCompletion(
-        {
-          baseUrl: baseUrl.trim(),
-          apiKey: apiKey.trim(),
-          model: model.trim(),
-          dailyGoal,
-        },
-        [{ role: 'user', content: '回复 OK' }],
+      const res = await testAIConnectionWithMetrics(buildDraftAIConfig());
+      showToast(
+        `${res.modelUsed} 连接成功 · 首字 ${res.ttftMs}ms · ${
+          res.streamingSupported ? '支持流式 SSE' : '非流式 JSON'
+        }`,
       );
-      showToast(`连接成功：${(reply || 'OK').slice(0, 24)}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '连接失败');
+    } finally {
+      setTestingAI(false);
     }
   }
 
@@ -250,20 +395,28 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
         return;
       }
 
-      const res = await cloud.upload({
-        payload: prepared.payload,
-        summary: prepared.summary,
-        expectedRev: cloud.syncedRev,
+      const lockRun = await withCloudSyncLock(async () => {
+        const res = await cloud.upload({
+          payload: prepared.payload,
+          summary: prepared.summary,
+          expectedRev: cloud.syncedRev,
+        });
+        const latest = await cloud.status().catch(() => ({
+          cloud_rev: res.cloud_rev,
+          device_name: deviceName(),
+          updated_at: res.updated_at,
+          summary: prepared.summary,
+        }));
+        markCloudSynced(latest);
+        broadcastTabEvent('cloud_synced', { cloudRev: res.cloud_rev });
+        return res;
       });
-      const latest = await cloud.status().catch(() => ({
-        cloud_rev: res.cloud_rev,
-        device_name: deviceName(),
-        updated_at: res.updated_at,
-        summary: prepared.summary,
-      }));
-      markCloudSynced(latest);
+      if (lockRun.skipped) {
+        showToast('另一标签页正在同步中，请稍后再试');
+        return;
+      }
       await refreshStats();
-      showToast(`已上传 · rev ${res.cloud_rev}`);
+      showToast(`已上传 · rev ${lockRun.result?.cloud_rev ?? cloud.syncedRev}`);
     } catch (err) {
       if (err instanceof CloudError && err.code === 'CONFLICT_REV' && err.cloud) {
         setCloudMeta(err.cloud);
@@ -358,8 +511,21 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     setBaseUrl('https://api.openai.com/v1');
     setApiKey('');
     setModel('gpt-4o-mini');
+    setFastModel('');
     setEmbeddingModel('');
     setDailyGoal(1500);
+    setPersona('editor');
+    setReplyLength('standard');
+    setAntiSpoiler(true);
+    setAntiSlop(true);
+    setSocraticGuard(false);
+    setCollapseReasoning(true);
+    setChatTemperature(0.55);
+    setExtractionTemperature(0.2);
+    setCustomSystemAddon('');
+    setProfiles([]);
+    setActiveProfileId(undefined);
+    setLatestEval(null);
     setConfirmClear(false);
     await onDataChanged();
     await refreshStats();
@@ -402,6 +568,28 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
             <PuzzleIcon className="w-3.5 h-3.5" style={{ color: 'var(--tint-lilac)' }} />
             <span>{localStats.puzzles} 块拼图</span>
           </span>
+          {storageQuota && (
+            <span
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full font-mono tabular-nums"
+              style={{
+                backgroundColor: storageQuota.nearLimit
+                  ? 'var(--tint-coral-soft)'
+                  : 'var(--surface-2)',
+                color: storageQuota.nearLimit ? 'var(--tint-coral-ink)' : undefined,
+              }}
+              title={
+                storagePersisted
+                  ? '浏览器已授予持久化存储权限，不易被静默清理'
+                  : '浏览器暂未授予持久化存储权限，建议定期导出备份或开启云存档'
+              }
+            >
+              <HardDrive className="w-3.5 h-3.5" style={{ color: 'var(--tint-matcha)' }} />
+              <span>
+                {formatBytesCompact(storageQuota.usageBytes)}
+                {storagePersisted ? ' · 持久保护' : ''}
+              </span>
+            </span>
+          )}
         </div>
 
         <span
@@ -426,90 +614,461 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
         </span>
       </div>
 
-      {/* BYOK AI Config */}
-      <form onSubmit={handleSaveAI} className="panel rounded-[24px] p-5 sm:p-6 space-y-4">
+      {/* 3-Layer BYOK AI Architecture (Routing & Profiles -> Companion Guardrails -> Eval Lab) */}
+      <form onSubmit={handleSaveAI} className="panel rounded-[24px] p-5 sm:p-6 space-y-5">
         <div className="space-y-0.5">
-          <h3 className="text-sm font-semibold">BYOK AI 接口</h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold">AI 伴读引擎与 BYOK 路由</h3>
+            <span
+              className="text-[10.5px] font-mono px-2.5 py-0.5 rounded-full"
+              style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}
+            >
+              密钥仅留本机 · 不上云
+            </span>
+          </div>
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            直连 OpenAI / DeepSeek / Gemini 等兼容端点；留空时保持本地体验模式。
+            支持一键填充主流厂商端点、主/提炼双模型分流、多配置槽切换与内置伴读质量评测。
           </p>
         </div>
 
-        <div className="space-y-1.5">
-          <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-            Base URL
-          </label>
-          <input
-            value={baseUrl}
-            onChange={(e) => setBaseUrl(e.target.value)}
-            placeholder="https://api.openai.com/v1"
-            className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
-          />
-        </div>
-
-        <div className="space-y-1.5">
-          <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-            API Key
-          </label>
-          <input
-            type="password"
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
-            placeholder="sk-..."
-            className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
-          />
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+        {/* Layer 1: Provider Presets + Profiles + Dual-Model Routing */}
+        <div className="space-y-3.5">
           <div className="space-y-1.5">
-            <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-              模型名称
-            </label>
-            <input
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              placeholder="gpt-4o-mini / deepseek-chat"
-              className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
-            />
+            <div className="text-[11px] font-semibold" style={{ color: 'var(--text-muted)' }}>
+              1. 一键厂商预设（自动补全 /v1 与双模型）
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {AI_PROVIDER_PRESETS.map((preset) => {
+                const matched = baseUrl.trim().replace(/\/$/, '') === preset.baseUrl;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleApplyPreset(preset.id)}
+                    className="px-2.5 py-1 rounded-full text-[11px] font-medium border transition"
+                    style={{
+                      backgroundColor: matched ? 'var(--text)' : 'var(--surface-2)',
+                      color: matched ? 'var(--surface)' : 'var(--text)',
+                      borderColor: matched ? 'var(--text)' : 'var(--border)',
+                    }}
+                    title={preset.corsHint}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
-          <div className="space-y-1.5">
-            <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-              每日阅读目标（字）
-            </label>
-            <input
-              type="number"
-              min={100}
-              step={100}
-              value={dailyGoal}
-              onChange={(e) => setDailyGoal(Number(e.target.value) || 1500)}
-              className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
-            />
-          </div>
-        </div>
 
-        <div className="space-y-1.5">
-          <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-            向量 Embedding 模型（可选，用于混合语义检索）
-          </label>
-          <input
-            value={embeddingModel}
-            onChange={(e) => setEmbeddingModel(e.target.value)}
-            placeholder="留空则使用纯本地 BM25；可填 text-embedding-3-small"
-            className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
-          />
-        </div>
-
-        <div className="flex flex-wrap gap-2 pt-1">
-          <button type="submit" className="btn-primary px-4 py-2 rounded-xl text-xs font-medium">
-            保存设置
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleTestAI()}
-            className="btn-ghost px-3.5 py-2 rounded-xl text-xs"
+          {/* Saved Model Profiles */}
+          <div
+            className="rounded-2xl p-3 space-y-2 border"
+            style={{ backgroundColor: 'var(--surface-2)', borderColor: 'var(--border)' }}
           >
-            测试连接
-          </button>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
+                多模型配置槽（一键切换 & Eval Lab 对比）
+              </span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  value={profileNameDraft}
+                  onChange={(e) => setProfileNameDraft(e.target.value)}
+                  placeholder="槽位名（如 DeepSeek 日常）"
+                  className="input-field px-2.5 py-1 rounded-lg text-[11px] w-36 sm:w-44"
+                  style={{ backgroundColor: 'var(--surface)' }}
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveCurrentProfile}
+                  className="btn-ghost px-2.5 py-1 rounded-lg text-[11px] inline-flex items-center gap-1"
+                >
+                  <Save className="w-3 h-3" />
+                  <span>存槽位</span>
+                </button>
+              </div>
+            </div>
+            {profiles.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {profiles.map((p) => {
+                  const isActive = activeProfileId === p.id;
+                  return (
+                    <div
+                      key={p.id}
+                      className="inline-flex items-center rounded-full border pl-2.5 pr-1 py-0.5 text-[11px] gap-1"
+                      style={{
+                        backgroundColor: isActive ? 'var(--text)' : 'var(--surface)',
+                        color: isActive ? 'var(--surface)' : 'var(--text)',
+                        borderColor: isActive ? 'var(--text)' : 'var(--border)',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSwitchProfile(p)}
+                        className="font-medium truncate max-w-[140px]"
+                        title={`${p.model}${p.fastModel ? ` / 提炼: ${p.fastModel}` : ''}`}
+                      >
+                        {p.name}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteProfile(p.id)}
+                        className="p-0.5 rounded-full opacity-60 hover:opacity-100"
+                        title="删除配置槽"
+                      >
+                        <Trash2 className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                暂无已存槽位。填好下方密钥与模型后点「存槽位」，即可在多模型间秒切。
+              </p>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+                Base URL
+              </label>
+              <input
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                placeholder="https://api.deepseek.com/v1"
+                className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+                API Key
+              </label>
+              <input
+                type="password"
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                placeholder="sk-...（留空时可使用已登录的公共测试 AI）"
+                className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+                主伴读模型（对话精读 / 书末总结）
+              </label>
+              <input
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                placeholder="deepseek-chat / gpt-4o / claude-3.7-sonnet"
+                className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+                轻量提炼模型（可选，拼图/摘要/画像分流）
+              </label>
+              <input
+                value={fastModel}
+                onChange={(e) => setFastModel(e.target.value)}
+                placeholder="留空同主模型；可填 gpt-4o-mini / gemini-2.5-flash"
+                className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+                向量 Embedding 模型（可选）
+              </label>
+              <input
+                value={embeddingModel}
+                onChange={(e) => setEmbeddingModel(e.target.value)}
+                placeholder="留空用纯本地 BM25；可填 text-embedding-3-small"
+                className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+                每日阅读目标（字）
+              </label>
+              <input
+                type="number"
+                min={100}
+                step={100}
+                value={dailyGoal}
+                onChange={(e) => setDailyGoal(Number(e.target.value) || 1500)}
+                className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Layer 2: Companion Persona & Reading Guardrails */}
+        <div className="pt-4 border-t space-y-3.5" style={{ borderColor: 'var(--border)' }}>
+          <div className="text-[11px] font-semibold" style={{ color: 'var(--text-muted)' }}>
+            2. 伴读人格与阅读护栏
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {COMPANION_PERSONAS.map((p) => {
+              const active = persona === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setPersona(p.id);
+                    if (p.forceAntiSpoiler) setAntiSpoiler(true);
+                  }}
+                  className="rounded-2xl p-3 text-left border transition space-y-1"
+                  style={{
+                    backgroundColor: active ? 'var(--tint-sky-soft)' : 'var(--surface-2)',
+                    borderColor: active ? 'var(--semantic-focus)' : 'var(--border)',
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold">{p.name}</span>
+                    {active && (
+                      <Check className="w-3.5 h-3.5" style={{ color: 'var(--semantic-focus)' }} />
+                    )}
+                  </div>
+                  <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    {p.tagline}
+                  </p>
+                  <p className="text-[10.5px] opacity-80 leading-relaxed line-clamp-2">
+                    {p.preview}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Reply Length + 4 Guardrail Toggles */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+                回复篇幅
+              </span>
+              <div
+                className="inline-flex p-0.5 rounded-full"
+                style={{ backgroundColor: 'var(--surface-2)' }}
+              >
+                {REPLY_LENGTH_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setReplyLength(opt.id)}
+                    className="px-2.5 py-1 rounded-full text-[11px] font-medium transition"
+                    style={
+                      replyLength === opt.id
+                        ? { backgroundColor: 'var(--text)', color: 'var(--surface)' }
+                        : { color: 'var(--text-muted)' }
+                    }
+                    title={opt.hint}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {(
+              [
+                {
+                  label: '防剧透护栏',
+                  desc: 'RAG 严格屏蔽未读章节，严禁提及后续反转',
+                  checked: antiSpoiler,
+                  onToggle: () => setAntiSpoiler((v) => !v),
+                },
+                {
+                  label: '反八股与反讨好',
+                  desc: '禁用「综上所述 / 好问题」等 AI 套话与编造引文',
+                  checked: antiSlop,
+                  onToggle: () => setAntiSlop((v) => !v),
+                },
+                {
+                  label: '苏格拉底防代劳',
+                  desc: '先追问启发，防止 AI 直接总结替你跳过阅读',
+                  checked: socraticGuard,
+                  onToggle: () => setSocraticGuard((v) => !v),
+                },
+                {
+                  label: '自动折叠思考链',
+                  desc: '收纳 DeepSeek-R1 / QwQ 等模型的推理过程',
+                  checked: collapseReasoning,
+                  onToggle: () => setCollapseReasoning((v) => !v),
+                },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                onClick={item.onToggle}
+                className="rounded-xl px-3 py-2.5 border text-left flex items-start justify-between gap-2.5 transition"
+                style={{
+                  backgroundColor: item.checked ? 'var(--surface)' : 'var(--surface-2)',
+                  borderColor: item.checked ? 'var(--border-strong)' : 'var(--border)',
+                }}
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-medium">{item.label}</div>
+                  <div className="text-[10.5px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                    {item.desc}
+                  </div>
+                </div>
+                <span
+                  className="mt-0.5 w-8 h-4.5 rounded-full p-0.5 transition flex items-center shrink-0"
+                  style={{
+                    backgroundColor: item.checked ? '#4f8c66' : 'var(--border-strong)',
+                    justifyContent: item.checked ? 'flex-end' : 'flex-start',
+                  }}
+                >
+                  <span className="w-3.5 h-3.5 rounded-full bg-white shadow-xs" />
+                </span>
+              </button>
+            ))}
+          </div>
+
+          {/* Collapsible Advanced Tuning */}
+          <div>
+            <button
+              type="button"
+              onClick={() => setShowAdvancedAI((v) => !v)}
+              className="text-[11px] font-medium inline-flex items-center gap-1 hover:opacity-80"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              {showAdvancedAI ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              <span>高级参数微调（温度与自定义附加指令）</span>
+            </button>
+            {showAdvancedAI && (
+              <div
+                className="mt-2.5 rounded-2xl p-3.5 space-y-3 border"
+                style={{ backgroundColor: 'var(--surface-2)', borderColor: 'var(--border)' }}
+              >
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+                  <label className="space-y-1 block">
+                    <div className="flex items-center justify-between">
+                      <span style={{ color: 'var(--text-muted)' }}>伴读对话温度</span>
+                      <span className="font-mono tabular-nums">{chatTemperature.toFixed(2)}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={1.0}
+                      step={0.05}
+                      value={chatTemperature}
+                      onChange={(e) => setChatTemperature(Number(e.target.value))}
+                      className="w-full"
+                    />
+                  </label>
+                  <label className="space-y-1 block">
+                    <div className="flex items-center justify-between">
+                      <span style={{ color: 'var(--text-muted)' }}>拼图提炼温度（低温度更稳）</span>
+                      <span className="font-mono tabular-nums">
+                        {extractionTemperature.toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.0}
+                      max={0.6}
+                      step={0.05}
+                      value={extractionTemperature}
+                      onChange={(e) => setExtractionTemperature(Number(e.target.value))}
+                      className="w-full"
+                    />
+                  </label>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    自定义附加系统规则（可选）
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={customSystemAddon}
+                    onChange={(e) => setCustomSystemAddon(e.target.value)}
+                    placeholder="例如：优先结合心理学与历史背景对照；避免使用英文夹杂。"
+                    className="input-field w-full px-3 py-2 rounded-xl text-xs resize-none"
+                    style={{ backgroundColor: 'var(--surface)' }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Layer 3: Save + Connection Telemetry + Eval Lab */}
+        <div className="pt-4 border-t space-y-3" style={{ borderColor: 'var(--border)' }}>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="submit" className="btn-primary px-4 py-2 rounded-xl text-xs font-medium">
+              保存 AI 配置
+            </button>
+            <button
+              type="button"
+              disabled={testingAI}
+              onClick={() => void handleTestAI()}
+              className="btn-ghost px-3.5 py-2 rounded-xl text-xs disabled:opacity-60"
+            >
+              {testingAI ? '测速连接中…' : '测试连接（含首字测速）'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAIConfig(buildDraftAIConfig());
+                setEvalAutoMode('quick');
+                setEvalModalOpen(true);
+              }}
+              className="btn-ghost px-3.5 py-2 rounded-xl text-xs inline-flex items-center gap-1.5"
+              style={{ color: 'var(--tint-lilac-ink)' }}
+            >
+              <FlaskConical className="w-3.5 h-3.5" />
+              <span>4 题快速体检</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAIConfig(buildDraftAIConfig());
+                setEvalAutoMode(null);
+                setEvalModalOpen(true);
+              }}
+              className="btn-ghost px-3 py-2 rounded-xl text-xs"
+            >
+              打开 Eval Lab
+            </button>
+          </div>
+
+          {latestEval && (
+            <div
+              className="rounded-xl px-3.5 py-2.5 text-[11px] font-mono flex flex-wrap items-center justify-between gap-2"
+              style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}
+            >
+              <span>
+                最近评测：{latestEval.modelLabel} · 综合{' '}
+                <strong style={{ color: 'var(--text)' }}>
+                  {latestEval.overallScore}分 ({latestEval.grade})
+                </strong>{' '}
+                · 首字 {latestEval.avgTtftMs}ms · 保真 {latestEval.dimensions.grounding} · 去AI味{' '}
+                {latestEval.dimensions.antiSlop}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setEvalAutoMode(null);
+                  setEvalModalOpen(true);
+                }}
+                className="underline hover:opacity-80"
+                style={{ color: 'var(--semantic-focus)' }}
+              >
+                查看对比
+              </button>
+            </div>
+          )}
         </div>
       </form>
 
@@ -878,7 +1437,28 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
             className="btn-primary px-4 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>导出备份</span>
+            <span>导出 JSON 备份</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void Promise.all([
+                db.books.toArray(),
+                db.puzzles.toArray(),
+                db.dailyThoughtSnapshots.toArray(),
+              ])
+                .then(([books, puzzles, snapshots]) => {
+                  const md = buildReadingNotesMarkdown({ books, puzzles, snapshots });
+                  downloadMarkdownFile(`domino-read-notes-${formatDateKey()}.md`, md);
+                  showToast('已导出 Markdown 精读笔记（兼容 Obsidian / Notion）');
+                })
+                .catch(() => showToast('导出 Markdown 失败，请重试'));
+            }}
+            className="btn-ghost px-3.5 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5"
+            title="导出人类可读的 Markdown 笔记，直接拖入 Obsidian 或 Notion"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>导出 Markdown</span>
           </button>
           <select
             value={importMode}
@@ -931,6 +1511,20 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => {
+                void buildDiagnosticReport()
+                  .then((report) => navigator.clipboard.writeText(report))
+                  .then(() => showToast('已复制脱敏诊断报告到剪贴板'))
+                  .catch(() => showToast('复制诊断报告失败，请检查剪贴板权限'));
+              }}
+              className="btn-ghost px-3 py-1.5 rounded-xl text-xs inline-flex items-center gap-1"
+              title="复制不含密钥和书稿内容的运行状态日志，便于排查问题"
+            >
+              <Copy className="w-3 h-3" />
+              <span>复制诊断报告</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void handleForceRefreshCache()}
               className="btn-ghost px-3 py-1.5 rounded-xl text-xs inline-flex items-center gap-1"
             >
@@ -959,6 +1553,18 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
           }}
         />
       )}
+
+      <AIEvalLabModal
+        open={evalModalOpen}
+        config={buildDraftAIConfig()}
+        autoRunMode={evalAutoMode}
+        onClose={() => {
+          setEvalModalOpen(false);
+          setEvalAutoMode(null);
+        }}
+        onToast={showToast}
+        onRunSaved={(run) => setLatestEval(run)}
+      />
     </section>
   );
 }

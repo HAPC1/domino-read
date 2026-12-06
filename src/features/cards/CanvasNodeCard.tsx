@@ -5,20 +5,12 @@ import {
   Bot,
   ChevronDown,
   ChevronUp,
-  ExternalLink,
-  Link2,
   Maximize2,
   MessageSquarePlus,
-  Minus,
-  Pencil,
   Pin,
-  PinOff,
-  Plus,
   Quote,
-  RefreshCw,
   RotateCw,
   Sparkles,
-  Trash2,
 } from 'lucide-react';
 import type {
   BookRecord,
@@ -54,6 +46,8 @@ interface CanvasNodeCardProps {
   isLinkSource: boolean;
   isLinkTargetHover: boolean;
   isHighlightedPulse: boolean;
+  isInlineEditing?: boolean;
+  onSetInlineEditing?: (editing: boolean) => void;
   onSelect: (nodeId: string) => void;
   onStartDrag: (e: React.PointerEvent<HTMLElement>, node: CanvasNodeRecord) => void;
   onStartResize: (
@@ -73,14 +67,13 @@ interface CanvasNodeCardProps {
     puzzleId: string,
     updates: { topicTitle: string; aiSummary: string; tags: string[] },
   ) => void;
-  onDeleteNode: (nodeId: string) => void;
   onOpenPuzzleDetail?: (puzzle: Puzzle) => void;
   onOpenBook?: (bookId: string) => void;
   onContinueChat?: (node: CanvasNodeRecord) => void;
   onHoverChange?: (nodeId: string | null) => void;
 }
 
-const TONE_KEYS: Array<Exclude<CanvasCardTone, 'auto'>> = [
+export const TONE_KEYS: Array<Exclude<CanvasCardTone, 'auto'>> = [
   'cream',
   'sage',
   'sky',
@@ -90,7 +83,7 @@ const TONE_KEYS: Array<Exclude<CanvasCardTone, 'auto'>> = [
   'ink',
 ];
 
-const STICKER_FRAMES: Array<{ id: StickerFrameStyle; label: string }> = [
+export const STICKER_FRAMES: Array<{ id: StickerFrameStyle; label: string }> = [
   { id: 'cutout', label: '无框贴纸' },
   { id: 'polaroid', label: '拍立得' },
   { id: 'tape', label: '胶带' },
@@ -112,6 +105,8 @@ export function CanvasNodeCard({
   isLinkSource,
   isLinkTargetHover,
   isHighlightedPulse,
+  isInlineEditing,
+  onSetInlineEditing,
   onSelect,
   onStartDrag,
   onStartResize,
@@ -120,13 +115,20 @@ export function CanvasNodeCard({
   onTapConnectTarget,
   onUpdateNode,
   onUpdatePuzzleInline,
-  onDeleteNode,
   onOpenPuzzleDetail,
   onOpenBook,
   onContinueChat,
   onHoverChange,
 }: CanvasNodeCardProps) {
-  const [inlineEditing, setInlineEditing] = useState(false);
+  const [localInlineEditing, setLocalInlineEditing] = useState(false);
+  const inlineEditing = isInlineEditing ?? localInlineEditing;
+  const setInlineEditing = (next: boolean) => {
+    if (onSetInlineEditing) {
+      onSetInlineEditing(next);
+    } else {
+      setLocalInlineEditing(next);
+    }
+  };
   const [hovered, setHovered] = useState(false);
 
   const isFrame = node.type === 'frame';
@@ -194,11 +196,6 @@ export function CanvasNodeCard({
   const baseW = node.width || 268;
   const baseH = node.height;
 
-  const stepScale = (delta: number) => {
-    const next = Math.min(1.85, Math.max(0.65, Number((nodeScale + delta).toFixed(2))));
-    onUpdateNode(node.id, { scale: next });
-  };
-
   // Stop canvas drag when typing in inputs
   const stopProp = (e: React.SyntheticEvent) => e.stopPropagation();
 
@@ -210,7 +207,7 @@ export function CanvasNodeCard({
       <div
         data-canvas-node={node.id}
         onPointerDown={(e) => {
-          if (lens === 'annotate' || !editMode) return;
+          if (lens === 'annotate') return;
           onSelect(node.id);
           onStartDrag(e, node);
         }}
@@ -232,10 +229,10 @@ export function CanvasNodeCard({
           pointerEvents: lens === 'annotate' ? 'none' : 'auto',
         }}
       >
-        {/* Frame Header Pill (draggable handle + inline title edit) */}
+        {/* Frame Header Pill (draggable handle + inline title edit + clickable pin unlock) */}
         <div
           className={`flex items-center justify-between gap-2 px-4 pt-3 pb-1 ${
-            canEditCard ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'
+            canEditCard ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
           }`}
         >
           <div className="flex items-center gap-2 min-w-0">
@@ -243,7 +240,7 @@ export function CanvasNodeCard({
               className="w-2.5 h-2.5 rounded-full shrink-0"
               style={{ backgroundColor: accent }}
             />
-            {inlineEditing && canEditCard ? (
+            {inlineEditing && editMode ? (
               <input
                 value={node.title || ''}
                 autoFocus
@@ -259,7 +256,7 @@ export function CanvasNodeCard({
             ) : (
               <span
                 onDoubleClick={(e) => {
-                  if (!canEditCard) return;
+                  if (!editMode) return;
                   e.stopPropagation();
                   setInlineEditing(true);
                 }}
@@ -271,63 +268,30 @@ export function CanvasNodeCard({
                   color: darkMode ? '#f4f4f5' : '#27272a',
                 }}
               >
-                {isLocked && <Pin className="w-2.5 h-2.5 shrink-0 opacity-75" style={{ color: accent }} />}
                 <span>{node.title || '主题区域画框'}</span>
               </span>
             )}
           </div>
 
-          {editMode && isSelected && (
-            <div
+          {isLocked && (
+            <button
+              type="button"
               onPointerDown={stopProp}
-              className="flex items-center gap-1 px-2 py-1 rounded-full border backdrop-blur-xl shadow-md"
-              style={{
-                backgroundColor: darkMode ? 'rgba(24,24,28,0.92)' : 'rgba(255,255,255,0.94)',
-                borderColor: 'var(--border-strong)',
+              onClick={(e) => {
+                e.stopPropagation();
+                onUpdateNode(node.id, { locked: false });
               }}
+              className="px-2 py-0.5 rounded-full border text-[10px] font-medium inline-flex items-center gap-1 shadow-xs transition hover:scale-105 cursor-pointer"
+              style={{
+                backgroundColor: darkMode ? 'rgba(24,24,28,0.86)' : 'rgba(255,255,255,0.92)',
+                borderColor: 'var(--semantic-lock)',
+                color: 'var(--semantic-lock)',
+              }}
+              title="点击取消固定画框"
             >
-              {TONE_KEYS.slice(0, 6).map((tk) => (
-                <button
-                  key={tk}
-                  type="button"
-                  onClick={() => onUpdateNode(node.id, { tone: tk })}
-                  className="w-3.5 h-3.5 rounded-full border transition hover:scale-110"
-                  style={{
-                    backgroundColor: CARD_TONES[tk].accent,
-                    borderColor: node.tone === tk ? 'var(--text)' : 'transparent',
-                  }}
-                  title={CARD_TONES[tk].label}
-                />
-              ))}
-              <button
-                type="button"
-                onClick={() => onUpdateNode(node.id, { locked: !isLocked })}
-                className="p-1 rounded-full hover:bg-[var(--surface-2)]"
-                style={{ color: isLocked ? '#e85d2a' : undefined }}
-                title={isLocked ? '取消固定画框' : '固定画框位置与尺寸'}
-              >
-                {isLocked ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
-              </button>
-              <button
-                type="button"
-                onClick={() => setInlineEditing(true)}
-                className="p-1 rounded-full hover:bg-[var(--surface-2)]"
-                title="重命名画框"
-              >
-                <Pencil className="w-3 h-3" />
-              </button>
-              {!isLocked && (
-                <button
-                  type="button"
-                  onClick={() => onDeleteNode(node.id)}
-                  className="p-1 rounded-full hover:bg-red-500/10"
-                  style={{ color: '#d64545' }}
-                  title="删除画框（保留内部卡片）"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
-              )}
-            </div>
+              <Pin className="w-2.5 h-2.5" />
+              <span>已固定</span>
+            </button>
           )}
         </div>
 
@@ -339,7 +303,7 @@ export function CanvasNodeCard({
                 e.stopPropagation();
                 onStartResize(e, node, 'x');
               }}
-              className="absolute top-1/2 -right-1.5 -translate-y-1/2 w-2.5 h-10 rounded-full cursor-ew-resize opacity-85 hover:opacity-100 shadow-sm"
+              className="hit-expand-abs absolute top-1/2 -right-1.5 -translate-y-1/2 w-2.5 h-10 rounded-full cursor-ew-resize opacity-85 hover:opacity-100 shadow-sm"
               style={{ backgroundColor: accent }}
               title="拖拽调整画框宽度"
             />
@@ -348,7 +312,7 @@ export function CanvasNodeCard({
                 e.stopPropagation();
                 onStartResize(e, node, 'y');
               }}
-              className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-10 h-2.5 rounded-full cursor-ns-resize opacity-85 hover:opacity-100 shadow-sm"
+              className="hit-expand-abs absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-10 h-2.5 rounded-full cursor-ns-resize opacity-85 hover:opacity-100 shadow-sm"
               style={{ backgroundColor: accent }}
               title="拖拽调整画框高度"
             />
@@ -357,7 +321,7 @@ export function CanvasNodeCard({
                 e.stopPropagation();
                 onStartResize(e, node, 'both');
               }}
-              className="absolute -bottom-2 -right-2 w-5 h-5 rounded-full flex items-center justify-center cursor-nwse-resize opacity-90 hover:opacity-100 shadow-md"
+              className="hit-expand-abs absolute -bottom-2 -right-2 w-5 h-5 rounded-full flex items-center justify-center cursor-nwse-resize opacity-90 hover:opacity-100 shadow-md"
               style={{ backgroundColor: accent, color: '#fff' }}
               title="拖拽自由调整画框大小"
             >
@@ -380,7 +344,7 @@ export function CanvasNodeCard({
         onPointerEnter={() => setHovered(true)}
         onPointerLeave={() => setHovered(false)}
         onPointerDown={(e) => {
-          if (lens === 'annotate' || !editMode) return;
+          if (lens === 'annotate') return;
           onSelect(node.id);
           onStartDrag(e, node);
         }}
@@ -393,77 +357,22 @@ export function CanvasNodeCard({
         }}
       >
         {isLocked && (
-          <span
-            className="pointer-events-none absolute top-1.5 right-1.5 z-30 w-5 h-5 rounded-full flex items-center justify-center shadow-sm backdrop-blur-md"
+          <button
+            type="button"
+            onPointerDown={stopProp}
+            onClick={(e) => {
+              e.stopPropagation();
+              onUpdateNode(node.id, { locked: false });
+            }}
+            className="hit-expand-abs absolute top-1.5 right-1.5 z-30 w-6 h-6 rounded-full flex items-center justify-center shadow-sm backdrop-blur-md transition hover:scale-110 cursor-pointer"
             style={{
-              backgroundColor: 'rgba(24,24,27,0.65)',
+              backgroundColor: 'var(--semantic-lock)',
               color: '#fff',
             }}
-            title="已固定贴纸"
+            title="已固定贴纸（点击取消固定）"
           >
-            <Pin className="w-2.5 h-2.5" />
-          </span>
-        )}
-
-        {/* Context Floating Toolbar above selected sticker */}
-        {editMode && isSelected && (
-          <div
-            onPointerDown={stopProp}
-            className="absolute -top-11 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-1 rounded-full border backdrop-blur-2xl shadow-lg whitespace-nowrap z-50"
-            style={{
-              backgroundColor: darkMode ? 'rgba(24,24,28,0.94)' : 'rgba(255,255,255,0.96)',
-              borderColor: 'var(--border-strong)',
-              color: 'var(--text)',
-            }}
-          >
-            {STICKER_FRAMES.map((sf) => (
-              <button
-                key={sf.id}
-                type="button"
-                onClick={() => onUpdateNode(node.id, { stickerFrame: sf.id })}
-                className="px-2 py-0.5 rounded-full text-[10px] font-medium transition"
-                style={{
-                  backgroundColor:
-                    frameStyle === sf.id ? 'var(--text)' : 'transparent',
-                  color: frameStyle === sf.id ? 'var(--surface)' : 'var(--text-muted)',
-                }}
-              >
-                {sf.label}
-              </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => onUpdateNode(node.id, { locked: !isLocked })}
-              className="p-1 rounded-full hover:bg-[var(--surface-2)]"
-              style={{ color: isLocked ? '#e85d2a' : undefined }}
-              title={isLocked ? '取消固定贴纸' : '固定贴纸'}
-            >
-              {isLocked ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
-            </button>
-            {!isLocked && (
-              <>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateNode(node.id, { rotation: ((rot + 15 + 180) % 360) - 180 })
-                  }
-                  className="p-1 rounded-full hover:bg-[var(--surface-2)]"
-                  title="旋转 15°"
-                >
-                  <RotateCw className="w-3 h-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onDeleteNode(node.id)}
-                  className="p-1 rounded-full hover:bg-red-500/10"
-                  style={{ color: '#d64545' }}
-                  title="删除贴纸"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
-              </>
-            )}
-          </div>
+            <Pin className="w-3 h-3" />
+          </button>
         )}
 
         {/* Washi Tape strip for 'tape' frame */}
@@ -520,7 +429,7 @@ export function CanvasNodeCard({
               src={node.imageDataUrl}
               alt={node.caption || '本地贴纸'}
               draggable={false}
-              className={`w-full block pointer-events-none ${
+              className={`canvas-media-comfort w-full block pointer-events-none ${
                 baseH && baseH > 40 ? 'object-cover' : 'h-auto'
               } ${
                 frameStyle === 'rounded'
@@ -565,7 +474,7 @@ export function CanvasNodeCard({
                 e.stopPropagation();
                 onStartResize(e, node, 'both');
               }}
-              className="absolute -bottom-2 -right-2 w-5 h-5 rounded-full flex items-center justify-center cursor-nwse-resize shadow-md"
+              className="hit-expand-abs absolute -bottom-2 -right-2 w-5 h-5 rounded-full flex items-center justify-center cursor-nwse-resize shadow-md"
               style={{ backgroundColor: '#18181b', color: '#fff' }}
               title="自由拖拽调整贴纸尺寸"
             >
@@ -576,8 +485,8 @@ export function CanvasNodeCard({
                 e.stopPropagation();
                 onStartRotate(e, node);
               }}
-              className="absolute -bottom-2 -left-2 w-5 h-5 rounded-full flex items-center justify-center cursor-grab shadow-md"
-              style={{ backgroundColor: '#e85d2a', color: '#fff' }}
+              className="hit-expand-abs absolute -bottom-2 -left-2 w-5 h-5 rounded-full flex items-center justify-center cursor-grab shadow-md"
+              style={{ backgroundColor: 'var(--semantic-focus)', color: '#fff' }}
               title="拖拽旋转角度"
             >
               <RotateCw className="w-2.5 h-2.5" />
@@ -605,14 +514,12 @@ export function CanvasNodeCard({
         onHoverChange?.(null);
       }}
       onPointerDown={(e) => {
-        if (lens === 'annotate' || !editMode) return;
+        if (lens === 'annotate') return;
         onSelect(node.id);
-        onTapConnectTarget(node);
+        if (editMode) onTapConnectTarget(node);
         onStartDrag(e, node);
       }}
-      className={`absolute top-0 left-0 rounded-[22px] border select-none group flex flex-col justify-between ${
-        hasExplicitHeight ? 'overflow-hidden' : ''
-      }`}
+      className="absolute top-0 left-0 rounded-[22px] border select-none group flex flex-col justify-between"
       style={{
         transformOrigin: 'top left',
         transform: `translate3d(${node.x}px, ${node.y}px, 0) rotate(${isDragging ? 0 : rot}deg) scale(${scaleFactor})`,
@@ -644,159 +551,25 @@ export function CanvasNodeCard({
                   : '0 10px 24px -12px rgba(24,24,27,0.12), 0 2px 5px rgba(24,24,27,0.04), inset 0 1px 0 rgba(255,255,255,0.85)',
       }}
     >
-      {/* Pinned Badge */}
+      {/* Clickable Pinned Badge (1-tap unlock right from corner) */}
       {isLocked && (
-        <span
-          className="pointer-events-none absolute top-2.5 right-2.5 z-30 w-5 h-5 rounded-full flex items-center justify-center border"
-          style={{
-            backgroundColor: darkMode ? 'rgba(24,24,28,0.75)' : 'rgba(255,255,255,0.85)',
-            borderColor: border,
-            color: '#e85d2a',
-          }}
-          title="已固定卡片位置与尺寸"
-        >
-          <Pin className="w-2.5 h-2.5" />
-        </span>
-      )}
-
-      {/* Context Floating Micro-Toolbar above selected card */}
-      {editMode && isSelected && (
-        <div
+        <button
+          type="button"
           onPointerDown={stopProp}
-          className="absolute -top-11 left-1/2 -translate-x-1/2 flex items-center gap-1 px-2 py-1 rounded-full border backdrop-blur-2xl shadow-lg whitespace-nowrap z-50"
-          style={{
-            backgroundColor: darkMode ? 'rgba(24,24,28,0.95)' : 'rgba(255,255,255,0.97)',
-            borderColor: 'var(--border-strong)',
-            color: 'var(--text)',
+          onClick={(e) => {
+            e.stopPropagation();
+            onUpdateNode(node.id, { locked: false });
           }}
+          className="hit-expand-abs absolute top-2.5 right-2.5 z-30 w-6 h-6 rounded-full flex items-center justify-center border shadow-xs transition hover:scale-110 cursor-pointer"
+          style={{
+            backgroundColor: darkMode ? 'rgba(24,24,28,0.88)' : 'rgba(255,255,255,0.94)',
+            borderColor: 'var(--semantic-lock)',
+            color: 'var(--semantic-lock)',
+          }}
+          title="已固定卡片位置与尺寸（点击取消固定）"
         >
-          {/* Tone Swatches */}
-          {TONE_KEYS.map((tk) => (
-            <button
-              key={tk}
-              type="button"
-              onClick={() => onUpdateNode(node.id, { tone: tk })}
-              className="w-3.5 h-3.5 rounded-full border transition hover:scale-115"
-              style={{
-                backgroundColor: CARD_TONES[tk].swatch,
-                borderColor:
-                  node.tone === tk ? '#e85d2a' : 'rgba(24,24,27,0.2)',
-              }}
-              title={CARD_TONES[tk].label}
-            />
-          ))}
-
-          <span className="w-[1px] h-3.5 mx-0.5 bg-[var(--border-strong)]" />
-
-          {/* Proportional Scale Stepper (尺度大小调节) */}
-          <div className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded-full bg-black/5 dark:bg-white/10">
-            <button
-              type="button"
-              onClick={() => stepScale(-0.15)}
-              className="p-0.5 rounded-full hover:bg-[var(--surface-2)]"
-              title="缩小整体尺度"
-            >
-              <Minus className="w-2.5 h-2.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onUpdateNode(node.id, { scale: 1, width: 268, height: undefined })}
-              className="px-1 text-[10px] font-mono tabular-nums hover:opacity-75"
-              title="点击重置为标准尺寸与自适应高度"
-            >
-              {Math.round(nodeScale * 100)}%
-            </button>
-            <button
-              type="button"
-              onClick={() => stepScale(0.15)}
-              className="p-0.5 rounded-full hover:bg-[var(--surface-2)]"
-              title="放大整体尺度"
-            >
-              <Plus className="w-2.5 h-2.5" />
-            </button>
-          </div>
-
-          <span className="w-[1px] h-3.5 mx-0.5 bg-[var(--border-strong)]" />
-
-          {/* Pin / Lock Card Position & Size */}
-          <button
-            type="button"
-            onClick={() => onUpdateNode(node.id, { locked: !isLocked })}
-            className="px-2 py-0.5 rounded-full text-[10px] font-medium inline-flex items-center gap-1 hover:bg-[var(--surface-2)]"
-            style={{ color: isLocked ? '#e85d2a' : undefined }}
-            title={isLocked ? '取消固定卡片' : '固定卡片位置与尺寸'}
-          >
-            {isLocked ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
-            <span>{isLocked ? '已固定' : '固定'}</span>
-          </button>
-
-          {/* Quick Connect Button */}
-          <button
-            type="button"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              onStartPortLink(e, node, 'right');
-            }}
-            className="px-2 py-0.5 rounded-full text-[10px] font-medium inline-flex items-center gap-1 hover:bg-[var(--surface-2)]"
-            title="拉出跨书/思路连线"
-          >
-            <Link2 className="w-3 h-3" style={{ color: '#e85d2a' }} />
-            <span>连线</span>
-          </button>
-
-          {/* Inline Edit Toggle (for puzzle/note/quote/ai_chat) */}
-          {(node.type === 'note' ||
-            node.type === 'quote' ||
-            node.type === 'puzzle' ||
-            node.type === 'ai_chat') && (
-            <button
-              type="button"
-              onClick={() => setInlineEditing((v) => !v)}
-              className="p-1 rounded-full hover:bg-[var(--surface-2)]"
-              style={{ color: inlineEditing ? '#e85d2a' : undefined }}
-              title={inlineEditing ? '完成编辑' : '原位编辑'}
-            >
-              <Pencil className="w-3 h-3" />
-            </button>
-          )}
-
-          {/* Open Full Puzzle Detail */}
-          {node.type === 'puzzle' && puzzle && onOpenPuzzleDetail && (
-            <button
-              type="button"
-              onClick={() => onOpenPuzzleDetail(puzzle)}
-              className="p-1 rounded-full hover:bg-[var(--surface-2)]"
-              title="打开拼图完整详情与原文引用"
-            >
-              <ExternalLink className="w-3 h-3" />
-            </button>
-          )}
-
-          {/* Flip Domino Tile */}
-          {node.type === 'domino' && (
-            <button
-              type="button"
-              onClick={() => onUpdateNode(node.id, { flipped: !node.flipped })}
-              className="p-1 rounded-full hover:bg-[var(--surface-2)]"
-              title="翻转骨牌看背面拼图"
-            >
-              <RefreshCw className="w-3 h-3" />
-            </button>
-          )}
-
-          {/* Delete Meta-Component (blocked when pinned) */}
-          {!isLocked && (
-            <button
-              type="button"
-              onClick={() => onDeleteNode(node.id)}
-              className="p-1 rounded-full hover:bg-red-500/10"
-              style={{ color: '#d64545' }}
-              title={node.type === 'puzzle' ? '从画幕移除（保留原拼图记录）' : '删除此元组件'}
-            >
-              <Trash2 className="w-3 h-3" />
-            </button>
-          )}
-        </div>
+          <Pin className="w-3 h-3" />
+        </button>
       )}
 
       {/* 4-Side Portable Magnetic Connection Ports (便携节点链接) */}
@@ -817,7 +590,7 @@ export function CanvasNodeCard({
                 e.stopPropagation();
                 onStartPortLink(e, node, side);
               }}
-              className={`absolute ${cls} w-4 h-4 rounded-full border-2 flex items-center justify-center transition-transform hover:scale-135 cursor-crosshair z-40 shadow-sm`}
+              className={`hit-expand-abs absolute ${cls} w-4 h-4 rounded-full border-2 flex items-center justify-center transition-transform hover:scale-135 cursor-crosshair z-40 shadow-sm`}
               style={{
                 backgroundColor: isLinkSource ? '#e85d2a' : darkMode ? '#1c1c20' : '#ffffff',
                 borderColor: lens === 'thinking' || isLinkSource ? '#e85d2a' : accent,
@@ -836,6 +609,7 @@ export function CanvasNodeCard({
       )}
 
       {/* ---------------- CARD BODY BY META-COMPONENT TYPE ---------------- */}
+      <div className="flex-1 min-h-0 flex flex-col justify-between rounded-[21px] overflow-hidden">
 
       {/* A. PUZZLE META-COMPONENT */}
       {node.type === 'puzzle' && (
@@ -855,7 +629,7 @@ export function CanvasNodeCard({
             />
           )}
 
-          <div className="flex items-center justify-between gap-2 text-[10px] font-mono opacity-65">
+          <div className="flex items-center justify-between gap-2 text-[10px] font-mono opacity-75">
             <span className="truncate inline-flex items-center gap-1.5">
               <span
                 className="w-1.5 h-1.5 rounded-full shrink-0"
@@ -945,7 +719,7 @@ export function CanvasNodeCard({
             setInlineEditing(true);
           }}
         >
-          <div className="flex items-center justify-between gap-2 text-[10px] font-mono opacity-55">
+          <div className="flex items-center justify-between gap-2 text-[10px] font-mono opacity-75">
             <span>NOTE · 便签</span>
             {node.bookTitle && <span className="truncate">《{node.bookTitle}》</span>}
           </div>
@@ -1138,9 +912,9 @@ export function CanvasNodeCard({
           }}
         >
           {node.flipped ? (
-            /* Back Face: Artwork Slice / Milestone Emblem */
+            /* Back Face: Artwork Slice / Milestone Emblem (Concentric radius) */
             <div
-              className="rounded-[15px] overflow-hidden relative flex flex-col items-center justify-center text-center p-4"
+              className="canvas-media-comfort rounded-[12px] overflow-hidden relative flex flex-col items-center justify-center text-center p-4"
               style={{
                 minHeight: 196,
                 backgroundColor: darkMode ? '#1e2822' : '#e4eee7',
@@ -1184,9 +958,9 @@ export function CanvasNodeCard({
               </button>
             </div>
           ) : (
-            /* Front Face: Teenage Engineering Industrial Ceramic Domino */
+            /* Front Face: Teenage Engineering Industrial Ceramic Domino (Concentric radius) */
             <div
-              className="rounded-[15px] border p-3.5 flex flex-col justify-between"
+              className="rounded-[12px] border p-3.5 flex flex-col justify-between"
               style={{
                 minHeight: 196,
                 borderColor: darkMode ? 'rgba(255,255,255,0.12)' : 'rgba(24,24,27,0.1)',
@@ -1347,15 +1121,28 @@ export function CanvasNodeCard({
         </div>
       )}
 
-      {/* Edge & Corner Resize Handles (width / height / both when selected in edit mode & unlocked) */}
+      </div>
+
+      {/* Edge & Corner Resize Handles + Rotate Knob (width / height / both when selected in edit mode & unlocked) */}
       {canEditCard && isSelected && (
         <>
           <div
             onPointerDown={(e) => {
               e.stopPropagation();
+              onStartRotate(e, node);
+            }}
+            className="hit-expand-abs absolute -bottom-2 -left-2 w-5 h-5 rounded-full flex items-center justify-center cursor-grab shadow-md z-40"
+            style={{ backgroundColor: 'var(--semantic-focus)', color: '#fff' }}
+            title="拖拽自由旋转角度"
+          >
+            <RotateCw className="w-2.5 h-2.5" />
+          </div>
+          <div
+            onPointerDown={(e) => {
+              e.stopPropagation();
               onStartResize(e, node, 'x');
             }}
-            className="absolute top-1/2 -right-2 -translate-y-1/2 w-3 h-10 rounded-full cursor-ew-resize shadow-sm z-40 opacity-85 hover:opacity-100"
+            className="hit-expand-abs absolute top-1/2 -right-2 -translate-y-1/2 w-3 h-10 rounded-full cursor-ew-resize shadow-sm z-40 opacity-85 hover:opacity-100"
             style={{ backgroundColor: accent }}
             title="向右拖拽调整宽度"
           />
@@ -1364,7 +1151,7 @@ export function CanvasNodeCard({
               e.stopPropagation();
               onStartResize(e, node, 'y');
             }}
-            className="absolute -bottom-2 left-1/2 -translate-x-1/2 w-10 h-3 rounded-full cursor-ns-resize shadow-sm z-40 opacity-85 hover:opacity-100"
+            className="hit-expand-abs absolute -bottom-2 left-1/2 -translate-x-1/2 w-10 h-3 rounded-full cursor-ns-resize shadow-sm z-40 opacity-85 hover:opacity-100"
             style={{ backgroundColor: accent }}
             title="向下拖拽调整高度"
           />
@@ -1373,7 +1160,7 @@ export function CanvasNodeCard({
               e.stopPropagation();
               onStartResize(e, node, 'both');
             }}
-            className="absolute -bottom-2 -right-2 w-5 h-5 rounded-full flex items-center justify-center cursor-nwse-resize shadow-md z-40"
+            className="hit-expand-abs absolute -bottom-2 -right-2 w-5 h-5 rounded-full flex items-center justify-center cursor-nwse-resize shadow-md z-40"
             style={{ backgroundColor: accent, color: '#fff' }}
             title="自由拖拽调整卡片宽高尺寸"
           >

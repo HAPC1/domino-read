@@ -123,8 +123,13 @@ export async function searchBookChunks(
   query: string,
   topK = 4,
   queryEmbedding?: number[] | null,
+  maxChapterIndex?: number,
 ): Promise<BookChunk[]> {
-  const chunks = await db.bookChunks.where('bookId').equals(bookId).toArray();
+  const allChunks = await db.bookChunks.where('bookId').equals(bookId).toArray();
+  const chunks =
+    typeof maxChapterIndex === 'number'
+      ? allChunks.filter((c) => c.chapterIndex <= maxChapterIndex)
+      : allChunks;
   if (chunks.length === 0) return [];
   const ranked = rankHybridBM25AndVector(
     query,
@@ -264,6 +269,7 @@ export async function routeAndRetrieve(
   bookId: string,
   query: string,
   aiConfig?: AIConfig,
+  maxChapterIndex?: number,
 ): Promise<RetrievalContext> {
   const intent = classifyQueryIntent(query);
 
@@ -278,7 +284,7 @@ export async function routeAndRetrieve(
   const memLimit = intent === 'past_thought' ? 4 : intent === 'book_fact' ? 2 : 3;
 
   const [bookHits, puzzleHits, userMemories] = await Promise.all([
-    searchBookChunks(bookId, query, bookLimit, queryEmbedding),
+    searchBookChunks(bookId, query, bookLimit, queryEmbedding, maxChapterIndex),
     searchPuzzles(query, puzzleLimit, queryEmbedding),
     searchUserMemories(query, memLimit),
   ]);
