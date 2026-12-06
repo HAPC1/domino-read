@@ -53,6 +53,9 @@ export function downloadMarkdownFile(filename: string, content: string): void {
   const a = document.createElement('a');
   a.href = url;
   a.download = filename.endsWith('.md') ? filename : `${filename}.md`;
+  a.style.display = 'none';
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(url);
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }

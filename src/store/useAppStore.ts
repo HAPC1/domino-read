@@ -1,38 +1,34 @@
 import { create } from 'zustand';
+import { DEFAULT_ACTIVE_READING_SKILLS } from '../data/readingSkills';
+import { cloud, type CloudMeta } from '../lib/domino-cloud';
 import type { AIConfig, ReadingSkill } from '../types/domino';
 
-export type TabKey = 'bookshelf' | 'reader' | 'cards' | 'settings';
+export type TabKey = 'bookshelf' | 'reader' | 'domino' | 'cards' | 'settings' | 'paper_ai';
+export type PageMode = 'curl' | 'slide' | 'scroll';
+export type PaperTheme = 'auto' | 'snow' | 'fog' | 'sage' | 'parchment' | 'ink';
+
+export interface ReaderJumpTarget {
+  bookId: string;
+  chapterIndex: number;
+  paragraphIndex: number;
+  quote?: string;
+}
 
 export const AI_CONFIG_KEY = 'domino_read_ai_config_v1';
 export const THEME_KEY = 'domino_read_theme_v1';
 export const SKILLS_KEY = 'domino_read_skills_v1';
+export const CLOUD_LAST_SYNC_KEY = 'domino.cloud.lastSyncAt';
+export const CLOUD_PENDING_KEY = 'domino.cloud.pending';
 
-export const DEFAULT_READING_SKILLS: ReadingSkill[] = [
-  {
-    id: 'skill_dissect',
-    name: '拆解论证',
-    prompt: '请拆解这段内容的核心论点、隐含前提与论证逻辑，用 3 条简洁要点呈现。',
-    isBuiltin: true,
-  },
-  {
-    id: 'skill_explain',
-    name: '通俗解释',
-    prompt: '请用通俗易懂的语言和一个贴近生活的类比，帮我真正理解这段话。',
-    isBuiltin: true,
-  },
-  {
-    id: 'skill_counter',
-    name: '反方质疑',
-    prompt: '请站在理性反方立场，指出这段观点可能存在的盲点、适用边界或反例。',
-    isBuiltin: true,
-  },
-  {
-    id: 'skill_context',
-    name: '联系上下文',
-    prompt: '请结合当前章节上下文，说明这段话在整章结构中起到了什么承上启下的作用。',
-    isBuiltin: true,
-  },
-];
+function loadInitialCloudPending(): boolean {
+  try {
+    return localStorage.getItem(CLOUD_PENDING_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export const DEFAULT_READING_SKILLS: ReadingSkill[] = DEFAULT_ACTIVE_READING_SKILLS;
 
 function loadInitialAIConfig(): AIConfig {
   try {
@@ -43,6 +39,7 @@ function loadInitialAIConfig(): AIConfig {
         baseUrl: parsed.baseUrl || 'https://api.openai.com/v1',
         apiKey: parsed.apiKey || '',
         model: parsed.model || 'gpt-4o-mini',
+        embeddingModel: parsed.embeddingModel || '',
         dailyGoal: parsed.dailyGoal || 1500,
       };
     }
@@ -53,6 +50,7 @@ function loadInitialAIConfig(): AIConfig {
     baseUrl: 'https://api.openai.com/v1',
     apiKey: '',
     model: 'gpt-4o-mini',
+    embeddingModel: '',
     dailyGoal: 1500,
   };
 }
@@ -60,9 +58,9 @@ function loadInitialAIConfig(): AIConfig {
 function loadInitialDarkMode(): boolean {
   try {
     const saved = localStorage.getItem(THEME_KEY);
-    return saved ? saved === 'dark' : true;
+    return saved ? saved === 'dark' : false;
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -95,36 +93,135 @@ interface AppState {
   darkMode: boolean;
   fontSize: number;
   fontStyle: 'serif' | 'sans';
+  lineHeight: number;
+  paragraphGap: number;
+  pageMarginX: number;
+  pageMode: PageMode;
+  paperTheme: PaperTheme;
+  readerBrightness: number;
+  eyeCareWarmth: boolean;
+  twoPageSpread: boolean;
+  showParaBubbles: boolean;
+  immersiveReader: boolean;
   aiConfig: AIConfig;
   readingSkills: ReadingSkill[];
   continuationQuote: string | null;
+  pendingReaderJump: ReaderJumpTarget | null;
   toastMessage: string | null;
+  shelfCatalogOpen: boolean;
+  shelfStatusLabel: string;
+  cloudLoggedIn: boolean;
+  cloudMeta: CloudMeta | null;
+  cloudHasConflict: boolean;
+  cloudPending: boolean;
   setTab: (tab: TabKey) => void;
   setActiveBookId: (id: string | null) => void;
+  setShelfCatalogOpen: (open: boolean) => void;
+  setShelfStatusLabel: (label: string) => void;
+  setCloudLoggedIn: (loggedIn: boolean) => void;
+  setCloudMeta: (meta: CloudMeta | null) => void;
+  setCloudHasConflict: (hasConflict: boolean) => void;
+  setCloudPending: (pending: boolean) => void;
+  markCloudSynced: (meta?: CloudMeta | null) => void;
+  resetCloudState: () => void;
   toggleDarkMode: () => void;
   setFontSize: (size: number) => void;
   toggleFontStyle: () => void;
+  setLineHeight: (lh: number) => void;
+  setParagraphGap: (gap: number) => void;
+  setPageMarginX: (margin: number) => void;
+  setPageMode: (mode: PageMode) => void;
+  setPaperTheme: (theme: PaperTheme) => void;
+  setReaderBrightness: (val: number) => void;
+  toggleEyeCareWarmth: () => void;
+  toggleTwoPageSpread: () => void;
+  toggleShowParaBubbles: () => void;
+  setImmersiveReader: (val: boolean) => void;
+  toggleImmersiveReader: () => void;
   setAIConfig: (config: AIConfig) => void;
   addReadingSkill: (skill: Omit<ReadingSkill, 'id'>) => void;
+  toggleCuratedSkill: (skill: ReadingSkill) => boolean;
   removeReadingSkill: (id: string) => void;
   setReadingSkills: (skills: ReadingSkill[]) => void;
   resetLocalPreferences: () => void;
   setContinuationQuote: (quote: string | null) => void;
+  setPendingReaderJump: (target: ReaderJumpTarget | null) => void;
   showToast: (msg: string) => void;
 }
 
 export const useAppStore = create<AppState>((set) => ({
-  tab: 'reader',
+  tab: 'bookshelf',
   activeBookId: 'book_sample_1',
   darkMode: loadInitialDarkMode(),
   fontSize: 16.5,
   fontStyle: 'serif',
+  lineHeight: 1.9,
+  paragraphGap: 0.9,
+  pageMarginX: 40,
+  pageMode: 'curl',
+  paperTheme: 'auto',
+  readerBrightness: 100,
+  eyeCareWarmth: false,
+  twoPageSpread: true,
+  showParaBubbles: true,
+  immersiveReader: false,
   aiConfig: loadInitialAIConfig(),
   readingSkills: loadInitialSkills(),
   continuationQuote: null,
+  pendingReaderJump: null,
   toastMessage: null,
-  setTab: (tab) => set({ tab }),
+  shelfCatalogOpen: false,
+  shelfStatusLabel: '书廊',
+  cloudLoggedIn: cloud.loggedIn,
+  cloudMeta: null,
+  cloudHasConflict: false,
+  cloudPending: loadInitialCloudPending(),
+  setTab: (tab) => set({ tab, immersiveReader: false, shelfCatalogOpen: false }),
   setActiveBookId: (activeBookId) => set({ activeBookId }),
+  setShelfCatalogOpen: (shelfCatalogOpen) => set({ shelfCatalogOpen }),
+  setShelfStatusLabel: (shelfStatusLabel) => set({ shelfStatusLabel }),
+  setCloudLoggedIn: (cloudLoggedIn) => set({ cloudLoggedIn }),
+  setCloudMeta: (cloudMeta) => set({ cloudMeta }),
+  setCloudHasConflict: (cloudHasConflict) => set({ cloudHasConflict }),
+  setCloudPending: (cloudPending) => {
+    try {
+      if (cloudPending) {
+        localStorage.setItem(CLOUD_PENDING_KEY, '1');
+      } else {
+        localStorage.removeItem(CLOUD_PENDING_KEY);
+      }
+    } catch {
+      // ignore
+    }
+    set({ cloudPending });
+  },
+  markCloudSynced: (meta) => {
+    try {
+      localStorage.setItem(CLOUD_LAST_SYNC_KEY, String(Date.now()));
+      localStorage.removeItem(CLOUD_PENDING_KEY);
+    } catch {
+      // ignore
+    }
+    set((s) => ({
+      cloudPending: false,
+      cloudHasConflict: false,
+      cloudMeta: meta !== undefined ? meta : s.cloudMeta,
+    }));
+  },
+  resetCloudState: () => {
+    try {
+      localStorage.removeItem(CLOUD_LAST_SYNC_KEY);
+      localStorage.removeItem(CLOUD_PENDING_KEY);
+    } catch {
+      // ignore
+    }
+    set({
+      cloudLoggedIn: false,
+      cloudMeta: null,
+      cloudHasConflict: false,
+      cloudPending: false,
+    });
+  },
   toggleDarkMode: () =>
     set((s) => {
       const next = !s.darkMode;
@@ -139,6 +236,23 @@ export const useAppStore = create<AppState>((set) => ({
     set({ fontSize: Math.max(13.5, Math.min(24, fontSize)) }),
   toggleFontStyle: () =>
     set((s) => ({ fontStyle: s.fontStyle === 'serif' ? 'sans' : 'serif' })),
+  setLineHeight: (lineHeight) =>
+    set({ lineHeight: Math.max(1.4, Math.min(2.4, lineHeight)) }),
+  setParagraphGap: (paragraphGap) =>
+    set({ paragraphGap: Math.max(0.4, Math.min(2.0, paragraphGap)) }),
+  setPageMarginX: (pageMarginX) =>
+    set({ pageMarginX: Math.max(16, Math.min(72, pageMarginX)) }),
+  setPageMode: (pageMode) => set({ pageMode }),
+  setPaperTheme: (paperTheme) => set({ paperTheme }),
+  setReaderBrightness: (readerBrightness) =>
+    set({ readerBrightness: Math.max(40, Math.min(100, readerBrightness)) }),
+  toggleEyeCareWarmth: () => set((s) => ({ eyeCareWarmth: !s.eyeCareWarmth })),
+  toggleTwoPageSpread: () => set((s) => ({ twoPageSpread: !s.twoPageSpread })),
+  toggleShowParaBubbles: () =>
+    set((s) => ({ showParaBubbles: !s.showParaBubbles })),
+  setImmersiveReader: (immersiveReader) => set({ immersiveReader }),
+  toggleImmersiveReader: () =>
+    set((s) => ({ immersiveReader: !s.immersiveReader })),
   setAIConfig: (aiConfig) => {
     try {
       localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(aiConfig));
@@ -155,12 +269,34 @@ export const useAppStore = create<AppState>((set) => ({
           id: `skill_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           name: skill.name.trim(),
           prompt: skill.prompt.trim(),
+          category: skill.category?.trim() || '自定义',
+          description: skill.description?.trim(),
           isBuiltin: false,
         },
       ];
       persistSkills(next);
       return { readingSkills: next };
     }),
+  toggleCuratedSkill: (skill) => {
+    let added = false;
+    set((s) => {
+      const exists = s.readingSkills.some((item) => item.id === skill.id);
+      if (exists) {
+        if (s.readingSkills.length <= 1) {
+          return s;
+        }
+        const next = s.readingSkills.filter((item) => item.id !== skill.id);
+        persistSkills(next);
+        added = false;
+        return { readingSkills: next };
+      }
+      const next = [...s.readingSkills, { ...skill, isBuiltin: true }];
+      persistSkills(next);
+      added = true;
+      return { readingSkills: next };
+    });
+    return added;
+  },
   removeReadingSkill: (id) =>
     set((s) => {
       const next = s.readingSkills.filter((item) => item.id !== id);
@@ -192,6 +328,7 @@ export const useAppStore = create<AppState>((set) => ({
     });
   },
   setContinuationQuote: (continuationQuote) => set({ continuationQuote }),
+  setPendingReaderJump: (pendingReaderJump) => set({ pendingReaderJump }),
   showToast: (toastMessage) => {
     set({ toastMessage });
     window.setTimeout(() => {

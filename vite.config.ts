@@ -6,5 +6,20 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
     port: 5173,
+    proxy: {
+      '/api': {
+        target: 'https://read.hapc.store',
+        changeOrigin: true,
+      },
+    },
+  },
+  preview: {
+    port: 4173,
+    proxy: {
+      '/api': {
+        target: 'https://read.hapc.store',
+        changeOrigin: true,
+      },
+    },
   },
 });
