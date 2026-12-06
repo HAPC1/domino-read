@@ -96,7 +96,7 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
   }, [activePaperKey, bookTitle, recentBooks]);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    endRef.current?.scrollIntoView({ behavior: streamingContent ? 'auto' : 'smooth' });
   }, [chatHistory, streamingContent]);
 
   async function ensurePaperBookRecord(titleInput: string): Promise<BookRecord> {
@@ -195,7 +195,7 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
       const finalText =
         liveReply !== null
           ? liveReply || accumulated || '（模型返回为空）'
-          : `（本地体验模式）已收到你关于《${currentTitle}》的思考。\n\n在底部灵动岛进入「设置」填入支持联网或长上下文的 API Key 后，即可直接针对任意实体书深度问答，并一键「存为拼图」同步点亮今日多米诺。`;
+          : `（本地体验模式）已收到你关于《${currentTitle}》的思考。\n\n登录后可使用公共测试 AI，或在底部灵动岛进入「设置」填入自己的 API Key，即可直接针对任意实体书深度问答，并一键「存为拼图」同步点亮今日多米诺。`;
 
       const assistantTurn: ChatTurnSnapshot = {
         role: 'assistant',
@@ -453,12 +453,23 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
             </div>
           ))}
 
+          {sending && !streamingContent && (
+            <div
+              className="max-w-[88%] rounded-[18px] px-4 py-2.5 leading-relaxed inline-flex items-center gap-2"
+              style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}
+            >
+              <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ backgroundColor: 'var(--accent)' }} />
+              <span>正在思考中…</span>
+            </div>
+          )}
+
           {streamingContent && (
             <div
               className="max-w-[88%] rounded-[18px] px-4 py-2.5 leading-relaxed whitespace-pre-wrap"
               style={{ backgroundColor: 'var(--surface-2)' }}
             >
               {streamingContent}
+              <span className="inline-block w-1.5 h-3.5 ml-0.5 align-middle animate-pulse" style={{ backgroundColor: 'var(--accent)' }} />
             </div>
           )}
           <div ref={endRef} />

@@ -1,10 +1,17 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import { ArrowRight, BookMarked, Library } from 'lucide-react';
 import { DynamicIslandDock } from './components/DynamicIslandDock';
 import { ensureSeedData, getOrCreateTodaySnapshot } from './db/repository';
+import {
+  buildPreparedCloudSnapshot,
+  cloud,
+  CloudError,
+  deviceName,
+  syncPendingBookContents,
+} from './services/cloudSync';
 import { playDominoClack } from './services/sound';
-import { useAppStore } from './store/useAppStore';
+import { CLOUD_LAST_SYNC_KEY, useAppStore } from './store/useAppStore';
 
 const BookshelfView = lazy(() =>
   import('./features/reader/BookshelfView').then((m) => ({ default: m.BookshelfView })),
@@ -42,6 +49,73 @@ export default function App() {
   const [initError, setInitError] = useState<string | null>(null);
   const [showGateway, setShowGateway] = useState(true);
   const [threePreloaded, setThreePreloaded] = useState(false);
+  const bgSyncRunningRef = useRef(false);
+
+  const runForegroundCloudSync = useCallback(async (forceCheck = false) => {
+    if (!cloud.loggedIn || bgSyncRunningRef.current) return;
+    const store = useAppStore.getState();
+    let lastSyncAt = 0;
+    try {
+      lastSyncAt = Number(localStorage.getItem(CLOUD_LAST_SYNC_KEY) ?? '0') || 0;
+    } catch {
+      lastSyncAt = 0;
+    }
+    const elapsedMs = Date.now() - lastSyncAt;
+    if (!forceCheck && !store.cloudPending && elapsedMs <= 5 * 60 * 1000) {
+      return;
+    }
+
+    bgSyncRunningRef.current = true;
+    try {
+      const remote = await cloud.status();
+      useAppStore.getState().setCloudMeta(remote);
+
+      if (remote.cloud_rev !== cloud.syncedRev) {
+        useAppStore.getState().setCloudHasConflict(true);
+        return;
+      }
+
+      await syncPendingBookContents();
+      const prepared = await buildPreparedCloudSnapshot();
+      if (prepared.overBudget) return;
+
+      const res = await cloud.upload({
+        payload: prepared.payload,
+        summary: prepared.summary,
+        expectedRev: cloud.syncedRev,
+      });
+      useAppStore.getState().markCloudSynced({
+        cloud_rev: res.cloud_rev,
+        device_name: deviceName(),
+        updated_at: res.updated_at,
+        summary: prepared.summary,
+      });
+    } catch (err) {
+      if (err instanceof CloudError && err.code === 'CONFLICT_REV') {
+        if (err.cloud) useAppStore.getState().setCloudMeta(err.cloud);
+        useAppStore.getState().setCloudHasConflict(true);
+      } else if (err instanceof CloudError && err.status === 401) {
+        useAppStore.getState().resetCloudState();
+      } else {
+        useAppStore.getState().setCloudPending(true);
+      }
+    } finally {
+      bgSyncRunningRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (ready && cloud.loggedIn) {
+      void runForegroundCloudSync(true);
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void runForegroundCloudSync(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [ready, runForegroundCloudSync]);
 
   const refreshTodayWords = useCallback(async () => {
     const snap = await getOrCreateTodaySnapshot();

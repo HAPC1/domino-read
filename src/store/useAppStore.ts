@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { DEFAULT_ACTIVE_READING_SKILLS } from '../data/readingSkills';
+import { cloud, type CloudMeta } from '../lib/domino-cloud';
 import type { AIConfig, ReadingSkill } from '../types/domino';
 
 export type TabKey = 'bookshelf' | 'reader' | 'domino' | 'cards' | 'settings' | 'paper_ai';
@@ -16,6 +17,16 @@ export interface ReaderJumpTarget {
 export const AI_CONFIG_KEY = 'domino_read_ai_config_v1';
 export const THEME_KEY = 'domino_read_theme_v1';
 export const SKILLS_KEY = 'domino_read_skills_v1';
+export const CLOUD_LAST_SYNC_KEY = 'domino.cloud.lastSyncAt';
+export const CLOUD_PENDING_KEY = 'domino.cloud.pending';
+
+function loadInitialCloudPending(): boolean {
+  try {
+    return localStorage.getItem(CLOUD_PENDING_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 export const DEFAULT_READING_SKILLS: ReadingSkill[] = DEFAULT_ACTIVE_READING_SKILLS;
 
@@ -99,10 +110,20 @@ interface AppState {
   toastMessage: string | null;
   shelfCatalogOpen: boolean;
   shelfStatusLabel: string;
+  cloudLoggedIn: boolean;
+  cloudMeta: CloudMeta | null;
+  cloudHasConflict: boolean;
+  cloudPending: boolean;
   setTab: (tab: TabKey) => void;
   setActiveBookId: (id: string | null) => void;
   setShelfCatalogOpen: (open: boolean) => void;
   setShelfStatusLabel: (label: string) => void;
+  setCloudLoggedIn: (loggedIn: boolean) => void;
+  setCloudMeta: (meta: CloudMeta | null) => void;
+  setCloudHasConflict: (hasConflict: boolean) => void;
+  setCloudPending: (pending: boolean) => void;
+  markCloudSynced: (meta?: CloudMeta | null) => void;
+  resetCloudState: () => void;
   toggleDarkMode: () => void;
   setFontSize: (size: number) => void;
   toggleFontStyle: () => void;
@@ -151,10 +172,56 @@ export const useAppStore = create<AppState>((set) => ({
   toastMessage: null,
   shelfCatalogOpen: false,
   shelfStatusLabel: '书廊',
+  cloudLoggedIn: cloud.loggedIn,
+  cloudMeta: null,
+  cloudHasConflict: false,
+  cloudPending: loadInitialCloudPending(),
   setTab: (tab) => set({ tab, immersiveReader: false, shelfCatalogOpen: false }),
   setActiveBookId: (activeBookId) => set({ activeBookId }),
   setShelfCatalogOpen: (shelfCatalogOpen) => set({ shelfCatalogOpen }),
   setShelfStatusLabel: (shelfStatusLabel) => set({ shelfStatusLabel }),
+  setCloudLoggedIn: (cloudLoggedIn) => set({ cloudLoggedIn }),
+  setCloudMeta: (cloudMeta) => set({ cloudMeta }),
+  setCloudHasConflict: (cloudHasConflict) => set({ cloudHasConflict }),
+  setCloudPending: (cloudPending) => {
+    try {
+      if (cloudPending) {
+        localStorage.setItem(CLOUD_PENDING_KEY, '1');
+      } else {
+        localStorage.removeItem(CLOUD_PENDING_KEY);
+      }
+    } catch {
+      // ignore
+    }
+    set({ cloudPending });
+  },
+  markCloudSynced: (meta) => {
+    try {
+      localStorage.setItem(CLOUD_LAST_SYNC_KEY, String(Date.now()));
+      localStorage.removeItem(CLOUD_PENDING_KEY);
+    } catch {
+      // ignore
+    }
+    set((s) => ({
+      cloudPending: false,
+      cloudHasConflict: false,
+      cloudMeta: meta !== undefined ? meta : s.cloudMeta,
+    }));
+  },
+  resetCloudState: () => {
+    try {
+      localStorage.removeItem(CLOUD_LAST_SYNC_KEY);
+      localStorage.removeItem(CLOUD_PENDING_KEY);
+    } catch {
+      // ignore
+    }
+    set({
+      cloudLoggedIn: false,
+      cloudMeta: null,
+      cloudHasConflict: false,
+      cloudPending: false,
+    });
+  },
   toggleDarkMode: () =>
     set((s) => {
       const next = !s.darkMode;

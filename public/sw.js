@@ -1,4 +1,4 @@
-const CACHE_NAME = 'domino-read-shell-v4';
+const CACHE_NAME = 'domino-read-shell-v5';
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icon-v2.svg'];
 
 self.addEventListener('install', (event) => {
@@ -30,8 +30,9 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
-  // Only cache same-origin static assets & shell; never intercept BYOK AI calls
+  // Only cache same-origin static assets & shell; never intercept BYOK AI calls or /api/
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/')) return;
 
   // Network-first for HTML navigation & hashed JS/CSS chunks so updates never stall
   if (req.mode === 'navigate' || url.pathname.startsWith('/assets/')) {

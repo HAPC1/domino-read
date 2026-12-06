@@ -20,6 +20,7 @@ import {
   Layers,
   LayoutGrid,
   ListTree,
+  Lock,
   MessageSquarePlus,
   Pencil,
   PenTool,
@@ -136,6 +137,7 @@ export function CardsView() {
   const [canvasEdges, setCanvasEdges] = useState<CanvasEdgeRecord[]>([]);
   const [canvasStrokes, setCanvasStrokes] = useState<CanvasStrokeRecord[]>([]);
   const [canvasLens, setCanvasLens] = useState<CanvasLens>('collage');
+  const [canvasEditMode, setCanvasEditMode] = useState(false);
   const [filterBookId, setFilterBookId] = useState<string>('all');
   const [filterTag, setFilterTag] = useState<string>('all');
   const [puzzleLayout, setPuzzleLayout] = useState<'canvas' | 'latest' | 'chapter' | 'topic'>('canvas');
@@ -316,6 +318,7 @@ export function CardsView() {
         deletedAt: null,
       };
       handleUpsertCanvasNode(newNode);
+      setCanvasEditMode(true);
       playPuzzleDropThud(2);
       showToast(toastText);
       window.setTimeout(() => {
@@ -864,6 +867,7 @@ export function CardsView() {
           plans={dominoPlans}
           darkMode={darkMode}
           lens={canvasLens}
+          editMode={canvasEditMode}
           filterBookId={filterBookId}
           filterTag={filterTag}
           searchQuery={query}
@@ -1602,6 +1606,7 @@ export function CardsView() {
               type="button"
               onClick={() => {
                 setCanvasLens('collage');
+                setCanvasEditMode(true);
                 canvasRef.current?.createNoteAtCenter();
                 setActivePopover('none');
               }}
@@ -1614,6 +1619,7 @@ export function CardsView() {
               type="button"
               onClick={() => {
                 setCanvasLens('collage');
+                setCanvasEditMode(true);
                 setActivePopover('none');
                 stickerInputRef.current?.click();
               }}
@@ -1626,6 +1632,7 @@ export function CardsView() {
               type="button"
               onClick={() => {
                 setCanvasLens('collage');
+                setCanvasEditMode(true);
                 canvasRef.current?.createFrameAtCenter();
                 setActivePopover('none');
               }}
@@ -1638,6 +1645,7 @@ export function CardsView() {
               type="button"
               onClick={() => {
                 setCanvasLens('collage');
+                setCanvasEditMode(true);
                 canvasRef.current?.createQuoteAtCenter();
                 setActivePopover('none');
               }}
@@ -1941,6 +1949,7 @@ export function CardsView() {
                   onClick={() => {
                     playDominoClack(2);
                     setCanvasLens('annotate');
+                    setCanvasEditMode(true);
                     setActivePopover('none');
                   }}
                   className="px-2.5 py-1 rounded-full text-[11px] transition inline-flex items-center gap-1"
@@ -1978,6 +1987,44 @@ export function CardsView() {
                   )}
                 </button>
               </div>
+
+              {/* Edit Mode vs Browse Mode Toggle */}
+              <button
+                type="button"
+                onClick={() => {
+                  playDominoClack(1);
+                  setCanvasEditMode((prev) => {
+                    const next = !prev;
+                    if (!next && canvasLens === 'annotate') {
+                      setCanvasLens('collage');
+                    }
+                    return next;
+                  });
+                }}
+                className="h-8 px-2.5 rounded-full text-[11px] font-semibold whitespace-nowrap inline-flex items-center gap-1 transition active:scale-95 shrink-0"
+                style={
+                  canvasEditMode
+                    ? { backgroundColor: '#4f8c66', color: '#ffffff' }
+                    : { backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }
+                }
+                title={
+                  canvasEditMode
+                    ? '当前为编辑模式：可拖拽卡片、自由调整尺寸、固定卡片或连线；点击切回浏览模式'
+                    : '当前为浏览模式：防误触拖拽；点击进入画布编辑模式'
+                }
+              >
+                {canvasEditMode ? (
+                  <>
+                    <Pencil className="w-3 h-3" />
+                    <span>编辑中</span>
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-3 h-3" />
+                    <span>编辑</span>
+                  </>
+                )}
+              </button>
 
               {/* + Add Meta-Component Button */}
               <button

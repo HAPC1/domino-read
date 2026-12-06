@@ -1,3 +1,4 @@
+import { canUseAI, requestChatCompletion } from './ai';
 import { findRelatedCrossBookPuzzles } from './rag';
 import type {
   AIConfig,
@@ -451,8 +452,8 @@ export async function generateCanvasCollageSuggestions(input: {
     (n) => !n.deletedAt && n.type !== 'sticker' && n.type !== 'frame',
   );
 
-  // If no BYOK key or too few cards, return instant local BM25/clustering intelligence
-  if (!aiConfig.apiKey.trim() || contentNodes.length < 2) {
+  // If neither BYOK key nor logged-in public AI is available, or too few cards, return instant local clustering
+  if (!canUseAI(aiConfig) || contentNodes.length < 2) {
     return { usedAI: false, ...local };
   }
 
@@ -474,21 +475,10 @@ export async function generateCanvasCollageSuggestions(input: {
   });
 
   try {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 16000);
-    const endpoint = `${aiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`;
-
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${aiConfig.apiKey.trim()}`,
-      },
-      body: JSON.stringify({
-        model: aiConfig.model,
-        temperature: 0.4,
-        messages: [
+    const rawText =
+      (await requestChatCompletion(
+        aiConfig,
+        [
           {
             role: 'system',
             content:
@@ -499,17 +489,8 @@ export async function generateCanvasCollageSuggestions(input: {
             content: JSON.stringify(compactNodes),
           },
         ],
-      }),
-    });
-    window.clearTimeout(timer);
-
-    if (!res.ok) {
-      return { usedAI: false, ...local };
-    }
-    const data = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const rawText = data.choices?.[0]?.message?.content?.trim() || '';
+        16000,
+      )) ?? '';
     const jsonMatch = rawText.match(/\{[\s\S]*\}/);
     if (!jsonMatch) return { usedAI: false, ...local };
 

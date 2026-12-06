@@ -230,11 +230,11 @@ export function estimateNodeSize(node: CanvasNodeRecord): { w: number; h: number
     switch (node.type) {
       case 'frame':
         return {
-          w: Math.max(240, w) * s,
-          h: Math.max(180, node.height || 300) * s,
+          w: Math.max(180, w) * s,
+          h: Math.max(120, node.height || 300) * s,
         };
       case 'sticker':
-        baseH = Math.round(w * 0.85);
+        baseH = node.height && node.height > 40 ? node.height : Math.round(w * 0.85);
         break;
       case 'domino':
         baseH = Math.round(w * 1.24);

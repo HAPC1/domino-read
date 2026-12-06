@@ -37,7 +37,7 @@ export function decodeTextBuffer(buffer: ArrayBuffer): string {
   }
 }
 
-function splitTextToParagraphs(text: string): string[] {
+export function splitTextToParagraphs(text: string): string[] {
   return text
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
@@ -83,7 +83,7 @@ function chunkParagraphs(
   return chapters;
 }
 
-function splitTxtByHeadings(
+export function splitTxtByHeadings(
   paragraphs: string[],
   maxCharsPerSection = 8000,
 ): BookChapter[] {

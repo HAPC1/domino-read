@@ -56,8 +56,10 @@ import {
   requestChatCompletionStream,
   requestEmbeddings,
 } from '../../services/ai';
+import { cloud, rebuildChaptersFromText } from '../../services/cloudSync';
 import { indexBookInBackground, routeAndRetrieve } from '../../services/rag';
 import { playDominoClack, playPageTurnSound } from '../../services/sound';
+import { buildBookChunks } from '../../workers/ragWorker';
 import {
   type PageMode,
   type PaperTheme,
@@ -124,6 +126,48 @@ function getNowClock(): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
+function extractHighlightSegments(rawText: string): string[] {
+  const cleaned = rawText.replace(/\u00a0/g, ' ').trim();
+  if (!cleaned) return [];
+  if (!/[\r\n]/.test(cleaned)) return [cleaned];
+  return cleaned
+    .split(/\r?\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+}
+
+function findSegmentRangeInParagraph(
+  paragraph: string,
+  segment: string,
+  fromIndex: number,
+): { start: number; end: number } | null {
+  const exactIdx = paragraph.indexOf(segment, fromIndex);
+  if (exactIdx !== -1) {
+    return { start: exactIdx, end: exactIdx + segment.length };
+  }
+
+  // Fallback for iOS Safari / soft whitespace normalization (\s+ vs single spaces)
+  const trimmed = segment.trim();
+  if (trimmed.length < 2) return null;
+  const escapedParts = trimmed
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (escapedParts.length === 0) return null;
+  try {
+    const re = new RegExp(escapedParts.join('\\s*'));
+    const slice = paragraph.slice(fromIndex);
+    const match = re.exec(slice);
+    if (match && match[0].length >= 2) {
+      const start = fromIndex + match.index;
+      return { start, end: start + match[0].length };
+    }
+  } catch {
+    // ignore regex edge errors
+  }
+  return null;
+}
+
 function renderParagraphWithHighlights(
   paragraph: string,
   highlights: BookHighlightEntry[],
@@ -143,15 +187,20 @@ function renderParagraphWithHighlights(
     } | null = null;
 
     for (const h of highlights) {
-      if (!h.text || h.text.length < 2) continue;
-      const idx = paragraph.indexOf(h.text, cursor);
-      if (idx !== -1) {
-        if (
-          !bestMatch ||
-          idx < bestMatch.start ||
-          (idx === bestMatch.start && h.text.length > bestMatch.entry.text.length)
-        ) {
-          bestMatch = { start: idx, end: idx + h.text.length, entry: h };
+      if (!h.text || h.text.trim().length < 2) continue;
+      const segments = extractHighlightSegments(h.text);
+      for (const seg of segments) {
+        const range = findSegmentRangeInParagraph(paragraph, seg, cursor);
+        if (range) {
+          const matchLen = range.end - range.start;
+          if (
+            !bestMatch ||
+            range.start < bestMatch.start ||
+            (range.start === bestMatch.start &&
+              matchLen > bestMatch.end - bestMatch.start)
+          ) {
+            bestMatch = { start: range.start, end: range.end, entry: h };
+          }
         }
       }
     }
@@ -237,10 +286,12 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   const [pageIndex, setPageIndex] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
   const [pageWidth, setPageWidth] = useState(0);
+  const [pageHeight, setPageHeight] = useState(0);
   const [curlAnim, setCurlAnim] = useState<'next' | 'prev' | null>(null);
 
   // WeRead-style 2-level HUD & drawers
   const [showHud, setShowHud] = useState(false);
+  const [hydratingCloudText, setHydratingCloudText] = useState(false);
   const [showTypography, setShowTypography] = useState(false);
   const [showToc, setShowToc] = useState(false);
   const [tocTab, setTocTab] = useState<'chapters' | 'bookmarks' | 'highlights' | 'puzzles'>('chapters');
@@ -316,6 +367,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   } | null>(null);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const articleRef = useRef<HTMLElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -323,7 +375,12 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   const awardedWordsByChapterRef = useRef<Map<string, number>>(new Map());
   const pendingLastPageRef = useRef(false);
   const pendingRestorePageRef = useRef<number | null>(null);
+  const pendingRestoreParaRef = useRef<number | null>(null);
+  const hasRestoredInitialPosRef = useRef(false);
+  const visibleParaAnchorRef = useRef<number | null>(null);
   const hydratedBookIdRef = useRef<string | null>(null);
+  const loadedChatBookIdRef = useRef<string | null>(null);
+  const [fontsVersion, setFontsVersion] = useState(0);
   const scrollSaveTimerRef = useRef<number | null>(null);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -344,7 +401,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
 
   const loadBookAndTodayChat = useCallback(async () => {
     const requestedBookId = activeBookId;
-    const target = requestedBookId
+    let target = requestedBookId
       ? await db.books.get(requestedBookId)
       : await db.books.toCollection().first();
     if (target) {
@@ -352,10 +409,67 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       if (target.id !== requestedBookId) setActiveBookId(target.id);
       if (hydratedBookIdRef.current !== target.id) {
         hydratedBookIdRef.current = target.id;
-        if (typeof target.lastPageIndex === 'number' && target.lastPageIndex > 0) {
-          pendingRestorePageRef.current = target.lastPageIndex;
+        hasRestoredInitialPosRef.current = false;
+        visibleParaAnchorRef.current = null;
+        pendingRestorePageRef.current =
+          typeof target.lastPageIndex === 'number' && target.lastPageIndex >= 0
+            ? target.lastPageIndex
+            : 0;
+        pendingRestoreParaRef.current =
+          typeof target.lastParagraphIndex === 'number' && target.lastParagraphIndex >= 0
+            ? target.lastParagraphIndex
+            : null;
+      }
+
+      const needsChapters =
+        !Array.isArray(target.chapters) ||
+        target.chapters.length === 0 ||
+        target.chapters.every((c) => c.paragraphs.length === 0);
+      const localChunkCount = await db.bookChunks.where('bookId').equals(target.id).count();
+
+      if (cloud.loggedIn && (needsChapters || localChunkCount === 0)) {
+        if (target.contentKey) {
+          if (needsChapters) setHydratingCloudText(true);
+          try {
+            const text = await cloud.fetchBookText(target);
+            if (useAppStore.getState().activeBookId !== target.id) return;
+            if (text) {
+              if (needsChapters) {
+                const chapters = rebuildChaptersFromText(text);
+                const now = Date.now();
+                target = { ...target, chapters, ragStatus: 'pending', updatedAt: now };
+                await db.books.update(target.id, {
+                  chapters,
+                  ragStatus: 'pending',
+                  updatedAt: now,
+                });
+                setBook(target);
+              }
+              if (localChunkCount === 0 || needsChapters) {
+                const targetId = target.id;
+                const chunks = buildBookChunks(targetId, target.chapters);
+                await db.transaction('rw', db.bookChunks, async () => {
+                  await db.bookChunks.where('bookId').equals(targetId).delete();
+                  if (chunks.length > 0) {
+                    await db.bookChunks.bulkPut(chunks);
+                  }
+                });
+              }
+            } else {
+              showToast('这本书云端没有正文，请重新导入文件');
+            }
+          } catch {
+            if (needsChapters) {
+              showToast('云端正文拉取失败，请检查网络后重试');
+            }
+          } finally {
+            setHydratingCloudText(false);
+          }
+        } else if (needsChapters) {
+          showToast('这本书云端没有正文，请重新导入文件');
         }
       }
+
       const [hls, pzs] = await Promise.all([
         getHighlightsByBook(target.id),
         db.puzzles.where('bookId').equals(target.id).reverse().toArray(),
@@ -363,30 +477,42 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       if (useAppStore.getState().activeBookId !== target.id) return;
       setBookHighlights(hls);
       setBookPuzzles(pzs);
-      const todaySnap = await getOrCreateTodaySnapshot();
-      // Strictly isolate active AI conversation to the current book & unsealed turns
-      const activeBookTurns = todaySnap.aiChatSnapshot.filter(
-        (t) => t.bookId === target.id && !t.puzzleId,
-      );
-      setChatHistory(activeBookTurns);
-      setUnsavedTurns(activeBookTurns.length);
-      if (target.ragStatus !== 'ready' && target.ragStatus !== 'indexing') {
-        void indexBookInBackground(target, aiConfig).then(async () => {
-          if (useAppStore.getState().activeBookId !== target.id) return;
-          const updated = await db.books.get(target.id);
-          if (updated && useAppStore.getState().activeBookId === target.id) {
+
+      // Only hydrate chatHistory from IndexedDB when switching to a different book;
+      // never overwrite in-session / streaming AI messages on page turns or highlight saves.
+      if (loadedChatBookIdRef.current !== target.id) {
+        loadedChatBookIdRef.current = target.id;
+        const todaySnap = await getOrCreateTodaySnapshot();
+        if (useAppStore.getState().activeBookId !== target.id) return;
+        const activeBookTurns = todaySnap.aiChatSnapshot.filter(
+          (t) => t.bookId === target!.id && !t.puzzleId,
+        );
+        setChatHistory(activeBookTurns);
+        setUnsavedTurns(activeBookTurns.length);
+      }
+      if (
+        target.chapters.some((c) => c.paragraphs.length > 0) &&
+        target.ragStatus !== 'ready' &&
+        target.ragStatus !== 'indexing'
+      ) {
+        const currentTarget = target;
+        void indexBookInBackground(currentTarget, aiConfig).then(async () => {
+          if (useAppStore.getState().activeBookId !== currentTarget.id) return;
+          const updated = await db.books.get(currentTarget.id);
+          if (updated && useAppStore.getState().activeBookId === currentTarget.id) {
             setBook(updated);
           }
         });
       }
     } else {
+      loadedChatBookIdRef.current = null;
       setBook(null);
       setBookHighlights([]);
       setBookPuzzles([]);
       setChatHistory([]);
       setUnsavedTurns(0);
     }
-  }, [activeBookId, aiConfig, setActiveBookId]);
+  }, [activeBookId, aiConfig, setActiveBookId, showToast]);
 
   useEffect(() => {
     void loadBookAndTodayChat();
@@ -475,8 +601,24 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   }, [pendingReaderJump, book, setPendingReaderJump, showToast]);
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    chatEndRef.current?.scrollIntoView({
+      behavior: streamingContent ? 'auto' : 'smooth',
+    });
   }, [chatHistory, streamingContent]);
+
+  // Re-measure pagination once web fonts finish loading (prevents resume-page drift)
+  useEffect(() => {
+    let active = true;
+    const fonts = (document as Document & { fonts?: { ready: Promise<unknown> } }).fonts;
+    if (fonts?.ready) {
+      void fonts.ready.then(() => {
+        if (active) setFontsVersion((v) => v + 1);
+      });
+    }
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -494,11 +636,12 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   const currentChapter = book?.chapters[chapterIndex];
 
   const chapterHighlights = useMemo(() => {
-    if (!currentChapter) return [];
+    if (!currentChapter || !book) return [];
+    const chapterIds = new Set(book.chapters.map((c) => c.id));
     return bookHighlights.filter(
-      (h) => !h.chapterId || h.chapterId === currentChapter.id,
+      (h) => !h.chapterId || h.chapterId === currentChapter.id || !chapterIds.has(h.chapterId),
     );
-  }, [bookHighlights, currentChapter]);
+  }, [book, bookHighlights, currentChapter]);
 
   // Per-chapter marker counts for the 3-in-1 TOC drawer
   const chapterMarkerCounts = useMemo(() => {
@@ -549,31 +692,100 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     return hits;
   }, [book, bookSearchQuery]);
 
-  // Measure paginated viewport width via ResizeObserver
+  // Sync iOS/iPadOS Safari selection handle drags into selectedQuote reliably
+  useEffect(() => {
+    let timer: number | null = null;
+    const onSelectionChange = () => {
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+        const anchorNode = sel.anchorNode;
+        if (!anchorNode || !articleRef.current?.contains(anchorNode)) return;
+        const txt = sel.toString().replace(/\u00a0/g, ' ').trim();
+        if (txt.length >= 2) {
+          setSelectedQuote(txt);
+          setInspectedHighlight(null);
+          setInspectedBubble(null);
+          setShowHud(false);
+          setShowTypography(false);
+          const rect = sel.getRangeAt(0).getBoundingClientRect();
+          const midX = rect.left + rect.width / 2;
+          setSelectionSide(midX < window.innerWidth / 2 ? 'left' : 'right');
+        }
+      }, 90);
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => {
+      if (timer) window.clearTimeout(timer);
+      document.removeEventListener('selectionchange', onSelectionChange);
+    };
+  }, []);
+
+  // Measure paginated viewport width & height via ResizeObserver
   useEffect(() => {
     const el = viewportRef.current;
     if (!el || pageMode === 'scroll') return;
 
-    const updateWidth = () => {
+    const updateSize = () => {
       const w = el.clientWidth;
+      const h = el.clientHeight;
       if (w > 0) setPageWidth(w);
+      if (h > 0) setPageHeight(h);
     };
-    updateWidth();
+    updateSize();
 
     if (typeof ResizeObserver !== 'undefined') {
-      const ro = new ResizeObserver(updateWidth);
+      const ro = new ResizeObserver(updateSize);
       ro.observe(el);
       return () => ro.disconnect();
     }
-    window.addEventListener('resize', updateWidth);
-    return () => window.removeEventListener('resize', updateWidth);
+    window.addEventListener('resize', updateSize);
+    return () => window.removeEventListener('resize', updateSize);
   }, [pageMode, isSpreadActive, book?.id]);
+
+  const findFirstVisibleParagraphIndex = useCallback(
+    (currentPageIdx: number, step: number): number | null => {
+      if (!currentChapter || currentChapter.paragraphs.length === 0) return null;
+      if (pageMode === 'scroll') {
+        const container = scrollContainerRef.current;
+        if (!container) return null;
+        const cRect = container.getBoundingClientRect();
+        for (let i = 0; i < currentChapter.paragraphs.length; i++) {
+          const el = document.getElementById(`para-${i}`);
+          if (!el) continue;
+          const r = el.getBoundingClientRect();
+          if (r.bottom > cRect.top + 8) return i;
+        }
+        return 0;
+      }
+      const track = trackRef.current;
+      if (!track || step <= 0) return null;
+      const trackRect = track.getBoundingClientRect();
+      const pageStartOffset = currentPageIdx * step - 8;
+      for (let i = 0; i < currentChapter.paragraphs.length; i++) {
+        const el = document.getElementById(`para-${i}`);
+        if (!el) continue;
+        const r = el.getBoundingClientRect();
+        // trackRef itself carries translate3d(-pageIndex * step), so r.left - trackRect.left
+        // is already the exact offset from the start of the multi-column track.
+        const offsetFromTrackStart = r.left - trackRect.left;
+        if (offsetFromTrackStart >= pageStartOffset) {
+          return i;
+        }
+      }
+      return 0;
+    },
+    [currentChapter, pageMode],
+  );
 
   // Recompute totalPages whenever content or typography changes
   useEffect(() => {
     if (pageMode === 'scroll' || !trackRef.current || pageWidth <= 0) {
-      setTotalPages(1);
-      setPageIndex(0);
+      if (pageMode === 'scroll') {
+        setTotalPages(1);
+        setPageIndex(0);
+      }
       return;
     }
     const raf = window.requestAnimationFrame(() => {
@@ -585,21 +797,54 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         Math.round((track.scrollWidth + columnGap) / step),
       );
       setTotalPages(computed);
+
+      const resolveParaPage = (paraIdx: number): number | null => {
+        const el = document.getElementById(`para-${paraIdx}`);
+        if (!el) return null;
+        const trackRect = track.getBoundingClientRect();
+        const elRect = el.getBoundingClientRect();
+        const offsetFromTrackStart = elRect.left - trackRect.left;
+        return Math.max(
+          0,
+          Math.min(computed - 1, Math.floor(Math.max(0, offsetFromTrackStart) / step)),
+        );
+      };
+
       if (pendingLastPageRef.current) {
         pendingLastPageRef.current = false;
+        hasRestoredInitialPosRef.current = true;
         setPageIndex(computed - 1);
-      } else if (pendingRestorePageRef.current !== null) {
-        const restoreIdx = Math.max(0, Math.min(computed - 1, pendingRestorePageRef.current));
+      } else if (!hasRestoredInitialPosRef.current) {
+        const paraPage =
+          pendingRestoreParaRef.current !== null && pendingRestoreParaRef.current > 0
+            ? resolveParaPage(pendingRestoreParaRef.current)
+            : null;
+        const fallbackPage = pendingRestorePageRef.current ?? 0;
+        const restoreIdx =
+          paraPage !== null
+            ? paraPage
+            : Math.max(0, Math.min(computed - 1, fallbackPage));
+        hasRestoredInitialPosRef.current = true;
         pendingRestorePageRef.current = null;
+        pendingRestoreParaRef.current = null;
         setPageIndex(restoreIdx);
+      } else if (visibleParaAnchorRef.current !== null && visibleParaAnchorRef.current > 0) {
+        const anchoredPage = resolveParaPage(visibleParaAnchorRef.current);
+        if (anchoredPage !== null) {
+          setPageIndex(anchoredPage);
+        } else {
+          setPageIndex((prev) => Math.min(prev, computed - 1));
+        }
       } else {
         setPageIndex((prev) => Math.min(prev, computed - 1));
       }
     });
     return () => window.cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     pageMode,
     pageWidth,
+    pageHeight,
     columnGap,
     isSpreadActive,
     currentChapter?.id,
@@ -610,27 +855,60 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     pageMarginX,
     chapterHighlights.length,
     showParaBubbles,
+    fontsVersion,
   ]);
 
-  // Persist exact paginated pageIndex to IndexedDB whenever user turns pages
+  // Persist exact paginated pageIndex + paragraph anchor to IndexedDB whenever user turns pages
   useEffect(() => {
-    if (!book || pageMode === 'scroll') return;
+    if (!book || pageMode === 'scroll' || !hasRestoredInitialPosRef.current || pageWidth <= 0) {
+      return;
+    }
+    const step = pageWidth + columnGap;
+    const raf = window.requestAnimationFrame(() => {
+      const visPara = findFirstVisibleParagraphIndex(pageIndex, step);
+      if (visPara !== null) {
+        visibleParaAnchorRef.current = visPara;
+      }
+    });
     const timer = window.setTimeout(() => {
+      const visPara =
+        findFirstVisibleParagraphIndex(pageIndex, step) ??
+        visibleParaAnchorRef.current ??
+        0;
+      visibleParaAnchorRef.current = visPara;
       void db.books.update(book.id, {
         lastPageIndex: pageIndex,
+        lastParagraphIndex: visPara,
         lastReadAt: Date.now(),
       });
-    }, 220);
-    return () => window.clearTimeout(timer);
-  }, [book?.id, pageIndex, pageMode]);
+    }, 60);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [book?.id, pageIndex, pageMode, pageWidth, columnGap, findFirstVisibleParagraphIndex]);
 
-  // Restore scrollTop in scroll mode on book/chapter open
+  // Restore scrollTop (or paragraph anchor) in scroll mode on book/chapter open
   useEffect(() => {
     if (pageMode !== 'scroll' || !book || !scrollContainerRef.current) return;
-    if (typeof book.lastScrollTop === 'number' && book.lastScrollTop > 0) {
-      scrollContainerRef.current.scrollTop = book.lastScrollTop;
-    }
-  }, [pageMode, book?.id]);
+    const raf = window.requestAnimationFrame(() => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      if (typeof book.lastScrollTop === 'number' && book.lastScrollTop > 0) {
+        container.scrollTop = book.lastScrollTop;
+        hasRestoredInitialPosRef.current = true;
+      } else if (typeof book.lastParagraphIndex === 'number' && book.lastParagraphIndex > 0) {
+        const el = document.getElementById(`para-${book.lastParagraphIndex}`);
+        if (el) {
+          el.scrollIntoView({ behavior: 'auto', block: 'start' });
+        }
+        hasRestoredInitialPosRef.current = true;
+      } else {
+        hasRestoredInitialPosRef.current = true;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [pageMode, book?.id, currentChapter?.id]);
 
   // Jump to paragraph only when the target chapter is actually mounted & layout is ready
   useEffect(() => {
@@ -654,10 +932,10 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         );
         const trackRect = trackRef.current.getBoundingClientRect();
         const elRect = el.getBoundingClientRect();
-        const offsetFromTrackStart = elRect.left - trackRect.left + pageIndex * step;
+        const offsetFromTrackStart = elRect.left - trackRect.left;
         const targetPage = Math.max(
           0,
-          Math.min(computedTotal - 1, Math.floor(offsetFromTrackStart / step)),
+          Math.min(computedTotal - 1, Math.floor(Math.max(0, offsetFromTrackStart) / step)),
         );
         setPageIndex(targetPage);
         el.classList.remove('reader-jump-flash');
@@ -725,6 +1003,30 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     );
   }
 
+  if (book.chapters.length === 0 || book.chapters.every((c) => c.paragraphs.length === 0)) {
+    return (
+      <div className="w-full h-dvh flex flex-col items-center justify-center p-8 text-center space-y-4">
+        <p className="text-sm font-medium">
+          {hydratingCloudText ? '正在从云端拉取正文...' : '这本书当前设备暂无正文'}
+        </p>
+        {!hydratingCloudText && (
+          <p className="text-xs max-w-sm" style={{ color: 'var(--text-muted)' }}>
+            {book.contentKey
+              ? '请检查网络连接后重试，或重新导入原电子书文件。'
+              : '该书仅同步了元数据（如超过 15MB 或未上传正文），请在本机重新导入原文件。'}
+          </p>
+        )}
+        <button
+          type="button"
+          onClick={() => setTab('bookshelf')}
+          className="btn-primary px-5 py-2.5 rounded-full text-xs font-medium"
+        >
+          返回 3D 书廊
+        </button>
+      </div>
+    );
+  }
+
   const effectivePaperClass =
     paperTheme === 'auto'
       ? darkMode
@@ -736,7 +1038,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     ((chapterIndex + 1) / Math.max(1, book.chapters.length)) * 100,
   );
 
-  async function navigateChapter(nextIdx: number) {
+  async function navigateChapter(nextIdx: number, opts?: { targetPageIndex?: number }) {
     if (!book) return;
     if (scrollSaveTimerRef.current) {
       window.clearTimeout(scrollSaveTimerRef.current);
@@ -756,20 +1058,45 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       awardedWordsByChapterRef.current.delete(prevChapter.id);
     }
     const bounded = Math.max(0, Math.min(book.chapters.length - 1, nextIdx));
+    const targetPage = typeof opts?.targetPageIndex === 'number' ? Math.max(0, opts.targetPageIndex) : 0;
+    const now = Date.now();
     await db.books.update(book.id, {
       lastChapterIndex: bounded,
-      lastPageIndex: 0,
+      lastPageIndex: targetPage,
+      lastParagraphIndex: 0,
       lastScrollTop: 0,
-      lastReadAt: Date.now(),
+      lastReadAt: now,
       readChunkIds: nextChunks,
-      updatedAt: Date.now(),
+      updatedAt: now,
     });
+    visibleParaAnchorRef.current = null;
+    pendingRestoreParaRef.current = null;
+    if (typeof opts?.targetPageIndex === 'number') {
+      pendingRestorePageRef.current = targetPage;
+      hasRestoredInitialPosRef.current = false;
+    } else {
+      pendingRestorePageRef.current = null;
+      hasRestoredInitialPosRef.current = true;
+    }
+    setBook((prev) =>
+      prev && prev.id === book.id
+        ? {
+            ...prev,
+            lastChapterIndex: bounded,
+            lastPageIndex: targetPage,
+            lastParagraphIndex: 0,
+            lastScrollTop: 0,
+            lastReadAt: now,
+            readChunkIds: nextChunks,
+            updatedAt: now,
+          }
+        : prev,
+    );
     setSelectedQuote('');
     setInspectedHighlight(null);
     setInspectedBubble(null);
     setShowToc(false);
-    setPageIndex(0);
-    await loadBookAndTodayChat();
+    setPageIndex(targetPage);
   }
 
   function triggerCurlAnimation(dir: 'next' | 'prev') {
@@ -1006,13 +1333,15 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   async function handleSaveHighlight(colorOverride?: HighlightColor, noteText?: string) {
     if (!selectedQuote || !book || !currentChapter) return;
     const chosenColor = colorOverride ?? highlightColor;
+    const cleanQuote = selectedQuote.replace(/\u00a0/g, ' ').trim();
+    if (cleanQuote.length < 2) return;
     await appendHighlight({
       id: createId('hl'),
       bookId: book.id,
       bookTitle: book.title,
       chapterId: currentChapter.id,
       color: chosenColor,
-      text: selectedQuote,
+      text: cleanQuote,
       note: noteText?.trim() || undefined,
       createdAt: Date.now(),
     });
@@ -1021,14 +1350,15 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     setNoteDraft('');
     window.getSelection()?.removeAllRanges();
     playDominoClack(1);
-    await loadBookAndTodayChat();
+    setBookHighlights(await getHighlightsByBook(book.id));
     showToast(noteText?.trim() ? '已保存划线与想法' : '已高亮并收入今日思考');
   }
 
   async function handleDeleteHighlight(entry: BookHighlightEntry) {
+    if (!book) return;
     await removeHighlightFromSnapshot(entry.snapshotId, entry.id);
     setInspectedHighlight(null);
-    await loadBookAndTodayChat();
+    setBookHighlights(await getHighlightsByBook(book.id));
     showToast('已移除该条高亮');
   }
 
@@ -1163,7 +1493,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 : '这段内容的核心张力在于“被动接收”与“主动重构”。',
               retrieval.puzzleHits[0]
                 ? `关联到你过去的思考「${retrieval.puzzleHits[0].topicTitle}」（${retrieval.puzzleHits[0].dateKey}）。`
-                : '对话结束后可点击右上角「存为拼图」沉淀到本书知识拼图墙，或在设置填入 API Key 接入真实大模型。',
+                : '对话结束后可点击右上角「存为拼图」沉淀到本书知识拼图墙；登录后可使用公共测试 AI，或在设置里填自己的 Key。',
             ].join('\n\n');
 
       const assistantTurn: ChatTurnSnapshot = {
@@ -1331,8 +1661,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     setShowToc(false);
     setShowHud(false);
     if (bm.chapterIndex !== chapterIndex) {
-      pendingRestorePageRef.current = bm.pageIndex;
-      await navigateChapter(bm.chapterIndex);
+      await navigateChapter(bm.chapterIndex, { targetPageIndex: bm.pageIndex });
     } else {
       setPageIndex(Math.max(0, Math.min(totalPages - 1, bm.pageIndex)));
     }
@@ -1522,7 +1851,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
 
   return (
     <div
-      className={`relative w-full h-dvh overflow-hidden flex flex-col select-text transition-colors duration-250 ${effectivePaperClass}`}
+      className={`fixed inset-0 overflow-hidden flex flex-col select-text transition-colors duration-250 ${effectivePaperClass}`}
       style={{
         backgroundColor: 'var(--paper-bg)',
         color: 'var(--paper-fg)',
@@ -1546,17 +1875,19 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         }}
         onSaveHighlight={async (sentence, colorKey) => {
           if (!currentChapter) return;
+          const cleanSentence = sentence.replace(/\u00a0/g, ' ').trim();
+          if (cleanSentence.length < 2) return;
           await appendHighlight({
             id: createId('hl'),
             bookId: book.id,
             bookTitle: book.title,
             chapterId: currentChapter.id,
             color: colorKey,
-            text: sentence,
+            text: cleanSentence,
             createdAt: Date.now(),
           });
           playDominoClack(3);
-          await loadBookAndTodayChat();
+          setBookHighlights(await getHighlightsByBook(book.id));
           showToast('已将识别句段存为高亮');
         }}
       />
@@ -1630,6 +1961,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
 
       {/* Main Full-Screen Reading Surface (2-Page Spread on Tablet Landscape / 1-Page on Phone) */}
       <article
+        ref={articleRef}
         onClick={handleArticleClick}
         onMouseUp={handleSelection}
         onTouchStart={handleTouchStart}
@@ -1671,8 +2003,11 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 window.clearTimeout(scrollSaveTimerRef.current);
               }
               scrollSaveTimerRef.current = window.setTimeout(() => {
+                const visPara = findFirstVisibleParagraphIndex(0, 0) ?? 0;
+                visibleParaAnchorRef.current = visPara;
                 void db.books.update(book.id, {
                   lastScrollTop: Math.round(top),
+                  lastParagraphIndex: visPara,
                   lastReadAt: Date.now(),
                 });
               }, 350);
@@ -1719,7 +2054,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                           e.stopPropagation();
                           setInspectedBubble({ notes: paraNotes, puzzles: paraPuzzles });
                         }}
-                        className="inline-flex items-center gap-0.5 ml-1.5 px-1.5 py-0.5 rounded-full align-middle text-[10px] font-mono transition hover:opacity-80"
+                        className="inline-flex items-center gap-0.5 ml-1.5 px-1.5 py-0.5 rounded-full align-middle text-[10px] font-mono select-none transition hover:opacity-80"
                         style={{
                           textIndent: 0,
                           backgroundColor: 'var(--tint-matcha-soft)',
@@ -1808,7 +2143,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                           e.stopPropagation();
                           setInspectedBubble({ notes: paraNotes, puzzles: paraPuzzles });
                         }}
-                        className="inline-flex items-center gap-0.5 ml-1.5 px-1.5 py-0.5 rounded-full align-middle text-[10px] font-mono transition hover:opacity-80"
+                        className="inline-flex items-center gap-0.5 ml-1.5 px-1.5 py-0.5 rounded-full align-middle text-[10px] font-mono select-none transition hover:opacity-80"
                         style={{
                           textIndent: 0,
                           backgroundColor: 'var(--tint-matcha-soft)',
@@ -2803,9 +3138,23 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
               </div>
             ))}
 
+            {sending && !streamingContent && (
+              <div
+                className="max-w-[90%] rounded-[18px] px-3.5 py-2.5 leading-relaxed inline-flex items-center gap-2"
+                style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}
+              >
+                <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ backgroundColor: 'var(--accent)' }} />
+                <span>正在检索原文与思考中…</span>
+              </div>
+            )}
+
             {streamingContent && (
-              <div className="max-w-[90%] rounded-[18px] px-3.5 py-2.5 leading-relaxed whitespace-pre-wrap" style={{ backgroundColor: 'var(--surface-2)' }}>
+              <div
+                className="max-w-[90%] rounded-[18px] px-3.5 py-2.5 leading-relaxed whitespace-pre-wrap"
+                style={{ backgroundColor: 'var(--surface-2)' }}
+              >
                 {streamingContent}
+                <span className="inline-block w-1.5 h-3.5 ml-0.5 align-middle animate-pulse" style={{ backgroundColor: 'var(--accent)' }} />
               </div>
             )}
             <div ref={chatEndRef} />
