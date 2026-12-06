@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { ArrowRight, BookMarked, Library } from 'lucide-react';
+import { ArrowRight, BookMarked, CheckCircle2, Cloud, Library } from 'lucide-react';
+import { CloudLoginModal } from './components/CloudLoginModal';
 import { DynamicIslandDock } from './components/DynamicIslandDock';
 import { ensureSeedData, getOrCreateTodaySnapshot } from './db/repository';
 import {
@@ -40,6 +41,9 @@ export default function App() {
     aiConfig,
     immersiveReader,
     toastMessage,
+    cloudLoggedIn,
+    cloudMeta,
+    cloudHasConflict,
   } = useAppStore();
   const isImmersive = tab === 'reader' && immersiveReader;
   const isFullViewportSpace =
@@ -48,6 +52,7 @@ export default function App() {
   const [ready, setReady] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
   const [showGateway, setShowGateway] = useState(true);
+  const [showCloudModal, setShowCloudModal] = useState(false);
   const [threePreloaded, setThreePreloaded] = useState(false);
   const bgSyncRunningRef = useRef(false);
 
@@ -340,7 +345,68 @@ export default function App() {
               </button>
             </motion.div>
           </div>
+
+          {/* Direct Cloud Sync Entry on Gateway */}
+          <motion.div
+            initial={{ y: 12, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            transition={{ type: 'spring', stiffness: 360, damping: 28, delay: 0.22 }}
+            className="flex flex-wrap items-center justify-center gap-3 pt-1"
+          >
+            <button
+              type="button"
+              onClick={() => setShowCloudModal(true)}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-medium transition-all hover:opacity-90 active:scale-[0.98]"
+              style={{
+                backgroundColor: 'var(--surface)',
+                border: '1px solid var(--line-subtle)',
+                color: cloudLoggedIn ? 'var(--tint-matcha-ink)' : 'var(--text)',
+                boxShadow: '0 6px 20px -10px rgba(24, 24, 27, 0.16)',
+              }}
+            >
+              {cloudLoggedIn ? (
+                <CheckCircle2 className="w-3.5 h-3.5" />
+              ) : (
+                <Cloud className="w-3.5 h-3.5" style={{ color: 'var(--tint-sky-ink)' }} />
+              )}
+              <span>
+                {cloudLoggedIn
+                  ? `云存档已连接${cloudMeta ? ` · rev ${cloudMeta.cloud_rev}` : ''}`
+                  : '云存档登录 · 多设备同步'}
+              </span>
+              {cloudHasConflict && (
+                <span
+                  className="w-2 h-2 rounded-full"
+                  style={{ backgroundColor: 'var(--tint-coral)' }}
+                  title="云端与本地版本不一致"
+                />
+              )}
+            </button>
+          </motion.div>
         </div>
+
+        <CloudLoginModal
+          open={showCloudModal}
+          onClose={() => setShowCloudModal(false)}
+          onGoToSettings={() => {
+            setTab('settings');
+            setShowGateway(false);
+          }}
+        />
+
+        {toastMessage && (
+          <div
+            className="fixed top-6 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-full text-xs font-medium backdrop-blur-xl"
+            style={{
+              marginTop: 'var(--safe-top)',
+              backgroundColor: 'color-mix(in srgb, var(--text) 92%, transparent)',
+              color: 'var(--surface)',
+              boxShadow: '0 8px 24px -6px rgba(24, 24, 27, 0.25)',
+            }}
+          >
+            {toastMessage}
+          </div>
+        )}
       </div>
     );
   }
