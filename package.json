@@ -6,28 +6,37 @@
   "scripts": {
     "dev": "vite --host",
     "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host"
   },
   "dependencies": {
+    "@tanstack/react-virtual": "^3.14.32",
     "@types/three": "^0.187.0",
     "dexie": "^4.0.11",
+    "diff-match-patch": "^1.0.5",
     "jszip": "^3.10.1",
     "lucide-react": "^0.475.0",
+    "minisearch": "^7.2.0",
     "motion": "^14.14.0",
+    "p-retry": "^9.0.0",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "three": "^0.187.0",
+    "zod": "^4.6.7",
     "zustand": "^5.0.3"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.9",
+    "@types/diff-match-patch": "^1.0.36",
     "@types/react": "^19.0.6",
     "@types/react-dom": "^19.0.4",
     "@vitejs/plugin-react": "^4.3.4",
+    "fake-indexeddb": "^6.2.9",
     "tailwindcss": "^4.0.9",
     "typescript": "^5.7.3",
-    "vite": "^6.1.1"
+    "vite": "^6.1.1",
+    "vite-plugin-pwa": "^2.0.0"
   }
 }

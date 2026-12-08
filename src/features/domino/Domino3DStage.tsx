@@ -4,6 +4,7 @@ import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeom
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { playDominoClack, playDominoToppleHit } from '../../services/sound';
 import type { DominoTile, ReadingPlan } from '../../types/domino';
+import { drawMysticGlyphCanvas, pickMysticGlyph } from '../../utils/mysticGlyphs';
 
 interface Domino3DStageProps {
   plan: ReadingPlan;
@@ -17,18 +18,181 @@ interface Domino3DStageProps {
   onHoverInfoChange?: (info: string | null) => void;
   onSelectTile: (tile: DominoTile) => void;
   onToppleComplete?: () => void;
+  onWebGLUnavailable?: () => void;
 }
 
-// Teenage Engineering × Nordic Ceramic tactile matte palette (calibrated studio contrast)
+// Aesop Nordic Terracotta, Eucalyptus Ceramic, Walnut & Matte Stoneware Palette
 const CERAMIC_PALETTE = [
-  { body: '#e5efe8', accent: '#4f8c66', ink: '#16281d', backBg: '#e4eee7' }, // Sage Ceramic
-  { body: '#e2ecf5', accent: '#4d82b0', ink: '#162838', backBg: '#e3edf6' }, // Mist Sky
-  { body: '#f5eedc', accent: '#c09032', ink: '#35280d', backBg: '#f6efde' }, // Warm Ochre
-  { body: '#ebe6f5', accent: '#826fb0', ink: '#261e3c', backBg: '#ece8f5' }, // Soft Lilac
-  { body: '#f5e4de', accent: '#d86138', ink: '#3c1b11', backBg: '#f5e7e3' }, // TE Terracotta
+  {
+    body: '#9c5c47',
+    faceLight: '#f6f0e7',
+    faceDark: '#2b241f',
+    accent: '#914d38',
+    ink: '#241b16',
+    backBg: '#efe6db',
+  }, // Warm Terracotta Clay
+  {
+    body: '#394f42',
+    faceLight: '#f4f2ec',
+    faceDark: '#212924',
+    accent: '#2e4538',
+    ink: '#1d2620',
+    backBg: '#eaece7',
+  }, // Deep Eucalyptus Stoneware
+  {
+    body: '#886243',
+    faceLight: '#f6f1e7',
+    faceDark: '#2a221c',
+    accent: '#785233',
+    ink: '#281f16',
+    backBg: '#efe7db',
+  }, // Smoked Walnut Ochre
+  {
+    body: '#334254',
+    faceLight: '#f3f2ee',
+    faceDark: '#1f242c',
+    accent: '#283647',
+    ink: '#1b232d',
+    backBg: '#e8ebee',
+  }, // Nordic Slate Indigo
+  {
+    body: '#d8cfc0',
+    faceLight: '#faf7f1',
+    faceDark: '#282521',
+    accent: '#302c28',
+    ink: '#1d1a17',
+    backBg: '#f1ece2',
+  }, // Raw Bone Porcelain
 ];
 
-const TE_SIGNAL_ORANGE = '#e85d2a';
+const TERRACOTTA_SEAL = '#a5523b';
+const SERIF_FONT =
+  '"Iowan Old Style", "Palatino Linotype", "Songti SC", "Noto Serif SC", "STSong", Georgia, serif';
+const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, Monaco, monospace';
+
+/** Procedural fine speckled stoneware / travertine ceramic bump map */
+function createStonewareBumpTexture(): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, size, size);
+
+  let seed = 88421;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0xffffffff;
+  };
+
+  for (let i = 0; i < 3600; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const r = 0.6 + rand() * 1.6;
+    const v = Math.round(92 + rand() * 76);
+    ctx.fillStyle = `rgba(${v}, ${v}, ${v}, 0.28)`;
+    ctx.fillRect(x, y, r, r);
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(2, 2);
+  return tex;
+}
+
+/** Procedural hand-oiled Scandinavian walnut wood grain texture for the plinth tray */
+function createWalnutWoodTextures(darkMode: boolean): {
+  map: THREE.CanvasTexture;
+  bumpMap: THREE.CanvasTexture;
+} {
+  const w = 512;
+  const h = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d')!;
+
+  const bCanvas = document.createElement('canvas');
+  bCanvas.width = w;
+  bCanvas.height = h;
+  const bCtx = bCanvas.getContext('2d')!;
+
+  ctx.fillStyle = darkMode ? '#2b221b' : '#6b513b';
+  ctx.fillRect(0, 0, w, h);
+  bCtx.fillStyle = '#808080';
+  bCtx.fillRect(0, 0, w, h);
+
+  let seed = 42197;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0xffffffff;
+  };
+
+  // Organic horizontal walnut wood fibers
+  for (let y = 0; y < h; y += 2) {
+    const wave = Math.sin(y * 0.085) * 0.5 + 0.5;
+    const darkStreak = rand() > 0.64;
+    ctx.fillStyle = darkStreak
+      ? `rgba(24, 15, 9, ${darkMode ? 0.24 : 0.17})`
+      : `rgba(176, 138, 102, ${(darkMode ? 0.05 : 0.13) * wave})`;
+    ctx.fillRect(0, y, w, 1.8);
+
+    const bv = darkStreak ? 102 : 146;
+    bCtx.fillStyle = `rgba(${bv}, ${bv}, ${bv}, 0.35)`;
+    bCtx.fillRect(0, y, w, 1.5);
+  }
+
+  // Subtle cathedral grain arcs
+  for (let i = 0; i < 18; i++) {
+    const cx = rand() * w;
+    const cy = rand() * h;
+    const rx = 80 + rand() * 160;
+    const ry = 8 + rand() * 20;
+    ctx.strokeStyle = `rgba(28, 18, 11, ${darkMode ? 0.16 : 0.12})`;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  const map = new THREE.CanvasTexture(canvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = THREE.RepeatWrapping;
+  map.wrapT = THREE.RepeatWrapping;
+  map.repeat.set(2, 2);
+
+  const bumpMap = new THREE.CanvasTexture(bCanvas);
+  bumpMap.wrapS = THREE.RepeatWrapping;
+  bumpMap.wrapT = THREE.RepeatWrapping;
+  bumpMap.repeat.set(2, 2);
+
+  return { map, bumpMap };
+}
+
+/** Paint delicate stoneware & cotton-paper grain onto tile faces */
+function paintCeramicFaceGrain(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  seedInit: number,
+  darkMode: boolean,
+) {
+  let seed = seedInit || 77;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0xffffffff;
+  };
+  for (let i = 0; i < 520; i++) {
+    const x = rand() * w;
+    const y = rand() * h;
+    ctx.fillStyle = darkMode
+      ? `rgba(246, 238, 224, ${0.02 + rand() * 0.03})`
+      : `rgba(68, 52, 38, ${0.025 + rand() * 0.035})`;
+    ctx.fillRect(x, y, 1.6, 1.6);
+  }
+}
 
 function drawPlinthBadge(
   totalTiles: number,
@@ -43,24 +207,25 @@ function drawPlinthBadge(
   const ctx = canvas.getContext('2d')!;
   ctx.clearRect(0, 0, w, h);
 
-  // Small Teenage Engineering signal-orange hardware square
-  ctx.fillStyle = TE_SIGNAL_ORANGE;
-  ctx.fillRect(14, 30, 18, 18);
+  const ink = darkMode ? 'rgba(236, 224, 204, 0.62)' : 'rgba(248, 240, 226, 0.78)';
+  const accent = darkMode ? '#d5b98f' : '#ecd9b8';
 
-  // Swiss industrial serial imprint
-  ctx.fillStyle = darkMode ? 'rgba(244,244,245,0.48)' : 'rgba(24,24,27,0.46)';
-  ctx.font = '700 26px ui-monospace, SFMono-Regular, Menlo, monospace';
+  // Carved bold minimalist monolith sigil on walnut rim
+  drawMysticGlyphCanvas(ctx, 'monolith', 34, 46, 36, accent, ink);
+
+  // Quiet Nordic editorial counter
+  ctx.fillStyle = ink;
+  ctx.font = `500 24px ${SERIF_FONT}`;
   ctx.fillText(
-    `DR-${String(totalTiles).padStart(2, '0')}  //  ${String(litCount).padStart(2, '0')} LIT`,
-    48,
-    48,
+    `${String(litCount).padStart(2, '0')} / ${String(totalTiles).padStart(2, '0')}`,
+    68,
+    54,
   );
 
-  // Micro calibration ticks on the right
-  ctx.fillStyle = darkMode ? 'rgba(244,244,245,0.22)' : 'rgba(24,24,27,0.22)';
-  for (let i = 0; i < 8; i++) {
-    ctx.fillRect(360 + i * 16, 32, 3, i % 4 === 0 ? 18 : 10);
-  }
+  // Small celestial separator & quiet label
+  ctx.fillStyle = accent;
+  ctx.font = `500 18px ${MONO_FONT}`;
+  ctx.fillText('✦  LIT', 176, 53);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -87,174 +252,173 @@ function drawLaserEtchedFront(
   const isLocked = tile.status === 'locked';
   const palette = CERAMIC_PALETTE[tile.tileIndex % CERAMIC_PALETTE.length];
 
-  // Crisp tonal separation between locked stone keycaps and elevated porcelain lit tiles
+  // Warm stoneware & unbleached cotton porcelain face contrast
   ctx.fillStyle = isLit
     ? darkMode
-      ? '#2b2d33'
-      : '#fdfcf9'
+      ? palette.faceDark
+      : palette.faceLight
     : isRest
       ? darkMode
-        ? '#1f2b36'
-        : '#dfe9f3'
+        ? '#1e242a'
+        : '#e6e8e4'
       : isDraft
         ? darkMode
-          ? '#2a2b30'
-          : '#ffffff'
+          ? '#2b2520'
+          : '#fbf8f2'
         : darkMode
-          ? '#232429'
-          : '#dad7cf';
+          ? '#211e1b'
+          : '#ded8cd';
   ctx.fillRect(0, 0, w, h);
 
-  // Precision inset hairline frame
-  ctx.strokeStyle = isLit
-    ? darkMode
-      ? 'rgba(255,255,255,0.14)'
-      : 'rgba(24,24,27,0.12)'
-    : isDraft
-      ? `${TE_SIGNAL_ORANGE}88`
-      : darkMode
-        ? 'rgba(255,255,255,0.08)'
-        : 'rgba(24,24,27,0.11)';
-  ctx.lineWidth = 2.5;
-  ctx.strokeRect(18, 18, w - 36, h - 36);
+  paintCeramicFaceGrain(ctx, w, h, tile.tileIndex * 97 + 13, darkMode);
 
-  // Anodized color bar along top edge
+  // Subtle letterpress blind-deboss hairline frame
+  ctx.strokeStyle = darkMode
+    ? 'rgba(244, 234, 218, 0.1)'
+    : 'rgba(46, 36, 26, 0.13)';
+  ctx.lineWidth = 1.6;
+  ctx.strokeRect(20, 20, w - 40, h - 40);
+
+  // Subtle top glaze inlay bar on lit / today tiles
   if (isLit) {
     ctx.fillStyle = palette.accent;
-    ctx.fillRect(18, 18, w - 36, 16);
+    ctx.fillRect(20, 20, w - 40, 11);
   } else if (isDraft) {
-    ctx.fillStyle = TE_SIGNAL_ORANGE;
-    ctx.fillRect(18, 18, w - 36, 14);
+    ctx.fillStyle = TERRACOTTA_SEAL;
+    ctx.fillRect(20, 20, w - 40, 11);
   } else if (isMissed) {
-    ctx.fillStyle = '#d46e5e';
-    ctx.fillRect(18, 18, 84, 12);
+    ctx.fillStyle = '#a35648';
+    ctx.fillRect(20, 20, 76, 9);
   }
 
-  // High-contrast Swiss Mono Day Number
+  // Editorial Serif Day Number (top-left, letterpress deboss feel)
   const dayStr = String(tile.tileIndex + 1).padStart(2, '0');
-  ctx.fillStyle = isLit || isDraft
-    ? darkMode
-      ? '#f4f4f5'
-      : '#161618'
-    : darkMode
-      ? 'rgba(244,244,245,0.48)'
-      : 'rgba(24,24,27,0.52)';
-  ctx.font = '700 68px ui-monospace, SFMono-Regular, Menlo, monospace';
-  ctx.fillText(dayStr, 34, 110);
+  const numColor =
+    isLit || isDraft
+      ? darkMode
+        ? '#f2eadc'
+        : '#1d1a17'
+      : darkMode
+        ? 'rgba(238, 228, 212, 0.42)'
+        : 'rgba(34, 28, 22, 0.44)';
+  ctx.font = `600 66px ${SERIF_FONT}`;
+  ctx.fillStyle = darkMode ? 'rgba(0,0,0,0.4)' : 'rgba(255,253,248,0.72)';
+  ctx.fillText(dayStr, 34, 112 + (darkMode ? -1.5 : 1.5));
+  ctx.fillStyle = numColor;
+  ctx.fillText(dayStr, 34, 112);
 
-  // Tactile hardware status LED dot (top right)
-  const ledColor = isLit
-    ? palette.accent
+  // Bold Sculptural Minimalist Mystical Glyph (top-right focal emblem!)
+  const glyphKind = isRest
+    ? 'eclipse'
     : isDraft
-      ? TE_SIGNAL_ORANGE
+      ? 'oracle'
+      : pickMysticGlyph(tile.tileIndex);
+  const glyphColor = isLit
+    ? darkMode
+      ? '#dfc7a2'
+      : palette.accent
+    : isDraft
+      ? TERRACOTTA_SEAL
       : isRest
-        ? '#5b90bd'
+        ? darkMode
+          ? '#9db0bd'
+          : '#526575'
         : isMissed
-          ? '#d46e5e'
+          ? '#a35648'
           : darkMode
-            ? 'rgba(255,255,255,0.22)'
-            : 'rgba(24,24,27,0.22)';
+            ? 'rgba(238, 228, 212, 0.18)'
+            : 'rgba(42, 34, 26, 0.18)';
 
-  ctx.fillStyle = darkMode ? 'rgba(0,0,0,0.42)' : 'rgba(24,24,27,0.12)';
-  ctx.beginPath();
-  ctx.arc(w - 52, 78, 16, 0, Math.PI * 2);
-  ctx.fill();
+  drawMysticGlyphCanvas(ctx, glyphKind, w - 70, 92, 54, glyphColor);
 
-  ctx.fillStyle = ledColor;
-  ctx.beginPath();
-  ctx.arc(w - 52, 78, 10, 0, Math.PI * 2);
-  ctx.fill();
+  // Classic carved ceramic domino center trench
+  ctx.fillStyle = darkMode ? 'rgba(0,0,0,0.38)' : 'rgba(42, 34, 26, 0.16)';
+  ctx.fillRect(34, 212, w - 68, 2);
+  ctx.fillStyle = darkMode ? 'rgba(255,248,236,0.08)' : 'rgba(255,253,248,0.72)';
+  ctx.fillRect(34, 214, w - 68, 1.5);
 
-  // Center precision domino divider groove
-  ctx.fillStyle = darkMode ? 'rgba(255,255,255,0.14)' : 'rgba(24,24,27,0.16)';
-  ctx.fillRect(34, 214, w - 68, 2.5);
-
-  // Micro puzzle ceramic pips above the divider
+  // Ceramic glaze puzzle pips above center trench
   const puzzleCount = tile.puzzleIds?.length ?? 0;
   if (puzzleCount > 0) {
-    const pipColors = ['#4f8c66', '#4d82b0', '#826fb0', TE_SIGNAL_ORANGE];
+    const pipColors = ['#914d38', '#2e4538', '#785233', '#283647'];
     const shown = Math.min(5, puzzleCount);
     for (let i = 0; i < shown; i++) {
       ctx.fillStyle = pipColors[i % pipColors.length];
       ctx.beginPath();
-      ctx.arc(44 + i * 26, 182, 8.5, 0, Math.PI * 2);
+      ctx.arc(44 + i * 26, 180, 7.5, 0, Math.PI * 2);
       ctx.fill();
     }
     if (puzzleCount > 5) {
-      ctx.fillStyle = darkMode ? '#d4d4d8' : '#52525b';
-      ctx.font = '600 20px ui-monospace, monospace';
-      ctx.fillText(`+${puzzleCount - 5}`, 44 + shown * 26, 189);
+      ctx.fillStyle = darkMode ? '#d6ccbc' : '#574e44';
+      ctx.font = `500 18px ${MONO_FONT}`;
+      ctx.fillText(`+${puzzleCount - 5}`, 44 + shown * 26, 186);
     }
   } else if (!isLocked) {
-    ctx.fillStyle = darkMode ? 'rgba(255,255,255,0.34)' : 'rgba(24,24,27,0.36)';
-    ctx.font = '600 18px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillText(tile.dateKey.slice(5), 34, 188);
+    ctx.fillStyle = darkMode ? 'rgba(238,228,212,0.38)' : 'rgba(46,38,30,0.4)';
+    ctx.font = `500 17px ${MONO_FONT}`;
+    ctx.fillText(tile.dateKey.slice(5), 34, 186);
   }
 
-  // Lower half status label & hardware metrics
+  // Lower half editorial status label
   const label = isLit
     ? tile.status === 'sealed'
-      ? 'SEALED · 已封存'
-      : 'LIT · 已点亮'
+      ? '已封存'
+      : '已点亮'
     : isRest
-      ? 'REST · 休息日'
+      ? '休整日'
       : isDraft
-        ? 'TODAY · 今日'
+        ? '今日 · 刻录中'
         : isMissed
-          ? 'MAKEUP · 可补签'
+          ? '可补记'
           : tile.dateKey.slice(5);
 
   ctx.fillStyle = isLocked
     ? darkMode
-      ? 'rgba(244,244,245,0.38)'
-      : 'rgba(24,24,27,0.44)'
+      ? 'rgba(238,228,212,0.36)'
+      : 'rgba(42,34,26,0.42)'
     : isDraft
-      ? TE_SIGNAL_ORANGE
+      ? TERRACOTTA_SEAL
       : darkMode
-        ? '#f4f4f5'
-        : '#1f1f23';
-  ctx.font = '600 24px "PingFang SC", -apple-system, sans-serif';
-  ctx.fillText(label, 34, 276);
+        ? '#efe7da'
+        : '#221e1a';
+  ctx.font = `600 25px ${SERIF_FONT}`;
+  ctx.fillText(label, 34, 278);
 
   const words = tile.readingWords ?? 0;
   if (!isLocked) {
-    ctx.fillStyle = darkMode ? '#a1a1aa' : '#52525b';
-    ctx.font = '600 23px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = darkMode ? '#a89f92' : '#6c6257';
+    ctx.font = `500 20px ${MONO_FONT}`;
     const metric =
       puzzleCount > 0
-        ? `${words} W · ${puzzleCount} P`
+        ? `${words} 字 · ${puzzleCount} 拼图`
         : words > 0
           ? `${words} 字`
-          : `GOAL ${dailyThreshold}`;
+          : `目标 ${dailyThreshold}`;
     ctx.fillText(metric, 34, 322);
 
-    // 10-segment hardware progress bar
-    const segCount = 10;
-    const segGap = 6;
-    const totalBarW = w - 68;
-    const segW = (totalBarW - segGap * (segCount - 1)) / segCount;
+    // Minimalist carved ink progress rule (replaces industrial 10-segment LED bar)
+    const barW = w - 68;
     const pct = isLit
       ? 1
-      : Math.min(1, Math.max(words > 0 ? 0.1 : 0, words / Math.max(100, dailyThreshold)));
-    const filledSegs = Math.round(pct * segCount);
+      : Math.min(1, Math.max(words > 0 ? 0.08 : 0, words / Math.max(100, dailyThreshold)));
 
-    for (let s = 0; s < segCount; s++) {
-      ctx.fillStyle =
-        s < filledSegs
-          ? isLit
-            ? palette.accent
-            : TE_SIGNAL_ORANGE
-          : darkMode
-            ? 'rgba(255,255,255,0.1)'
-            : 'rgba(24,24,27,0.12)';
-      ctx.fillRect(34 + s * (segW + segGap), h - 62, segW, 14);
-    }
+    ctx.fillStyle = darkMode
+      ? 'rgba(238, 228, 212, 0.12)'
+      : 'rgba(42, 34, 26, 0.12)';
+    ctx.fillRect(34, h - 58, barW, 8);
+
+    ctx.fillStyle = isLit
+      ? darkMode
+        ? '#dfc7a2'
+        : palette.accent
+      : TERRACOTTA_SEAL;
+    ctx.fillRect(34, h - 58, Math.max(8, barW * pct), 8);
   } else {
-    // Blind-debossed tactile dot matrix on locked keycap
-    ctx.fillStyle = darkMode ? 'rgba(255,255,255,0.16)' : 'rgba(24,24,27,0.18)';
-    for (let i = 0; i < 6; i++) {
+    // Minimal blind-debossed ceramic dot line on unglazed locked stoneware
+    ctx.fillStyle = darkMode ? 'rgba(238,228,212,0.16)' : 'rgba(42,34,26,0.18)';
+    for (let i = 0; i < 4; i++) {
       ctx.beginPath();
-      ctx.arc(44 + i * 24, h - 54, 4.5, 0, Math.PI * 2);
+      ctx.arc(44 + i * 26, h - 54, 4, 0, Math.PI * 2);
       ctx.fill();
     }
   }
@@ -288,23 +452,25 @@ function drawBackArtworkPlate(
   } else {
     ctx.fillStyle = palette.backBg;
     ctx.fillRect(0, 0, w, h);
+    paintCeramicFaceGrain(ctx, w, h, tile.tileIndex * 31 + 7, false);
 
-    ctx.fillStyle = palette.accent;
-    ctx.fillRect(0, 0, w, 20);
+    // Subtle inset hairline
+    ctx.strokeStyle = 'rgba(42, 34, 26, 0.14)';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(18, 18, w - 36, h - 36);
 
-    ctx.strokeStyle = `${palette.accent}66`;
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.arc(w / 2, h / 2 - 14, 72, 0, Math.PI * 2);
-    ctx.stroke();
+    // Sculptural bold mystical symbol centered on stoneware backplate
+    const glyphKind = pickMysticGlyph(tile.tileIndex);
+    drawMysticGlyphCanvas(ctx, glyphKind, w / 2, h / 2 - 42, 134, palette.accent, palette.ink);
 
+    // Serif day number & date at foot
     ctx.fillStyle = palette.ink;
-    ctx.font = '700 64px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.font = `600 44px ${SERIF_FONT}`;
     ctx.textAlign = 'center';
-    ctx.fillText(String(tile.tileIndex + 1).padStart(2, '0'), w / 2, h / 2 + 8);
+    ctx.fillText(String(tile.tileIndex + 1).padStart(2, '0'), w / 2, h - 86);
 
-    ctx.font = '500 24px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillStyle = `${palette.ink}aa`;
+    ctx.font = `500 18px ${MONO_FONT}`;
+    ctx.fillStyle = `${palette.ink}99`;
     ctx.fillText(tile.dateKey.slice(5), w / 2, h - 46);
     ctx.textAlign = 'left';
   }
@@ -327,8 +493,11 @@ export function Domino3DStage({
   onHoverInfoChange,
   onSelectTile,
   onToppleComplete,
+  onWebGLUnavailable,
 }: Domino3DStageProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const onWebGLUnavailableRef = useRef(onWebGLUnavailable);
+  onWebGLUnavailableRef.current = onWebGLUnavailable;
 
   const soundEnabledRef = useRef(soundEnabled);
   soundEnabledRef.current = soundEnabled;
@@ -383,9 +552,9 @@ export function Domino3DStage({
     const rows = Math.max(1, plan.gridRows || Math.ceil(currentTiles.length / 7));
     const cols = Math.max(1, plan.gridCols || Math.min(7, currentTiles.length));
 
-    // Seamless Studio Cyclorama Scene
+    // Aesop Pale Nordic Gallery Plaster Cyclorama
     const scene = new THREE.Scene();
-    const bgHex = darkMode ? 0x111114 : 0xf2f0eb;
+    const bgHex = darkMode ? 0x151311 : 0xf2efe8;
     scene.background = new THREE.Color(bgHex);
 
     const FOV_DEG = 28; // Telephoto product-studio focal length (zero awkward perspective skew)
@@ -393,12 +562,26 @@ export function Domino3DStage({
     let viewH = container.clientHeight || 420;
     const camera = new THREE.PerspectiveCamera(FOV_DEG, viewW / viewH, 0.1, 140);
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: false,
-      powerPreference: 'high-performance',
-    });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const isTouchOrCompact =
+      window.innerWidth < 900 ||
+      (typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: coarse)').matches);
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !isTouchOrCompact,
+        alpha: false,
+        powerPreference: 'default',
+        preserveDrawingBuffer: true,
+      });
+    } catch {
+      onWebGLUnavailableRef.current?.();
+      return;
+    }
+    renderer.setPixelRatio(
+      Math.min(window.devicePixelRatio || 1, isTouchOrCompact ? 1.5 : 2),
+    );
     renderer.setSize(viewW, viewH);
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -406,6 +589,12 @@ export function Domino3DStage({
     renderer.toneMappingExposure = darkMode ? 1.02 : 0.96;
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      onWebGLUnavailableRef.current?.();
+    };
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost, false);
 
     // Controlled Studio PMREM Environment (silky edge sheen without white blowout)
     const pmrem = new THREE.PMREMGenerator(renderer);
@@ -419,21 +608,21 @@ export function Domino3DStage({
     roomEnv.dispose();
     pmrem.dispose();
 
-    // Sculpted Architectural Studio Lighting (clear tonal separation & directional shadows)
+    // Warm Nordic Gallery Architectural Daylight (matching 3D bookshelf skylight)
     const hemi = new THREE.HemisphereLight(
-      darkMode ? 0xd2d8e6 : 0xffffff,
-      darkMode ? 0x141519 : 0xcbc7be,
-      darkMode ? 0.48 : 0.45,
+      darkMode ? 0xe5dac8 : 0xfffbf4,
+      darkMode ? 0x1b1713 : 0xd4cbbd,
+      darkMode ? 0.5 : 0.54,
     );
     scene.add(hemi);
 
     const keyLight = new THREE.DirectionalLight(
-      darkMode ? 0xfff2e2 : 0xfffcf6,
-      darkMode ? 1.48 : 1.32,
+      darkMode ? 0xffefd8 : 0xfff7ea,
+      darkMode ? 1.52 : 1.38,
     );
     keyLight.position.set(-7.5, 16, 9.5);
     keyLight.castShadow = true;
-    const shadowRes = window.innerWidth < 768 ? 1024 : 2048;
+    const shadowRes = isTouchOrCompact ? 1024 : 2048;
     keyLight.shadow.mapSize.set(shadowRes, shadowRes);
     keyLight.shadow.camera.near = 2;
     keyLight.shadow.camera.far = 48;
@@ -443,12 +632,12 @@ export function Domino3DStage({
     keyLight.shadow.camera.top = shadowSpan;
     keyLight.shadow.camera.bottom = -shadowSpan;
     keyLight.shadow.bias = -0.00035;
-    keyLight.shadow.radius = 3.2;
+    keyLight.shadow.radius = 3.6;
     scene.add(keyLight);
 
     const rimLight = new THREE.DirectionalLight(
-      darkMode ? 0x7da7cf : 0xe4edf7,
-      darkMode ? 0.5 : 0.34,
+      darkMode ? 0xb59a7a : 0xf2e8d9,
+      darkMode ? 0.44 : 0.34,
     );
     rimLight.position.set(10, 8, -9);
     scene.add(rimLight);
@@ -462,10 +651,14 @@ export function Domino3DStage({
     const boardW = (cols - 1) * stepX + tileW;
     const boardD = (rows - 1) * stepZ + tileH;
 
-    // 1. Seamless Infinite Shadow-Receiving Studio Floor
+    // Shared procedural surface maps: oiled walnut wood + matte stoneware ceramic
+    const walnutTex = createWalnutWoodTextures(darkMode);
+    const stonewareBumpTex = createStonewareBumpTexture();
+
+    // 1. Seamless Infinite Shadow-Receiving Gallery Floor
     const infiniteFloorGeo = new THREE.PlaneGeometry(140, 140);
     const infiniteFloorMat = new THREE.ShadowMaterial({
-      opacity: darkMode ? 0.45 : 0.16,
+      opacity: darkMode ? 0.48 : 0.14,
     });
     const infiniteFloor = new THREE.Mesh(infiniteFloorGeo, infiniteFloorMat);
     infiniteFloor.rotation.x = -Math.PI / 2;
@@ -473,16 +666,18 @@ export function Domino3DStage({
     infiniteFloor.receiveShadow = true;
     scene.add(infiniteFloor);
 
-    // 2. Two-Tier Teenage Engineering Anodized Field Tray Plinth
+    // 2. Hand-Oiled Scandinavian Walnut Wood Tray Plinth
     const deckW = boardW + 1.38;
     const deckD = boardD + 1.48;
     const deckCenterZ = 0.14;
 
-    const deckGeo = new RoundedBoxGeometry(deckW, 0.16, deckD, 4, 0.06);
+    const deckGeo = new RoundedBoxGeometry(deckW, 0.16, deckD, 4, 0.055);
     const deckMat = new THREE.MeshStandardMaterial({
-      color: darkMode ? 0x1d1e22 : 0xdedbd3,
-      roughness: 0.7,
-      metalness: 0.12,
+      map: walnutTex.map,
+      bumpMap: walnutTex.bumpMap,
+      bumpScale: 0.014,
+      roughness: 0.68,
+      metalness: 0.03,
     });
     const deckMesh = new THREE.Mesh(deckGeo, deckMat);
     deckMesh.position.set(0, -0.085, deckCenterZ);
@@ -490,7 +685,7 @@ export function Domino3DStage({
     deckMesh.receiveShadow = true;
     scene.add(deckMesh);
 
-    // Precision inset inner bedplate creating a clean machined rim around the domino array
+    // Inset Pale Travertine / Raw Stone Bedplate inside Walnut Frame
     const bedGeo = new RoundedBoxGeometry(
       boardW + 0.62,
       0.016,
@@ -499,16 +694,18 @@ export function Domino3DStage({
       0.02,
     );
     const bedMat = new THREE.MeshStandardMaterial({
-      color: darkMode ? 0x15161a : 0xd2cfc6,
-      roughness: 0.85,
-      metalness: 0.06,
+      color: darkMode ? 0x1c1814 : 0xd2c7b6,
+      bumpMap: stonewareBumpTex,
+      bumpScale: 0.014,
+      roughness: 0.92,
+      metalness: 0.02,
     });
     const bedMesh = new THREE.Mesh(bedGeo, bedMat);
     bedMesh.position.set(0, -0.004, deckCenterZ - 0.04);
     bedMesh.receiveShadow = true;
     scene.add(bedMesh);
 
-    // Silk-screened Teenage Engineering hardware badge on front-left rim of plinth
+    // Engraved Nordic monolith sigil & quiet counter on front-left walnut rim
     const litCount = currentTiles.filter(
       (t) => t.status === 'lit' || t.status === 'sealed',
     ).length;
@@ -527,7 +724,7 @@ export function Domino3DStage({
     );
     scene.add(badgeMesh);
 
-    // Precision machined recessed socket under every domino slot
+    // Carved stone recessed socket under every domino slot
     const socketGeo = new RoundedBoxGeometry(
       tileW + 0.08,
       0.016,
@@ -536,9 +733,11 @@ export function Domino3DStage({
       0.008,
     );
     const socketMat = new THREE.MeshStandardMaterial({
-      color: darkMode ? 0x0e0f12 : 0xc0bcb2,
-      roughness: 0.92,
-      metalness: 0.04,
+      color: darkMode ? 0x13110e : 0xd2c9b9,
+      bumpMap: stonewareBumpTex,
+      bumpScale: 0.01,
+      roughness: 0.94,
+      metalness: 0.01,
     });
 
     // Shared sculpted RoundedBox domino body & flush plates
@@ -561,7 +760,12 @@ export function Domino3DStage({
       tileH * 0.8 - 0.08,
     );
 
-    const createdTextures: THREE.Texture[] = [badgeTex];
+    const createdTextures: THREE.Texture[] = [
+      badgeTex,
+      walnutTex.map,
+      walnutTex.bumpMap,
+      stonewareBumpTex,
+    ];
     const createdMaterials: THREE.Material[] = [badgeMat];
 
     interface DominoItem {
@@ -606,43 +810,51 @@ export function Domino3DStage({
       const bodyGeo = isLocked ? lockedBodyGeo : fullBodyGeo;
       const baseY = isDraft ? 0.03 : 0;
 
-      // Distinct tonal contrast: bright ceramic lit tiles vs cool matte chalk-grey locked keycaps
+      // Tactile stoneware contrast: glazed terracotta/eucalyptus/walnut lit tiles vs raw limestone locked tiles
       const bodyHex = isLit
-        ? darkMode
-          ? '#303239'
-          : palette.body
+        ? palette.body
         : isDraft
           ? darkMode
-            ? '#2f3137'
-            : '#ffffff'
+            ? '#382c24'
+            : '#f5efe4'
           : isRest
             ? darkMode
-              ? '#212d39'
-              : '#dce7f2'
+              ? '#242b30'
+              : '#dfe2dd'
             : darkMode
-              ? '#24252a'
-              : '#d7d4cc';
+              ? '#26221e'
+              : '#dcd6ca';
 
       const bodyMat = new THREE.MeshStandardMaterial({
         color: bodyHex,
-        roughness: isLit ? 0.34 : isLocked ? 0.72 : 0.4,
-        metalness: isLit ? 0.04 : 0.02,
+        bumpMap: stonewareBumpTex,
+        bumpScale: isLocked ? 0.015 : 0.009,
+        roughness: isLit ? 0.56 : isLocked ? 0.88 : 0.64,
+        metalness: 0.02,
       });
 
       const frontTex = drawLaserEtchedFront(tile, plan.dailyWordThreshold, darkMode);
-      const backTex = drawBackArtworkPlate(tile, rows, cols, null);
-      createdTextures.push(frontTex, backTex);
+      const backTex = plan.coverImageDataUrl
+        ? null
+        : drawBackArtworkPlate(tile, rows, cols, null);
+      createdTextures.push(frontTex);
+      if (backTex) createdTextures.push(backTex);
 
       const frontMat = new THREE.MeshStandardMaterial({
         map: frontTex,
-        roughness: isLocked ? 0.68 : 0.42,
+        bumpMap: stonewareBumpTex,
+        bumpScale: 0.007,
+        roughness: isLocked ? 0.84 : 0.64,
         metalness: 0.02,
       });
 
       const backMat = new THREE.MeshStandardMaterial({
+        color: plan.coverImageDataUrl ? new THREE.Color(palette.backBg) : 0xffffff,
         map: backTex,
-        roughness: 0.36,
-        metalness: 0.03,
+        bumpMap: stonewareBumpTex,
+        bumpScale: 0.007,
+        roughness: 0.58,
+        metalness: 0.02,
       });
 
       createdMaterials.push(bodyMat, frontMat, backMat);
@@ -677,7 +889,7 @@ export function Domino3DStage({
       pivot.rotation.x = initAngle;
 
       scene.add(pivot);
-      pickableMeshes.push(bodyMesh, frontPlate, backPlate);
+      pickableMeshes.push(bodyMesh);
 
       items.push({
         tile,
@@ -701,11 +913,17 @@ export function Domino3DStage({
       img.onload = () => {
         if (disposed) return;
         for (const item of items) {
+          const prevTex = item.backMat.map;
           const updatedTex = drawBackArtworkPlate(item.tile, rows, cols, img);
           createdTextures.push(updatedTex);
+          item.backMat.color.setHex(0xffffff);
           item.backMat.map = updatedTex;
           item.backMat.needsUpdate = true;
+          if (prevTex && prevTex !== updatedTex) {
+            prevTex.dispose();
+          }
         }
+        wakeLoop();
       };
       img.src = plan.coverImageDataUrl;
     }
@@ -785,6 +1003,7 @@ export function Domino3DStage({
           0.62,
         );
         waveEndTime = lastStart + 0.58;
+        wakeLoop();
       },
       startReset: () => {
         animMode = 'resetting';
@@ -803,6 +1022,7 @@ export function Domino3DStage({
           item.fallStartTime = ((maxIdx - item.index) / maxIdx) * 0.45;
           item.clacked = false;
         }
+        wakeLoop();
       },
       setPreset: (preset) => {
         animMode = 'idle';
@@ -823,6 +1043,7 @@ export function Domino3DStage({
           camGoal.targetY = 0.32;
           camGoal.targetZ = deckCenterZ;
         }
+        wakeLoop();
       },
     };
 
@@ -864,6 +1085,7 @@ export function Domino3DStage({
         } else {
           onHoverInfoChangeRef.current?.(null);
         }
+        wakeLoop();
       }
     }
 
@@ -889,6 +1111,7 @@ export function Domino3DStage({
         hoveredIdx = -1;
         domEl.style.cursor = 'default';
         onHoverInfoChangeRef.current?.(null);
+        wakeLoop();
       }
     }
 
@@ -907,15 +1130,27 @@ export function Domino3DStage({
       overheadRadius = computeFitRadius(viewW, viewH, 'overhead');
       if (animMode === 'idle') {
         camGoal.radius = activePreset === 'overhead' ? overheadRadius : isoRadius;
+        camState.radius = camGoal.radius;
       }
+      renderer.render(scene, camera);
+      wakeLoop();
     });
     ro.observe(container);
 
     let rafId = 0;
     let prevTs = performance.now();
 
-    function animate(nowTs: number) {
+    function wakeLoop() {
+      if (disposed || document.hidden || rafId !== 0) return;
+      prevTs = performance.now();
       rafId = window.requestAnimationFrame(animate);
+    }
+
+    function animate(nowTs: number) {
+      rafId = 0;
+      if (disposed || document.hidden) {
+        return;
+      }
       const dt = Math.min(0.05, (nowTs - prevTs) / 1000);
       prevTs = nowTs;
 
@@ -1015,20 +1250,52 @@ export function Domino3DStage({
       }
 
       // Crisp hardware hover elevation
+      let maxHoverDelta = 0;
       for (const item of items) {
         const goalLift = animMode === 'idle' && item.index === hoveredIdx ? 0.13 : 0;
-        item.hoverLift += (goalLift - item.hoverLift) * Math.min(1, dt * 16);
+        const diff = goalLift - item.hoverLift;
+        if (Math.abs(diff) > maxHoverDelta) maxHoverDelta = Math.abs(diff);
+        item.hoverLift += diff * Math.min(1, dt * 16);
         item.pivot.position.y = item.baseY + item.hoverLift;
       }
 
       // Silky critically-damped camera interpolation
       const damp = Math.min(1, dt * (animMode === 'toppling' ? 4.4 : 7.8));
-      camState.azimuth += (camGoal.azimuth - camState.azimuth) * damp;
-      camState.polar += (camGoal.polar - camState.polar) * damp;
-      camState.radius += (camGoal.radius - camState.radius) * damp;
-      camState.targetX += (camGoal.targetX - camState.targetX) * damp;
-      camState.targetY += (camGoal.targetY - camState.targetY) * damp;
-      camState.targetZ += (camGoal.targetZ - camState.targetZ) * damp;
+      const dAz = camGoal.azimuth - camState.azimuth;
+      const dPo = camGoal.polar - camState.polar;
+      const dRa = camGoal.radius - camState.radius;
+      const dTx = camGoal.targetX - camState.targetX;
+      const dTy = camGoal.targetY - camState.targetY;
+      const dTz = camGoal.targetZ - camState.targetZ;
+      const maxCamDelta = Math.max(
+        Math.abs(dAz),
+        Math.abs(dPo),
+        Math.abs(dRa),
+        Math.abs(dTx),
+        Math.abs(dTy),
+        Math.abs(dTz),
+      );
+      camState.azimuth += dAz * damp;
+      camState.polar += dPo * damp;
+      camState.radius += dRa * damp;
+      camState.targetX += dTx * damp;
+      camState.targetY += dTy * damp;
+      camState.targetZ += dTz * damp;
+
+      const settled =
+        animMode === 'idle' && maxHoverDelta < 0.0006 && maxCamDelta < 0.0006;
+      if (settled) {
+        camState.azimuth = camGoal.azimuth;
+        camState.polar = camGoal.polar;
+        camState.radius = camGoal.radius;
+        camState.targetX = camGoal.targetX;
+        camState.targetY = camGoal.targetY;
+        camState.targetZ = camGoal.targetZ;
+        for (const item of items) {
+          item.hoverLift = item.index === hoveredIdx ? 0.13 : 0;
+          item.pivot.position.y = item.baseY + item.hoverLift;
+        }
+      }
 
       const sinP = Math.sin(camState.polar);
       camera.position.set(
@@ -1039,13 +1306,27 @@ export function Domino3DStage({
       camera.lookAt(camState.targetX, camState.targetY, camState.targetZ);
 
       renderer.render(scene, camera);
+
+      // On-demand rendering: sleep at 0fps when camera & hover animations have settled!
+      if (!settled && !disposed && !document.hidden) {
+        rafId = window.requestAnimationFrame(animate);
+      }
     }
 
-    rafId = window.requestAnimationFrame(animate);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        wakeLoop();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    wakeLoop();
 
     return () => {
       disposed = true;
       window.cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       ro.disconnect();
       domEl.removeEventListener('pointerdown', onPointerDown);
       domEl.removeEventListener('pointermove', onPointerMove);
@@ -1084,6 +1365,11 @@ export function Domino3DStage({
   return (
     <div className="relative w-full h-dvh overflow-hidden select-none touch-none">
       <div ref={mountRef} className="w-full h-full" />
+      {/* Whisper-light Naoshima gallery sunlight kissing the domino stage */}
+      <div
+        className="gallery-window-light opacity-50"
+        aria-hidden="true"
+      />
     </div>
   );
 }

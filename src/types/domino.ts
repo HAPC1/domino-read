@@ -11,6 +11,13 @@ export interface BookChapter {
   charCount: number;
 }
 
+export interface CloudChapterManifestEntry {
+  id: string;
+  title: string;
+  emittedParagraphCount: number;
+  prependedTitle: boolean;
+}
+
 export interface BookChapterOutline {
   chapterId: string;
   chapterIndex: number;
@@ -51,9 +58,13 @@ export interface BookRecord {
   format: BookFormat;
   /** Deterministic content key (`sha256:<hex>`) for cloud book text sync */
   contentKey?: string;
+  /** Compact chapter boundaries/IDs preserved across devices when full chapters are stored in cloud content */
+  cloudChapterManifest?: CloudChapterManifestEntry[];
   fileBlob?: Blob;
   chapters: BookChapter[];
   coverDataUrl?: string;
+  /** Compact compressed cover thumbnail (<= 48 KB) preserved in cloud snapshots */
+  cloudCoverDataUrl?: string;
   totalChars: number;
   lastChapterIndex: number;
   /** Exact paginated spread/page index within lastChapterIndex */
@@ -168,6 +179,8 @@ export interface DominoTile {
   puzzleIds?: string[];
   readingWords?: number;
   readingSeconds?: number;
+  /** Seconds spent in auto-turn / auto-scroll mode (tracked separately for honest reading stats) */
+  autoReadSeconds?: number;
   dailyDigest?: string;
   isToppled?: boolean;
   customBgColor?: string;
@@ -186,6 +199,12 @@ export interface HighlightItem {
   chapterId?: string;
   color?: HighlightColor;
   text: string;
+  /** W3C Web Annotation TextQuoteSelector context (<= 32 chars before quote) for drift-free re-anchoring */
+  prefix?: string;
+  /** W3C Web Annotation TextQuoteSelector context (<= 32 chars after quote) for drift-free re-anchoring */
+  suffix?: string;
+  /** Optional paragraph index hint inside the chapter for fast disambiguation */
+  paragraphIndex?: number;
   note?: string;
   createdAt: number;
 }
@@ -209,6 +228,29 @@ export interface ChatTurnSnapshot {
   puzzleId?: string;
   citations?: PuzzleCitation[];
   memorySources?: Array<{ puzzleId: string; topicTitle: string; dateKey: string }>;
+  /** Optional reasoning trace from DeepSeek-R1 / QwQ / o-series models */
+  reasoning?: string;
+  reasoningMs?: number;
+  /** Live response telemetry (TTFT & throughput) */
+  ttftMs?: number;
+  charsPerSec?: number;
+  /** Deterministic zero-token citation grounding audit */
+  groundingStatus?: 'grounded' | 'inferred' | 'none';
+  groundedCount?: number;
+}
+
+export type AICompanionPersona = 'socratic' | 'editor' | 'feynman' | 'literary';
+export type AIReplyLength = 'concise' | 'standard' | 'deep';
+
+export interface AIModelProfile {
+  id: string;
+  name: string;
+  providerId?: string;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  fastModel?: string;
+  embeddingModel?: string;
 }
 
 export interface DailyThoughtSnapshot {
@@ -232,8 +274,23 @@ export interface AIConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  /** Optional lighter/faster model for background extraction (puzzle distill, daily digest, memory) */
+  fastModel?: string;
   embeddingModel?: string;
   dailyGoal: number;
+  /** Reading companion persona & guardrails */
+  persona?: AICompanionPersona;
+  replyLength?: AIReplyLength;
+  antiSpoiler?: boolean;
+  antiSlop?: boolean;
+  socraticGuard?: boolean;
+  collapseReasoning?: boolean;
+  chatTemperature?: number;
+  extractionTemperature?: number;
+  customSystemAddon?: string;
+  /** Saved BYOK model profiles for 1-click switching & Eval Lab comparison */
+  profiles?: AIModelProfile[];
+  activeProfileId?: string;
 }
 
 export type CanvasNodeType =

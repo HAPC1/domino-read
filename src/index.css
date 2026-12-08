@@ -4,120 +4,159 @@
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
 
-  /* Daylight Minimal — Airy Gallery Canvas (Cosmos × Superlist × Family) */
-  --bg: #f7f7f5;
-  --bg-glow: radial-gradient(
-    ellipse 85% 40% at 50% -10%,
-    rgba(255, 255, 255, 0.9),
-    transparent
-  );
-  --surface: #ffffff;
-  --surface-2: #f0f0ed;
-  --surface-3: #e5e5e0;
-  --border: rgba(24, 24, 27, 0.065);
-  --border-strong: rgba(24, 24, 27, 0.12);
-  --text: #18181b;
-  --text-reading: #27272a;
-  --text-muted: #8a8a8e;
+  /* Aesop Pale Nordic Plaster & Architectural Cotton Linen */
+  --bg: #f3f0ea;
+  --bg-glow:
+    radial-gradient(
+      ellipse 88% 52% at 18% -6%,
+      rgba(255, 254, 250, 0.9),
+      transparent 66%
+    ),
+    radial-gradient(
+      ellipse 70% 45% at 88% 108%,
+      rgba(196, 186, 170, 0.16),
+      transparent 65%
+    );
+  --surface: #faf8f4;
+  --surface-2: #ece7de;
+  --surface-3: #e0d9cd;
+  --border: rgba(34, 30, 26, 0.08);
+  --border-strong: rgba(34, 30, 26, 0.16);
+  --line-subtle: rgba(34, 30, 26, 0.1);
+  --text: #1c1a18;
+  --text-reading: #262320;
+  --text-muted: #766f66;
 
-  /* Crisp neutral primary accent — playful colors reserved for dominoes, pills & covers */
-  --accent: #18181b;
-  --accent-hover: #2f2f35;
-  --accent-ink: #ffffff;
-  --accent-soft: rgba(24, 24, 27, 0.055);
-  --accent-border: rgba(24, 24, 27, 0.16);
+  /* Deep Nordic Ink / Eucalyptus Primary Accent */
+  --accent: #222924;
+  --accent-hover: #171c19;
+  --accent-ink: #faf8f4;
+  --accent-soft: rgba(34, 41, 36, 0.075);
+  --accent-border: rgba(34, 41, 36, 0.22);
 
-  /* Tiimo-inspired Playful Low-Saturation Accents */
-  --tint-matcha: #8fb89d;
-  --tint-matcha-soft: rgba(143, 184, 157, 0.16);
-  --tint-matcha-ink: #2f5b40;
-  --tint-sky: #8ab4d8;
-  --tint-sky-soft: rgba(138, 180, 216, 0.18);
-  --tint-sky-ink: #2d5578;
-  --tint-butter: #e6c982;
-  --tint-butter-soft: rgba(230, 201, 130, 0.22);
-  --tint-butter-ink: #735718;
-  --tint-coral: #dfa197;
-  --tint-coral-soft: rgba(223, 161, 151, 0.2);
-  --tint-coral-ink: #843d34;
-  --tint-lilac: #b5a8d5;
-  --tint-lilac-soft: rgba(181, 168, 213, 0.2);
-  --tint-lilac-ink: #4b3d73;
+  /* Bookbinding & Botanical Editorial Palette (Deep Moss · Archival Indigo · Caramel Kraft · Terracotta · Smoked Plum) */
+  --tint-matcha: #3a5a48;
+  --tint-matcha-soft: rgba(58, 90, 72, 0.12);
+  --tint-matcha-ink: #233b2e;
+  --tint-sky: #2e435a;
+  --tint-sky-soft: rgba(46, 67, 90, 0.12);
+  --tint-sky-ink: #223447;
+  --tint-butter: #a67543;
+  --tint-butter-soft: rgba(166, 117, 67, 0.14);
+  --tint-butter-ink: #6e4a24;
+  --tint-coral: #9e523f;
+  --tint-coral-soft: rgba(158, 82, 63, 0.13);
+  --tint-coral-ink: #733527;
+  --tint-lilac: #6a5b6e;
+  --tint-lilac-soft: rgba(106, 91, 110, 0.13);
+  --tint-lilac-ink: #4a3e4e;
 
-  /* Legacy semantic aliases mapped to new low-saturation palette */
-  --sage: #5c9170;
-  --sage-soft: rgba(143, 184, 157, 0.16);
-  --highlight-bg: rgba(230, 201, 130, 0.34);
+  /* Legacy semantic aliases mapped to archival editorial palette */
+  --sage: #3a5a48;
+  --sage-soft: rgba(58, 90, 72, 0.12);
+  --highlight-bg: rgba(198, 158, 99, 0.3);
 
-  /* Natural daylight shadows & matte ceramic tactile depth (Family.co) */
-  --panel-shadow: 0 4px 20px -4px rgba(24, 24, 27, 0.045), 0 1px 3px rgba(24, 24, 27, 0.03);
-  --rim: inset 0 1px 0 rgba(255, 255, 255, 0.92);
-  --tactile-depth: 0 3px 0 #e2e2dd, 0 8px 18px -6px rgba(24, 24, 27, 0.07), inset 0 1px 0 rgba(255, 255, 255, 0.95);
-  --tactile-depth-pressed: 0 1px 0 #e2e2dd, 0 2px 6px -2px rgba(24, 24, 27, 0.05);
+  /* Strict UI Semantic Tokens: decouple focus, lock/pin, and destructive states */
+  --semantic-focus: #2e5678;
+  --semantic-lock: #a66728;
+  --semantic-lock-soft: rgba(166, 103, 40, 0.15);
+  --semantic-danger: #a83c32;
+  --card-radius: 22px;
+  --card-inner-radius: 12px;
+
+  /* Letterpress & Cotton Rag Tactile Shadows */
+  --panel-shadow:
+    0 12px 30px -14px rgba(46, 38, 30, 0.13),
+    0 2px 6px -1px rgba(46, 38, 30, 0.055);
+  --rim: inset 0 1px 0 rgba(255, 252, 245, 0.9);
+  --tactile-depth:
+    0 3px 0 #d6cbb9,
+    0 8px 20px -6px rgba(46, 38, 30, 0.11),
+    inset 0 1px 0 rgba(255, 252, 245, 0.94);
+  --tactile-depth-pressed:
+    0 1px 0 #d6cbb9,
+    0 2px 6px -2px rgba(46, 38, 30, 0.08);
   --spring-snappy: cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 html.dark {
-  /* Neutral Obsidian Charcoal — zero yellowing, zero heavy gold */
-  --bg: #111112;
-  --bg-glow: radial-gradient(
-    ellipse 75% 36% at 50% -10%,
-    rgba(255, 255, 255, 0.035),
-    transparent
-  );
-  --surface: #1a1a1c;
-  --surface-2: #222225;
-  --surface-3: #2c2c30;
-  --border: rgba(255, 255, 255, 0.075);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --text: #f4f4f5;
-  --text-reading: #e4e4e7;
-  --text-muted: #8e8e93;
+  /* Evening Gallery Espresso Charcoal — warm archival ink paper */
+  --bg: #151311;
+  --bg-glow:
+    radial-gradient(
+      ellipse 80% 42% at 22% -8%,
+      rgba(226, 206, 176, 0.055),
+      transparent 65%
+    ),
+    radial-gradient(
+      ellipse 65% 40% at 82% 106%,
+      rgba(166, 117, 67, 0.04),
+      transparent 62%
+    );
+  --surface: #1e1b18;
+  --surface-2: #27231f;
+  --surface-3: #332d27;
+  --border: rgba(238, 228, 212, 0.085);
+  --border-strong: rgba(238, 228, 212, 0.16);
+  --line-subtle: rgba(238, 228, 212, 0.11);
+  --text: #efe9df;
+  --text-reading: #e3dcd0;
+  --text-muted: #968c7f;
 
-  --accent: #f4f4f5;
-  --accent-hover: #e4e4e7;
-  --accent-ink: #111112;
-  --accent-soft: rgba(255, 255, 255, 0.08);
-  --accent-border: rgba(255, 255, 255, 0.2);
+  --accent: #e4d8c4;
+  --accent-hover: #efe6d7;
+  --accent-ink: #181512;
+  --accent-soft: rgba(228, 216, 196, 0.1);
+  --accent-border: rgba(228, 216, 196, 0.24);
 
-  --tint-matcha: #8fb89d;
-  --tint-matcha-soft: rgba(143, 184, 157, 0.16);
-  --tint-matcha-ink: #a8d1b6;
-  --tint-sky: #8ab4d8;
-  --tint-sky-soft: rgba(138, 180, 216, 0.16);
-  --tint-sky-ink: #a9ceec;
-  --tint-butter: #e6c982;
-  --tint-butter-soft: rgba(230, 201, 130, 0.16);
-  --tint-butter-ink: #f0dba4;
-  --tint-coral: #dfa197;
-  --tint-coral-soft: rgba(223, 161, 151, 0.16);
-  --tint-coral-ink: #ebb8af;
-  --tint-lilac: #b5a8d5;
-  --tint-lilac-soft: rgba(181, 168, 213, 0.16);
-  --tint-lilac-ink: #cdc2e8;
+  --tint-matcha: #7aa38a;
+  --tint-matcha-soft: rgba(122, 163, 138, 0.16);
+  --tint-matcha-ink: #b0d1bc;
+  --tint-sky: #7d9ab8;
+  --tint-sky-soft: rgba(125, 154, 184, 0.16);
+  --tint-sky-ink: #b3cae0;
+  --tint-butter: #cfa06d;
+  --tint-butter-soft: rgba(207, 160, 109, 0.17);
+  --tint-butter-ink: #e8c79e;
+  --tint-coral: #c9806e;
+  --tint-coral-soft: rgba(201, 128, 110, 0.17);
+  --tint-coral-ink: #e5b0a3;
+  --tint-lilac: #a795ac;
+  --tint-lilac-soft: rgba(167, 149, 172, 0.16);
+  --tint-lilac-ink: #cec0d3;
 
-  --sage: #8fb89d;
-  --sage-soft: rgba(143, 184, 157, 0.16);
-  --highlight-bg: rgba(230, 201, 130, 0.22);
+  --sage: #7aa38a;
+  --sage-soft: rgba(122, 163, 138, 0.16);
 
-  --panel-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.55);
-  --rim: inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  --tactile-depth: 0 3px 0 #09090a, 0 8px 18px -6px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --tactile-depth-pressed: 0 1px 0 #09090a, 0 2px 6px -2px rgba(0, 0, 0, 0.35);
+  --semantic-focus: #7da6cc;
+  --semantic-lock: #d89a56;
+  --semantic-lock-soft: rgba(216, 154, 86, 0.2);
+  --semantic-danger: #d46a60;
+  --highlight-bg: rgba(207, 160, 109, 0.24);
+
+  --panel-shadow: 0 16px 38px -14px rgba(0, 0, 0, 0.62);
+  --rim: inset 0 1px 0 rgba(255, 248, 236, 0.065);
+  --tactile-depth:
+    0 3px 0 #0c0a09,
+    0 10px 22px -6px rgba(0, 0, 0, 0.52),
+    inset 0 1px 0 rgba(255, 248, 236, 0.08);
+  --tactile-depth-pressed:
+    0 1px 0 #0c0a09,
+    0 2px 6px -2px rgba(0, 0, 0, 0.4);
 }
 
 /* ============================================================================
  * Site-wide Continuous Curvature Corners (Apple Squircle)
- * Applies native CSS `corner-shape: squircle` to every non-circular rounded
- * element across the app; key cards also wrap with <Squircle> for Safari parity.
+ * Scoped to explicit surface classes (avoiding universal [class*="rounded-"] scans).
  * ============================================================================ */
-[class*="rounded-"]:not(.rounded-full):not(.rounded-none),
 .panel,
 .panel-subtle,
 .btn-primary,
 .btn-ghost,
 .input-field,
-.squircle {
+.squircle,
+.domino-face,
+.domino-face-back {
   corner-shape: squircle;
 }
 
@@ -125,10 +164,12 @@ html {
   width: 100%;
   background-color: var(--bg);
   overflow-x: hidden;
+  overscroll-behavior-y: contain;
 }
 
 body {
   width: 100%;
+  min-height: 100vh;
   min-height: 100dvh;
   background-color: var(--bg);
   background-image: var(--bg-glow);
@@ -137,7 +178,23 @@ body {
   font-family: 'PingFang SC', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Helvetica Neue', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
   transition: background-color 0.25s ease, color 0.25s ease;
   -webkit-tap-highlight-color: transparent;
+  overscroll-behavior-y: contain;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+/* Prevent iOS Safari / iPadOS auto-zoom when tapping <16px inputs, and suppress unwanted long-press callouts on canvas/3D controls */
+@media (pointer: coarse) {
+  input:not([type="range"]):not([type="checkbox"]):not([type="radio"]),
+  textarea,
+  select,
+  .input-field {
+    font-size: 16px !important;
+  }
+}
+
+.select-none {
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 button,
@@ -186,43 +243,174 @@ select:focus-visible {
   box-shadow: var(--tactile-depth-pressed);
 }
 
-/* Fixed subtle ceramic/paper film-grain overlay (pointer-events-none, GPU-safe) */
+/* Subtle GPU-safe paper texture without full-viewport mix-blend-mode or feTurbulence readback */
 body::after {
   content: "";
   position: fixed;
   inset: 0;
   z-index: 60;
   pointer-events: none;
-  opacity: 0.026;
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-  mix-blend-mode: overlay;
+  opacity: 0.032;
+  background-image: radial-gradient(rgba(30, 24, 18, 0.55) 0.55px, transparent 0.55px);
+  background-size: 6px 6px;
 }
 
 html.dark body::after {
-  opacity: 0.035;
+  opacity: 0.028;
+  background-image: radial-gradient(rgba(255, 248, 236, 0.45) 0.55px, transparent 0.55px);
 }
 
-/* Double-Bezel (Doppelrand) Machined Ceramic Tray Architecture */
+/* Pure hardware compositor fast-path while reading */
+body.reader-active::after {
+  display: none;
+}
+
+/* Editorial Literary Serif & Letterpress Typography */
+.font-editorial {
+  font-family: 'Iowan Old Style', 'Palatino Linotype', 'Songti SC', 'Noto Serif SC', 'Source Han Serif SC', 'STSong', Georgia, serif;
+}
+
+.letterpress-ink {
+  text-shadow: 0 1px 0 rgba(255, 252, 245, 0.78);
+}
+
+html.dark .letterpress-ink {
+  text-shadow: 0 -1px 0 rgba(0, 0, 0, 0.55);
+}
+
+/* Tactile Cotton Paper Surface & Kraft Slipcase Double-Bezel Architecture */
 .bezel-tray {
-  background: color-mix(in srgb, var(--surface-2) 78%, transparent);
+  background:
+    linear-gradient(
+      145deg,
+      color-mix(in srgb, var(--surface-2) 86%, transparent),
+      color-mix(in srgb, var(--surface-3) 56%, transparent)
+    );
   border: 1px solid var(--border);
   box-shadow:
-    inset 0 2px 6px rgba(24, 24, 27, 0.04),
-    0 12px 34px -16px rgba(24, 24, 27, 0.09);
-  padding: 8px;
+    inset 0 2px 6px rgba(46, 38, 30, 0.085),
+    inset 0 1px 0 rgba(255, 252, 245, 0.5),
+    0 14px 34px -18px rgba(46, 38, 30, 0.16);
+  padding: 7px;
 }
 
 html.dark .bezel-tray {
-  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+  background:
+    linear-gradient(
+      145deg,
+      color-mix(in srgb, var(--surface-2) 82%, transparent),
+      color-mix(in srgb, var(--surface-3) 42%, transparent)
+    );
   box-shadow:
-    inset 0 2px 8px rgba(0, 0, 0, 0.42),
-    0 18px 42px -18px rgba(0, 0, 0, 0.65);
+    inset 0 2px 8px rgba(0, 0, 0, 0.52),
+    0 18px 42px -18px rgba(0, 0, 0, 0.72);
 }
 
 .bezel-core {
   background-color: var(--surface);
+  background-image: linear-gradient(
+    165deg,
+    rgba(255, 253, 248, 0.72) 0%,
+    rgba(236, 228, 214, 0.18) 100%
+  );
   border: 1px solid var(--border);
   box-shadow: var(--panel-shadow), var(--rim);
+}
+
+html.dark .bezel-core {
+  background-image: linear-gradient(
+    165deg,
+    rgba(255, 248, 236, 0.03) 0%,
+    rgba(0, 0, 0, 0.14) 100%
+  );
+}
+
+/* Letterpress inner bookplate hairline frame for editorial cards */
+.bookplate-frame {
+  position: relative;
+}
+
+.bookplate-frame::after {
+  content: "";
+  position: absolute;
+  inset: 7px;
+  border-radius: calc(24px - 7px);
+  border: 1px solid color-mix(in srgb, var(--border-strong) 55%, transparent);
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* Naoshima Gallery Natural Window Sunlight & Architectural Slats (softened gradient, zero Gaussian blur pass) */
+.gallery-window-light {
+  position: absolute;
+  inset: -12% -10%;
+  pointer-events: none;
+  z-index: 1;
+  transform: rotate(-18deg);
+  opacity: 0.86;
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 250, 238, 0.44) 0px,
+      rgba(255, 250, 238, 0.34) 64px,
+      rgba(255, 250, 238, 0.08) 98px,
+      rgba(138, 121, 98, 0.055) 124px,
+      rgba(118, 102, 82, 0.065) 144px,
+      rgba(255, 250, 238, 0.14) 172px
+    );
+  mask-image: radial-gradient(
+    ellipse 64% 58% at 32% 24%,
+    rgba(0, 0, 0, 0.9) 0%,
+    rgba(0, 0, 0, 0.42) 52%,
+    transparent 84%
+  );
+  -webkit-mask-image: radial-gradient(
+    ellipse 64% 58% at 32% 24%,
+    rgba(0, 0, 0, 0.9) 0%,
+    rgba(0, 0, 0, 0.42) 52%,
+    transparent 84%
+  );
+}
+
+html.dark .gallery-window-light {
+  background:
+    repeating-linear-gradient(
+      90deg,
+      rgba(232, 211, 178, 0.095) 0px,
+      rgba(232, 211, 178, 0.05) 72px,
+      rgba(0, 0, 0, 0.06) 114px,
+      rgba(0, 0, 0, 0.13) 146px,
+      rgba(232, 211, 178, 0.03) 174px
+    );
+}
+
+/* Warm Gallery Wall & Travertine Plinth Horizon behind 3D Bookshelf */
+.gallery-plinth-horizon {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 31%;
+  pointer-events: none;
+  z-index: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(116, 98, 76, 0.085) 0px,
+    rgba(138, 118, 94, 0.05) 2px,
+    rgba(229, 220, 204, 0.52) 14%,
+    rgba(218, 207, 189, 0.72) 100%
+  );
+  border-top: 1px solid rgba(92, 76, 58, 0.11);
+}
+
+html.dark .gallery-plinth-horizon {
+  background: linear-gradient(
+    180deg,
+    rgba(0, 0, 0, 0.34) 0px,
+    rgba(24, 21, 18, 0.5) 14%,
+    rgba(14, 12, 10, 0.85) 100%
+  );
+  border-top: 1px solid rgba(236, 222, 198, 0.07);
 }
 
 /* Pointer-Tracking Specular Spotlight Sheen (zero React re-renders, 60fps GPU) */
@@ -244,8 +432,8 @@ html.dark .bezel-tray {
   transition: opacity 0.32s ease;
   background: radial-gradient(
     280px circle at var(--mx, 50%) var(--my, 50%),
-    rgba(255, 255, 255, 0.55),
-    rgba(143, 184, 157, 0.08) 42%,
+    rgba(255, 250, 238, 0.62),
+    rgba(166, 117, 67, 0.07) 44%,
     transparent 70%
   );
   z-index: 2;
@@ -254,8 +442,8 @@ html.dark .bezel-tray {
 html.dark .spotlight-card::before {
   background: radial-gradient(
     280px circle at var(--mx, 50%) var(--my, 50%),
-    rgba(255, 255, 255, 0.11),
-    rgba(181, 168, 213, 0.06) 44%,
+    rgba(235, 216, 184, 0.12),
+    rgba(166, 117, 67, 0.06) 44%,
     transparent 70%
   );
 }
@@ -265,11 +453,11 @@ html.dark .spotlight-card::before {
 }
 
 .spotlight-card:hover {
-  transform: translateY(-3px);
+  transform: translateY(-2.5px);
   border-color: var(--border-strong);
   box-shadow:
-    0 16px 36px -14px rgba(24, 24, 27, 0.11),
-    0 4px 12px -4px rgba(24, 24, 27, 0.05),
+    0 18px 36px -14px rgba(46, 38, 30, 0.15),
+    0 4px 12px -4px rgba(46, 38, 30, 0.06),
     var(--rim);
 }
 
@@ -373,6 +561,10 @@ html.dark .spotlight-card:hover {
   transform-style: preserve-3d;
   -webkit-transform-style: preserve-3d;
   transition: transform 0.62s cubic-bezier(0.22, 1.24, 0.36, 1);
+}
+
+.domino-scene:hover .domino-flipper,
+.domino-flipper.is-toppling {
   will-change: transform;
 }
 
@@ -524,86 +716,146 @@ html.dark .ceramic-glint {
   animation: readerJumpFlash 1.8s ease-out;
 }
 
+/* Pure GPU-compositor page-curl animation (transform + opacity only, zero box-shadow repaint) */
 @keyframes pageCurlNext {
   0% {
-    transform: perspective(1400px) rotateY(0deg);
-    opacity: 0.96;
-    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.14);
+    transform: perspective(1400px) rotateY(0deg) translateZ(0);
+    opacity: 0.92;
   }
   55% {
-    transform: perspective(1400px) rotateY(-82deg) scaleX(0.96);
-    opacity: 0.85;
-    box-shadow: -18px 0 42px rgba(0, 0, 0, 0.24);
+    transform: perspective(1400px) rotateY(-82deg) scaleX(0.96) translateZ(0);
+    opacity: 0.78;
   }
   100% {
-    transform: perspective(1400px) rotateY(-135deg);
+    transform: perspective(1400px) rotateY(-135deg) translateZ(0);
     opacity: 0;
-    box-shadow: -2px 0 12px rgba(0, 0, 0, 0.06);
   }
 }
 
 @keyframes pageCurlPrev {
   0% {
-    transform: perspective(1400px) rotateY(-120deg);
-    opacity: 0.2;
-    box-shadow: 12px 0 28px rgba(0, 0, 0, 0.14);
+    transform: perspective(1400px) rotateY(-120deg) translateZ(0);
+    opacity: 0.18;
   }
   50% {
-    transform: perspective(1400px) rotateY(-45deg) scaleX(0.98);
-    opacity: 0.92;
-    box-shadow: 18px 0 38px rgba(0, 0, 0, 0.22);
+    transform: perspective(1400px) rotateY(-45deg) scaleX(0.98) translateZ(0);
+    opacity: 0.88;
   }
   100% {
-    transform: perspective(1400px) rotateY(0deg);
+    transform: perspective(1400px) rotateY(0deg) translateZ(0);
     opacity: 0;
-    box-shadow: none;
   }
 }
 
 .page-curl-next {
   transform-origin: left center;
-  animation: pageCurlNext 0.42s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  will-change: transform, opacity;
+  box-shadow: -12px 0 28px rgba(0, 0, 0, 0.14);
+  animation: pageCurlNext 0.36s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
 }
 
 .page-curl-prev {
   transform-origin: left center;
-  animation: pageCurlPrev 0.42s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  will-change: transform, opacity;
+  box-shadow: 12px 0 28px rgba(0, 0, 0, 0.14);
+  animation: pageCurlPrev 0.36s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
 }
 
-/* Airy Low-Saturation Paper Themes (zero harsh yellowing) */
+/* Off-screen paragraph culling in continuous scroll mode only (never paginated columns) */
+.reader-scroll-para {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 4.5em;
+}
+
+/* Cap heavy backdrop-blur overdraw on mobile touch GPUs */
+@media (pointer: coarse) {
+  .backdrop-blur-2xl,
+  .backdrop-blur-xl {
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+  }
+}
+
+/* Refined Aesop Nordic Cotton / Xuan Paper Themes & Tactile Book-Fold Gutter */
 .paper-snow {
-  --paper-bg: #ffffff;
-  --paper-fg: #18181b;
-  --paper-muted: #8a8a8e;
-  --paper-border: rgba(24, 24, 27, 0.065);
+  --paper-bg: #faf8f4;
+  --paper-fg: #1c1a18;
+  --paper-muted: #7e776e;
+  --paper-border: rgba(34, 30, 26, 0.075);
+  --paper-gutter-core: rgba(34, 28, 22, 0.07);
+  --paper-gutter-wing: rgba(34, 28, 22, 0.026);
+  --paper-gutter-highlight: rgba(255, 254, 250, 0.65);
 }
 
 .paper-fog {
-  --paper-bg: #f7f7f5;
-  --paper-fg: #27272a;
-  --paper-muted: #8a8a8e;
-  --paper-border: rgba(24, 24, 27, 0.07);
+  --paper-bg: #f1ede5;
+  --paper-fg: #24211e;
+  --paper-muted: #787168;
+  --paper-border: rgba(36, 33, 30, 0.085);
+  --paper-gutter-core: rgba(42, 34, 26, 0.085);
+  --paper-gutter-wing: rgba(42, 34, 26, 0.032);
+  --paper-gutter-highlight: rgba(255, 252, 245, 0.52);
 }
 
 .paper-sage {
-  --paper-bg: #eef4f0;
-  --paper-fg: #1e2d24;
-  --paper-muted: #5e7466;
-  --paper-border: rgba(30, 45, 36, 0.08);
+  --paper-bg: #e7ece6;
+  --paper-fg: #1f2a23;
+  --paper-muted: #5f6d63;
+  --paper-border: rgba(31, 42, 35, 0.09);
+  --paper-gutter-core: rgba(24, 36, 28, 0.085);
+  --paper-gutter-wing: rgba(24, 36, 28, 0.03);
+  --paper-gutter-highlight: rgba(248, 252, 248, 0.48);
 }
 
 .paper-parchment {
-  --paper-bg: #f9f6ee;
-  --paper-fg: #2c2822;
-  --paper-muted: #7f786d;
-  --paper-border: rgba(44, 40, 34, 0.08);
+  --paper-bg: #efe6d5;
+  --paper-fg: #29221b;
+  --paper-muted: #7c6f60;
+  --paper-border: rgba(54, 42, 28, 0.1);
+  --paper-gutter-core: rgba(58, 44, 28, 0.105);
+  --paper-gutter-wing: rgba(58, 44, 28, 0.038);
+  --paper-gutter-highlight: rgba(255, 250, 238, 0.45);
 }
 
 .paper-ink {
-  --paper-bg: #111112;
-  --paper-fg: #e4e4e7;
-  --paper-muted: #8e8e93;
-  --paper-border: rgba(255, 255, 255, 0.08);
+  --paper-bg: #151311;
+  --paper-fg: #e6dfd4;
+  --paper-muted: #8c8276;
+  --paper-border: rgba(238, 228, 212, 0.09);
+  --paper-gutter-core: rgba(0, 0, 0, 0.48);
+  --paper-gutter-wing: rgba(0, 0, 0, 0.18);
+  --paper-gutter-highlight: rgba(255, 248, 236, 0.045);
+}
+
+/* Tactile Curved Center Spine Binding Shadow for 2-Page Spread */
+.reader-spread-gutter {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--paper-gutter-wing) 26%,
+    var(--paper-gutter-core) 48.5%,
+    rgba(24, 19, 14, 0.12) 50%,
+    var(--paper-gutter-highlight) 52.5%,
+    var(--paper-gutter-wing) 68%,
+    transparent 100%
+  );
+}
+
+html.dark .reader-spread-gutter {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--paper-gutter-wing) 26%,
+    var(--paper-gutter-core) 48.5%,
+    rgba(0, 0, 0, 0.62) 50%,
+    var(--paper-gutter-highlight) 53%,
+    var(--paper-gutter-wing) 70%,
+    transparent 100%
+  );
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -677,6 +929,30 @@ html.dark .ceramic-glint {
 .reading-body {
   color: var(--text-reading);
   letter-spacing: 0.015em;
+  line-break: strict;
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+}
+
+/* Soften bright stickers & covers in dark mode so white paper never glares */
+html.dark .canvas-media-comfort {
+  filter: brightness(0.92) contrast(1.02);
+}
+
+/* Lightweight spatial view entrance (respects prefers-reduced-motion above) */
+@keyframes viewFadeLift {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.view-stage-enter {
+  animation: viewFadeLift 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .reading-body ::selection {
@@ -687,7 +963,6 @@ html.dark .ceramic-glint {
 .hl-mark {
   color: inherit;
   border-radius: 5px;
-  corner-shape: squircle;
   padding: 1px 3px;
   cursor: pointer;
   transition: opacity 0.15s ease;
@@ -730,4 +1005,22 @@ html.dark .ceramic-glint {
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
+}
+
+/* Invisible touch hit-target expansion (Apple HIG >= 40px ergonomic hit area without visual bloat) */
+.hit-expand-abs::after {
+  content: '';
+  position: absolute;
+  inset: -10px;
+  border-radius: 9999px;
+}
+
+.hit-expand {
+  position: relative;
+}
+.hit-expand::after {
+  content: '';
+  position: absolute;
+  inset: -7px;
+  border-radius: 9999px;
 }

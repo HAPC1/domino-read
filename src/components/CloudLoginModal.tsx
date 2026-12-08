@@ -47,12 +47,16 @@ export function CloudLoginModal({
     try {
       const loginRes = await cloud.login(username, inviteCode);
       setSignedInUser(loginRes.username);
-      const meta = await cloud.status();
       setCloudLoggedIn(true);
-      setCloudMeta(meta);
       setInviteCode('');
-      setCloudHasConflict(meta.cloud_rev !== cloud.syncedRev);
-      showToast(`登录成功 · 云端 rev ${meta.cloud_rev}`);
+      try {
+        const meta = await cloud.status();
+        setCloudMeta(meta);
+        setCloudHasConflict(meta.cloud_rev !== cloud.syncedRev);
+        showToast(`登录成功 · 云端 rev ${meta.cloud_rev}`);
+      } catch {
+        showToast('登录成功，云端状态将在恢复网络后自动刷新');
+      }
     } catch (err) {
       if (err instanceof CloudError && err.status === 401) {
         showToast(err.message || '用户名或邀请码无效');

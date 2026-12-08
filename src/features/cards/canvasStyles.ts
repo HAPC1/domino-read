@@ -361,3 +361,157 @@ export function hitTestStroke(
   }
   return false;
 }
+
+export interface WorldViewportRect {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+export function computeWorldViewport(
+  cam: { panX: number; panY: number; zoom: number },
+  viewSize: { w: number; h: number },
+  overscanPx = 360,
+): WorldViewportRect {
+  const safeZoom = Math.max(0.2, cam.zoom);
+  const padWorld = overscanPx / safeZoom;
+  return {
+    minX: -cam.panX / safeZoom - padWorld,
+    minY: -cam.panY / safeZoom - padWorld,
+    maxX: (viewSize.w - cam.panX) / safeZoom + padWorld,
+    maxY: (viewSize.h - cam.panY) / safeZoom + padWorld,
+  };
+}
+
+export function isNodeVisibleInViewport(
+  node: CanvasNodeRecord,
+  viewport: WorldViewportRect,
+): boolean {
+  const { w, h } = estimateNodeSize(node);
+  // Generous rotation margin so tilted cards never pop at edges
+  const rotMargin = node.rotation ? Math.max(w, h) * 0.25 : 0;
+  return (
+    node.x + w + rotMargin >= viewport.minX &&
+    node.x - rotMargin <= viewport.maxX &&
+    node.y + h + rotMargin >= viewport.minY &&
+    node.y - rotMargin <= viewport.maxY
+  );
+}
+
+export function isStrokeVisibleInViewport(
+  points: CanvasStrokePoint[],
+  viewport: WorldViewportRect,
+  margin = 40,
+): boolean {
+  if (points.length === 0) return false;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return (
+    maxX + margin >= viewport.minX &&
+    minX - margin <= viewport.maxX &&
+    maxY + margin >= viewport.minY &&
+    minY - margin <= viewport.maxY
+  );
+}
+
+export interface SmartAlignmentGuide {
+  orientation: 'v' | 'h';
+  pos: number;
+  start: number;
+  end: number;
+}
+
+/**
+ * Compute Apple Freeform / Figma-style edge & center-line magnetic snap guides
+ * while dragging a card across the journal canvas.
+ */
+export function computeSmartSnap(
+  draggingBox: { x: number; y: number; w: number; h: number },
+  otherNodes: CanvasNodeRecord[],
+  excludeIds: Set<string>,
+  threshold = 7,
+): { snappedX: number; snappedY: number; guides: SmartAlignmentGuide[] } {
+  const dragXs = [
+    { offset: 0, val: draggingBox.x },
+    { offset: draggingBox.w / 2, val: draggingBox.x + draggingBox.w / 2 },
+    { offset: draggingBox.w, val: draggingBox.x + draggingBox.w },
+  ];
+  const dragYs = [
+    { offset: 0, val: draggingBox.y },
+    { offset: draggingBox.h / 2, val: draggingBox.y + draggingBox.h / 2 },
+    { offset: draggingBox.h, val: draggingBox.y + draggingBox.h },
+  ];
+
+  let bestDx: { dist: number; delta: number; guidePos: number; refMinY: number; refMaxY: number } | null = null;
+  let bestDy: { dist: number; delta: number; guidePos: number; refMinX: number; refMaxX: number } | null = null;
+
+  for (const n of otherNodes) {
+    if (excludeIds.has(n.id) || n.deletedAt) continue;
+    const sz = estimateNodeSize(n);
+    const refXs = [n.x, n.x + sz.w / 2, n.x + sz.w];
+    const refYs = [n.y, n.y + sz.h / 2, n.y + sz.h];
+
+    for (const dxItem of dragXs) {
+      for (const rx of refXs) {
+        const dist = Math.abs(rx - dxItem.val);
+        if (dist <= threshold && (!bestDx || dist < bestDx.dist)) {
+          bestDx = {
+            dist,
+            delta: rx - dxItem.val,
+            guidePos: rx,
+            refMinY: n.y,
+            refMaxY: n.y + sz.h,
+          };
+        }
+      }
+    }
+
+    for (const dyItem of dragYs) {
+      for (const ry of refYs) {
+        const dist = Math.abs(ry - dyItem.val);
+        if (dist <= threshold && (!bestDy || dist < bestDy.dist)) {
+          bestDy = {
+            dist,
+            delta: ry - dyItem.val,
+            guidePos: ry,
+            refMinX: n.x,
+            refMaxX: n.x + sz.w,
+          };
+        }
+      }
+    }
+  }
+
+  const snappedX = bestDx ? Math.round(draggingBox.x + bestDx.delta) : Math.round(draggingBox.x);
+  const snappedY = bestDy ? Math.round(draggingBox.y + bestDy.delta) : Math.round(draggingBox.y);
+  const guides: SmartAlignmentGuide[] = [];
+
+  if (bestDx) {
+    guides.push({
+      orientation: 'v',
+      pos: bestDx.guidePos,
+      start: Math.min(snappedY, bestDx.refMinY) - 24,
+      end: Math.max(snappedY + draggingBox.h, bestDx.refMaxY) + 24,
+    });
+  }
+  if (bestDy) {
+    guides.push({
+      orientation: 'h',
+      pos: bestDy.guidePos,
+      start: Math.min(snappedX, bestDy.refMinX) - 24,
+      end: Math.max(snappedX + draggingBox.w, bestDy.refMaxX) + 24,
+    });
+  }
+
+  return { snappedX, snappedY, guides };
+}

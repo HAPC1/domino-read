@@ -7,6 +7,35 @@ import type {
 import { formatDurationMinutes } from './date';
 import { traceSquircleCanvas } from './squircle';
 
+function triggerCanvasPngDownload(canvas: HTMLCanvasElement, filename: string): void {
+  const triggerAnchor = (href: string, revokeAfter: boolean) => {
+    const link = document.createElement('a');
+    link.download = filename;
+    link.href = href;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    if (revokeAfter) {
+      window.setTimeout(() => URL.revokeObjectURL(href), 2000);
+    }
+  };
+
+  if (typeof canvas.toBlob === 'function') {
+    canvas.toBlob((blob) => {
+      if (blob) {
+        const url = URL.createObjectURL(blob);
+        triggerAnchor(url, true);
+      } else {
+        triggerAnchor(canvas.toDataURL('image/png'), false);
+      }
+    }, 'image/png');
+    return;
+  }
+
+  triggerAnchor(canvas.toDataURL('image/png'), false);
+}
+
 export function buildPlanBookletMarkdown(
   plan: ReadingPlan,
   tiles: DominoTile[],
@@ -230,10 +259,7 @@ export function exportBookEpiloguePoster(input: {
     h - 132,
   );
 
-  const link = document.createElement('a');
-  link.download = `${input.title}-epilogue-poster.png`;
-  link.href = canvas.toDataURL('image/png');
-  link.click();
+  triggerCanvasPngDownload(canvas, `${input.title}-epilogue-poster.png`);
 }
 
 /**
@@ -348,10 +374,7 @@ export function exportQuoteSharePoster(input: {
     ctx.fill();
   });
 
-  const link = document.createElement('a');
-  link.download = `domino-read-quote-${input.dateKey}.png`;
-  link.href = canvas.toDataURL('image/png');
-  link.click();
+  triggerCanvasPngDownload(canvas, `domino-read-quote-${input.dateKey}.png`);
 }
 
 /**
@@ -600,8 +623,5 @@ export function exportPlanGraduationPoster(input: {
   ctx.font = '500 22px ui-monospace, SFMono-Regular, Menlo, monospace';
   ctx.fillText(new Date().toISOString().slice(0, 10), w - 270, h - 132);
 
-  const link = document.createElement('a');
-  link.download = `${plan.title}-graduation-poster.png`;
-  link.href = canvas.toDataURL('image/png');
-  link.click();
+  triggerCanvasPngDownload(canvas, `${plan.title}-graduation-poster.png`);
 }

@@ -1,3 +1,4 @@
+import MiniSearch from 'minisearch';
 import { db } from '../db/schema';
 import type {
   AIConfig,
@@ -64,6 +65,61 @@ function runWorkerChunking(book: BookRecord): Promise<BookChunk[]> {
 
 const activeIndexing = new Set<string>();
 
+interface CachedBookSearchIndex {
+  signature: string;
+  miniSearch: MiniSearch<{ id: string; text: string; chapterTitle: string; chapterIndex: number }>;
+  chunkMap: Map<string, BookChunk>;
+}
+
+const bookSearchIndexCache = new Map<string, CachedBookSearchIndex>();
+
+function getOrBuildBookMiniSearch(
+  bookId: string,
+  chunks: BookChunk[],
+): CachedBookSearchIndex {
+  const signature = `${chunks.length}:${chunks[0]?.id ?? ''}:${chunks[chunks.length - 1]?.id ?? ''}`;
+  const cached = bookSearchIndexCache.get(bookId);
+  if (cached && cached.signature === signature) {
+    return cached;
+  }
+
+  const miniSearch = new MiniSearch<{
+    id: string;
+    text: string;
+    chapterTitle: string;
+    chapterIndex: number;
+  }>({
+    fields: ['text', 'chapterTitle'],
+    storeFields: ['chapterIndex'],
+    tokenize: (str) => tokenizeText(str),
+    searchOptions: {
+      boost: { chapterTitle: 1.8, text: 1.0 },
+      fuzzy: 0.15,
+      prefix: true,
+    },
+  });
+
+  const chunkMap = new Map<string, BookChunk>();
+  const docs = chunks.map((c) => {
+    chunkMap.set(c.id, c);
+    return {
+      id: c.id,
+      text: c.text,
+      chapterTitle: c.chapterTitle,
+      chapterIndex: c.chapterIndex,
+    };
+  });
+  miniSearch.addAll(docs);
+
+  const entry: CachedBookSearchIndex = { signature, miniSearch, chunkMap };
+  if (bookSearchIndexCache.size >= 8) {
+    const oldest = bookSearchIndexCache.keys().next().value;
+    if (oldest) bookSearchIndexCache.delete(oldest);
+  }
+  bookSearchIndexCache.set(bookId, entry);
+  return entry;
+}
+
 export async function indexBookInBackground(
   book: BookRecord,
   aiConfig?: AIConfig,
@@ -109,6 +165,7 @@ export async function indexBookInBackground(
       });
     });
 
+    bookSearchIndexCache.delete(book.id);
     return chunks.length;
   } catch (err) {
     await db.books.update(book.id, { ragStatus: 'error' }).catch(() => {});
@@ -123,9 +180,36 @@ export async function searchBookChunks(
   query: string,
   topK = 4,
   queryEmbedding?: number[] | null,
+  maxChapterIndex?: number,
 ): Promise<BookChunk[]> {
-  const chunks = await db.bookChunks.where('bookId').equals(bookId).toArray();
+  const allChunks = await db.bookChunks.where('bookId').equals(bookId).toArray();
+  const chunks =
+    typeof maxChapterIndex === 'number'
+      ? allChunks.filter((c) => c.chapterIndex <= maxChapterIndex)
+      : allChunks;
   if (chunks.length === 0) return [];
+
+  // Primary path: MiniSearch (MIT) BM25 + prefix + fuzzy index powered by Intl.Segmenter Chinese tokenizer
+  if (!queryEmbedding || queryEmbedding.length === 0) {
+    const idx = getOrBuildBookMiniSearch(bookId, allChunks);
+    const hits = idx.miniSearch.search(query, {
+      filter:
+        typeof maxChapterIndex === 'number'
+          ? (res) => Number(res.chapterIndex ?? 0) <= maxChapterIndex
+          : undefined,
+    });
+    if (hits.length > 0) {
+      const matched: BookChunk[] = [];
+      for (const h of hits) {
+        const chunk = idx.chunkMap.get(String(h.id));
+        if (chunk) matched.push(chunk);
+        if (matched.length >= topK) break;
+      }
+      if (matched.length > 0) return matched;
+    }
+  }
+
+  // Hybrid vector + BM25 fallback (or when MiniSearch returns 0 hits)
   const ranked = rankHybridBM25AndVector(
     query,
     chunks,
@@ -264,6 +348,7 @@ export async function routeAndRetrieve(
   bookId: string,
   query: string,
   aiConfig?: AIConfig,
+  maxChapterIndex?: number,
 ): Promise<RetrievalContext> {
   const intent = classifyQueryIntent(query);
 
@@ -278,7 +363,7 @@ export async function routeAndRetrieve(
   const memLimit = intent === 'past_thought' ? 4 : intent === 'book_fact' ? 2 : 3;
 
   const [bookHits, puzzleHits, userMemories] = await Promise.all([
-    searchBookChunks(bookId, query, bookLimit, queryEmbedding),
+    searchBookChunks(bookId, query, bookLimit, queryEmbedding, maxChapterIndex),
     searchPuzzles(query, puzzleLimit, queryEmbedding),
     searchUserMemories(query, memLimit),
   ]);

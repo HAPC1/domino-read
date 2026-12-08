@@ -30,29 +30,50 @@ function loadInitialCloudPending(): boolean {
 
 export const DEFAULT_READING_SKILLS: ReadingSkill[] = DEFAULT_ACTIVE_READING_SKILLS;
 
+function createDefaultAIConfig(): AIConfig {
+  return {
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: '',
+    model: 'gpt-4o-mini',
+    fastModel: '',
+    embeddingModel: '',
+    dailyGoal: 1500,
+    persona: 'editor',
+    replyLength: 'standard',
+    antiSpoiler: true,
+    antiSlop: true,
+    socraticGuard: false,
+    collapseReasoning: true,
+    chatTemperature: 0.55,
+    extractionTemperature: 0.2,
+    customSystemAddon: '',
+    profiles: [],
+    activeProfileId: undefined,
+  };
+}
+
 function loadInitialAIConfig(): AIConfig {
+  const defaults = createDefaultAIConfig();
   try {
     const raw = localStorage.getItem(AI_CONFIG_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<AIConfig>;
       return {
-        baseUrl: parsed.baseUrl || 'https://api.openai.com/v1',
+        ...defaults,
+        ...parsed,
+        baseUrl: parsed.baseUrl || defaults.baseUrl,
         apiKey: parsed.apiKey || '',
-        model: parsed.model || 'gpt-4o-mini',
+        model: parsed.model || defaults.model,
+        fastModel: parsed.fastModel || '',
         embeddingModel: parsed.embeddingModel || '',
-        dailyGoal: parsed.dailyGoal || 1500,
+        dailyGoal: parsed.dailyGoal || defaults.dailyGoal,
+        profiles: Array.isArray(parsed.profiles) ? parsed.profiles : [],
       };
     }
   } catch {
     // ignore storage errors
   }
-  return {
-    baseUrl: 'https://api.openai.com/v1',
-    apiKey: '',
-    model: 'gpt-4o-mini',
-    embeddingModel: '',
-    dailyGoal: 1500,
-  };
+  return defaults;
 }
 
 function loadInitialDarkMode(): boolean {
@@ -313,16 +334,12 @@ export const useAppStore = create<AppState>((set) => ({
     try {
       localStorage.removeItem(AI_CONFIG_KEY);
       localStorage.removeItem(SKILLS_KEY);
+      localStorage.removeItem('domino_read_eval_history_v1');
     } catch {
       // ignore
     }
     set({
-      aiConfig: {
-        baseUrl: 'https://api.openai.com/v1',
-        apiKey: '',
-        model: 'gpt-4o-mini',
-        dailyGoal: 1500,
-      },
+      aiConfig: createDefaultAIConfig(),
       readingSkills: DEFAULT_READING_SKILLS,
       activeBookId: null,
     });

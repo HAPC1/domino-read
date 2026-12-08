@@ -1,4 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowLeft,
   ArrowRight,
@@ -18,7 +29,9 @@ import {
   Mic,
   MicOff,
   Moon,
+  Pause,
   PenTool,
+  Play,
   Puzzle as PuzzleIcon,
   RefreshCw,
   Search,
@@ -30,8 +43,8 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { BookEpiloguePuzzlePage } from './BookEpiloguePuzzlePage';
-import { TouchAnnotationLayer } from './TouchAnnotationLayer';
+import { MysticGlyphIcon } from '../../components/MysticGlyphs';
+import { pickMysticGlyph } from '../../utils/mysticGlyphs';
 import {
   PuzzleDropSealOverlay,
   type SealedPuzzleCeremony,
@@ -55,10 +68,17 @@ import {
   generateChapterOutline,
   requestChatCompletionStream,
   requestEmbeddings,
+  type StreamMetrics,
 } from '../../services/ai';
-import { cloud, rebuildChaptersFromText } from '../../services/cloudSync';
+import {
+  buildCompanionSystemPrompt,
+  COMPANION_PERSONAS,
+  verifyCitationGrounding,
+} from '../../services/aiPrompts';
+import { cloud, CloudError, rebuildChaptersFromText } from '../../services/cloudSync';
 import { indexBookInBackground, routeAndRetrieve } from '../../services/rag';
 import { playDominoClack, playPageTurnSound } from '../../services/sound';
+import { copyTextSafely } from '../../utils/clipboard';
 import { buildBookChunks } from '../../workers/ragWorker';
 import {
   type PageMode,
@@ -81,8 +101,25 @@ import {
   formatDateTime,
   formatTimeOnly,
 } from '../../utils/date';
-import { exportQuoteSharePoster } from '../../utils/poster';
+import {
+  captureTextQuoteContext,
+  findTextQuoteInParagraph,
+} from '../../utils/textAnchor';
 import { tokenizeText } from '../../utils/tokenizer';
+import { VirtualScrollParagraphs } from './VirtualScrollParagraphs';
+
+const BookEpiloguePuzzlePage = lazy(() =>
+  import('./BookEpiloguePuzzlePage').then((m) => ({
+    default: m.BookEpiloguePuzzlePage,
+  })),
+);
+const TouchAnnotationLayer = lazy(() =>
+  import('./TouchAnnotationLayer').then((m) => ({
+    default: m.TouchAnnotationLayer,
+  })),
+);
+
+const EMPTY_STROKES: InkStrokeRecord[] = [];
 
 interface ReaderViewProps {
   onWordsUpdated: () => Promise<void>;
@@ -105,17 +142,17 @@ const PAPER_THEMES: Array<{
   bg: string;
   fg: string;
 }> = [
-  { key: 'snow', label: '极简白', bg: '#FFFFFF', fg: '#18181B' },
-  { key: 'fog', label: '柔雾灰', bg: '#F7F7F5', fg: '#27272A' },
-  { key: 'sage', label: '淡抹茶', bg: '#EEF4F0', fg: '#1E2D24' },
-  { key: 'parchment', label: '微暖米', bg: '#F9F6EE', fg: '#2C2822' },
-  { key: 'ink', label: '夜间炭', bg: '#111112', fg: '#E4E4E7' },
+  { key: 'snow', label: '纯棉白', bg: '#FAF8F4', fg: '#1C1A18' },
+  { key: 'fog', label: '宣纸石', bg: '#F1EDE5', fg: '#24211E' },
+  { key: 'sage', label: '尤加利', bg: '#E7ECE6', fg: '#1F2A23' },
+  { key: 'parchment', label: '温润宣', bg: '#EFE6D5', fg: '#29221B' },
+  { key: 'ink', label: '静夜墨', bg: '#151311', fg: '#E6DFD4' },
 ];
 
 const PAGE_MODES: Array<{ key: PageMode; label: string }> = [
-  { key: 'curl', label: '仿真' },
-  { key: 'slide', label: '平移' },
-  { key: 'scroll', label: '上下' },
+  { key: 'curl', label: '仿真卷页' },
+  { key: 'slide', label: '覆盖平移' },
+  { key: 'scroll', label: '上下滚动' },
 ];
 
 const SPREAD_GAP = 64;
@@ -136,44 +173,82 @@ function extractHighlightSegments(rawText: string): string[] {
     .filter((s) => s.length >= 2);
 }
 
-function findSegmentRangeInParagraph(
+interface CompiledHighlightSegment {
+  text: string;
+  firstToken: string;
+  regex: RegExp | null;
+}
+
+interface CompiledHighlight {
+  entry: BookHighlightEntry;
+  segments: CompiledHighlightSegment[];
+}
+
+function compileChapterHighlights(
+  highlights: BookHighlightEntry[],
+): CompiledHighlight[] {
+  const compiled: CompiledHighlight[] = [];
+  for (const h of highlights) {
+    if (!h.text || h.text.trim().length < 2) continue;
+    const rawSegs = extractHighlightSegments(h.text);
+    const segments: CompiledHighlightSegment[] = [];
+    for (const seg of rawSegs) {
+      const trimmed = seg.trim();
+      if (trimmed.length < 2) continue;
+      const parts = trimmed.split(/\s+/).filter(Boolean);
+      const firstToken = parts[0] || trimmed.slice(0, 2);
+      let regex: RegExp | null = null;
+      if (parts.length > 1) {
+        try {
+          const escapedParts = parts.map((part) =>
+            part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+          );
+          regex = new RegExp(escapedParts.join('\\s*'));
+        } catch {
+          regex = null;
+        }
+      }
+      segments.push({ text: seg, firstToken, regex });
+    }
+    if (segments.length > 0) {
+      compiled.push({ entry: h, segments });
+    }
+  }
+  return compiled;
+}
+
+function findCompiledSegmentRangeInParagraph(
   paragraph: string,
-  segment: string,
+  segment: CompiledHighlightSegment,
   fromIndex: number,
 ): { start: number; end: number } | null {
-  const exactIdx = paragraph.indexOf(segment, fromIndex);
+  const exactIdx = paragraph.indexOf(segment.text, fromIndex);
   if (exactIdx !== -1) {
-    return { start: exactIdx, end: exactIdx + segment.length };
+    return { start: exactIdx, end: exactIdx + segment.text.length };
   }
 
-  // Fallback for iOS Safari / soft whitespace normalization (\s+ vs single spaces)
-  const trimmed = segment.trim();
-  if (trimmed.length < 2) return null;
-  const escapedParts = trimmed
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  if (escapedParts.length === 0) return null;
-  try {
-    const re = new RegExp(escapedParts.join('\\s*'));
-    const slice = paragraph.slice(fromIndex);
-    const match = re.exec(slice);
-    if (match && match[0].length >= 2) {
-      const start = fromIndex + match.index;
-      return { start, end: start + match[0].length };
-    }
-  } catch {
-    // ignore regex edge errors
+  // Fast literal pre-check: skip regex execution completely if the first token isn't even present
+  if (!segment.regex) return null;
+  if (segment.firstToken.length >= 2 && paragraph.indexOf(segment.firstToken, fromIndex) === -1) {
+    return null;
+  }
+
+  const slice = fromIndex === 0 ? paragraph : paragraph.slice(fromIndex);
+  const match = segment.regex.exec(slice);
+  if (match && match[0].length >= 2) {
+    const start = fromIndex + match.index;
+    return { start, end: start + match[0].length };
   }
   return null;
 }
 
 function renderParagraphWithHighlights(
   paragraph: string,
-  highlights: BookHighlightEntry[],
+  compiledHighlights: CompiledHighlight[],
   onClickHighlight: (entry: BookHighlightEntry) => void,
+  paragraphIndex?: number,
 ): React.ReactNode {
-  if (highlights.length === 0) return paragraph;
+  if (compiledHighlights.length === 0) return paragraph;
 
   const nodes: React.ReactNode[] = [];
   let cursor = 0;
@@ -186,11 +261,25 @@ function renderParagraphWithHighlights(
       entry: BookHighlightEntry;
     } | null = null;
 
-    for (const h of highlights) {
-      if (!h.text || h.text.trim().length < 2) continue;
-      const segments = extractHighlightSegments(h.text);
-      for (const seg of segments) {
-        const range = findSegmentRangeInParagraph(paragraph, seg, cursor);
+    for (const ch of compiledHighlights) {
+      for (const seg of ch.segments) {
+        const range =
+          findTextQuoteInParagraph(
+            paragraph,
+            {
+              quote: seg.text,
+              prefix: ch.entry.prefix,
+              suffix: ch.entry.suffix,
+              paragraphIndex: ch.entry.paragraphIndex,
+            },
+            cursor,
+            paragraphIndex,
+          ) ??
+          (typeof ch.entry.paragraphIndex === 'number' &&
+          typeof paragraphIndex === 'number' &&
+          ch.entry.paragraphIndex !== paragraphIndex
+            ? null
+            : findCompiledSegmentRangeInParagraph(paragraph, seg, cursor));
         if (range) {
           const matchLen = range.end - range.start;
           if (
@@ -199,13 +288,14 @@ function renderParagraphWithHighlights(
             (range.start === bestMatch.start &&
               matchLen > bestMatch.end - bestMatch.start)
           ) {
-            bestMatch = { start: range.start, end: range.end, entry: h };
+            bestMatch = { start: range.start, end: range.end, entry: ch.entry };
           }
         }
       }
     }
 
     if (!bestMatch) {
+      if (cursor === 0) return paragraph;
       nodes.push(paragraph.slice(cursor));
       break;
     }
@@ -236,7 +326,7 @@ function renderParagraphWithHighlights(
   return nodes;
 }
 
-export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
+export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   const {
     activeBookId,
     setActiveBookId,
@@ -272,7 +362,44 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     pendingReaderJump,
     setPendingReaderJump,
     showToast,
-  } = useAppStore();
+  } = useAppStore(
+    useShallow((s) => ({
+      activeBookId: s.activeBookId,
+      setActiveBookId: s.setActiveBookId,
+      setTab: s.setTab,
+      darkMode: s.darkMode,
+      toggleDarkMode: s.toggleDarkMode,
+      fontSize: s.fontSize,
+      setFontSize: s.setFontSize,
+      fontStyle: s.fontStyle,
+      toggleFontStyle: s.toggleFontStyle,
+      lineHeight: s.lineHeight,
+      setLineHeight: s.setLineHeight,
+      paragraphGap: s.paragraphGap,
+      setParagraphGap: s.setParagraphGap,
+      pageMarginX: s.pageMarginX,
+      setPageMarginX: s.setPageMarginX,
+      pageMode: s.pageMode,
+      setPageMode: s.setPageMode,
+      paperTheme: s.paperTheme,
+      setPaperTheme: s.setPaperTheme,
+      readerBrightness: s.readerBrightness,
+      setReaderBrightness: s.setReaderBrightness,
+      eyeCareWarmth: s.eyeCareWarmth,
+      toggleEyeCareWarmth: s.toggleEyeCareWarmth,
+      twoPageSpread: s.twoPageSpread,
+      toggleTwoPageSpread: s.toggleTwoPageSpread,
+      showParaBubbles: s.showParaBubbles,
+      toggleShowParaBubbles: s.toggleShowParaBubbles,
+      aiConfig: s.aiConfig,
+      readingSkills: s.readingSkills,
+      continuationQuote: s.continuationQuote,
+      setContinuationQuote: s.setContinuationQuote,
+      pendingReaderJump: s.pendingReaderJump,
+      setPendingReaderJump: s.setPendingReaderJump,
+      showToast: s.showToast,
+    })),
+  );
 
   const [book, setBook] = useState<BookRecord | null>(null);
   const [bookHighlights, setBookHighlights] = useState<BookHighlightEntry[]>([]);
@@ -283,16 +410,20 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   const [isWideViewport, setIsWideViewport] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 900 : false,
   );
+  const [isPhoneViewport, setIsPhoneViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 640 : false,
+  );
   const [pageIndex, setPageIndex] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
   const [pageWidth, setPageWidth] = useState(0);
   const [pageHeight, setPageHeight] = useState(0);
   const [curlAnim, setCurlAnim] = useState<'next' | 'prev' | null>(null);
+  const [dragOffsetX, setDragOffsetX] = useState(0);
 
   // WeRead-style 2-level HUD & drawers
   const [showHud, setShowHud] = useState(false);
   const [hydratingCloudText, setHydratingCloudText] = useState(false);
-  const [showTypography, setShowTypography] = useState(false);
+  const [hudPanel, setHudPanel] = useState<'progress' | 'brightness' | 'typography'>('progress');
   const [showToc, setShowToc] = useState(false);
   const [tocTab, setTocTab] = useState<'chapters' | 'bookmarks' | 'highlights' | 'puzzles'>('chapters');
   const [tocReversed, setTocReversed] = useState(false);
@@ -300,6 +431,15 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   const [bookSearchQuery, setBookSearchQuery] = useState('');
   const [showEpilogue, setShowEpilogue] = useState(false);
   const [annotateMode, setAnnotateMode] = useState(false);
+
+  // Auto-Reading (Readest / WeRead style): timed page-turn & smooth rAF auto-scroll
+  const [autoReadMode, setAutoReadMode] = useState<'off' | 'page' | 'scroll'>('off');
+  const [autoPageSec, setAutoPageSec] = useState(12);
+  const [autoScrollSpeed, setAutoScrollSpeed] = useState(48);
+  const [autoPaused, setAutoPaused] = useState(false);
+  const [autoResetSeq, setAutoResetSeq] = useState(0);
+  const autoScrollCarryRef = useRef(0);
+  const selectedQuoteMetaRef = useRef<{ paragraphIndex?: number; charOffset?: number }>({});
   const [expandedOutlineIds, setExpandedOutlineIds] = useState<Set<string>>(new Set());
   const [generatingOutlineIds, setGeneratingOutlineIds] = useState<Set<string>>(new Set());
   const [batchOutlineProgress, setBatchOutlineProgress] = useState<{
@@ -341,6 +481,21 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   const [activeQuoteForAI, setActiveQuoteForAI] = useState('');
   const [chatHistory, setChatHistory] = useState<ChatTurnSnapshot[]>([]);
   const [streamingContent, setStreamingContent] = useState('');
+  const [streamingReasoning, setStreamingReasoning] = useState('');
+  const [bookPersonaOverride, setBookPersonaOverride] = useState<
+    'socratic' | 'editor' | 'feynman' | 'literary' | null
+  >(null);
+  const [bookAntiSpoilerOverride, setBookAntiSpoilerOverride] = useState<boolean | null>(
+    null,
+  );
+  const [steeringBias, setSteeringBias] = useState<'shorter' | 'sharper' | null>(null);
+
+  useEffect(() => {
+    setBookPersonaOverride(null);
+    setBookAntiSpoilerOverride(null);
+    setSteeringBias(null);
+    setStreamingReasoning('');
+  }, [activeBookId]);
   const [chatInput, setChatInput] = useState('');
   const [interimChatVoice, setInterimChatVoice] = useState('');
   const [sending, setSending] = useState(false);
@@ -370,7 +525,15 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   const articleRef = useRef<HTMLElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const activeTocRowRef = useRef<HTMLDivElement | null>(null);
+  const touchStartRef = useRef<{
+    x: number;
+    y: number;
+    time: number;
+    lockedAxis: 'x' | 'y' | null;
+  } | null>(null);
+  const justSwipedRef = useRef(false);
+  const swipeResetTimerRef = useRef<number | null>(null);
   const awardedPagesRef = useRef<Set<string>>(new Set());
   const awardedWordsByChapterRef = useRef<Map<string, number>>(new Map());
   const pendingLastPageRef = useRef(false);
@@ -392,18 +555,36 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     return () => window.clearInterval(id);
   }, []);
 
-  // Track viewport width for 2-page spread threshold (>= 900px)
+  // Track viewport breakpoints (phone < 640px, 2-page spread >= 900px)
   useEffect(() => {
-    const onResize = () => setIsWideViewport(window.innerWidth >= 900);
+    const onResize = () => {
+      setIsWideViewport(window.innerWidth >= 900);
+      setIsPhoneViewport(window.innerWidth < 640);
+    };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  // Auto-scroll active chapter into center when opening TOC drawer (WeRead behavior)
+  useEffect(() => {
+    if (!showToc || tocTab !== 'chapters') return;
+    const raf = window.requestAnimationFrame(() => {
+      activeTocRowRef.current?.scrollIntoView({ block: 'center', behavior: 'auto' });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [showToc, tocTab]);
 
   const loadBookAndTodayChat = useCallback(async () => {
     const requestedBookId = activeBookId;
     let target = requestedBookId
       ? await db.books.get(requestedBookId)
-      : await db.books.toCollection().first();
+      : undefined;
+    if (target?.deletedAt) {
+      target = undefined;
+    }
+    if (!target) {
+      target = await db.books.filter((b) => !b.deletedAt).first();
+    }
     if (target) {
       setBook(target);
       if (target.id !== requestedBookId) setActiveBookId(target.id);
@@ -425,47 +606,45 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         !Array.isArray(target.chapters) ||
         target.chapters.length === 0 ||
         target.chapters.every((c) => c.paragraphs.length === 0);
-      const localChunkCount = await db.bookChunks.where('bookId').equals(target.id).count();
 
-      if (cloud.loggedIn && (needsChapters || localChunkCount === 0)) {
+      if (cloud.loggedIn && needsChapters) {
         if (target.contentKey) {
-          if (needsChapters) setHydratingCloudText(true);
+          setHydratingCloudText(true);
           try {
             const text = await cloud.fetchBookText(target);
             if (useAppStore.getState().activeBookId !== target.id) return;
             if (text) {
-              if (needsChapters) {
-                const chapters = rebuildChaptersFromText(text);
-                const now = Date.now();
-                target = { ...target, chapters, ragStatus: 'pending', updatedAt: now };
-                await db.books.update(target.id, {
-                  chapters,
-                  ragStatus: 'pending',
-                  updatedAt: now,
-                });
-                setBook(target);
-              }
-              if (localChunkCount === 0 || needsChapters) {
-                const targetId = target.id;
-                const chunks = buildBookChunks(targetId, target.chapters);
-                await db.transaction('rw', db.bookChunks, async () => {
-                  await db.bookChunks.where('bookId').equals(targetId).delete();
-                  if (chunks.length > 0) {
-                    await db.bookChunks.bulkPut(chunks);
-                  }
-                });
-              }
+              const chapters = rebuildChaptersFromText(text, target.cloudChapterManifest);
+              const now = Date.now();
+              target = { ...target, chapters, ragStatus: 'pending', updatedAt: now };
+              await db.books.update(target.id, {
+                chapters,
+                ragStatus: 'pending',
+                updatedAt: now,
+              });
+              setBook(target);
+              const targetId = target.id;
+              const chunks = buildBookChunks(targetId, target.chapters);
+              await db.transaction('rw', db.bookChunks, async () => {
+                await db.bookChunks.where('bookId').equals(targetId).delete();
+                if (chunks.length > 0) {
+                  await db.bookChunks.bulkPut(chunks);
+                }
+              });
             } else {
               showToast('这本书云端没有正文，请重新导入文件');
             }
-          } catch {
-            if (needsChapters) {
+          } catch (err) {
+            if (err instanceof CloudError && err.status === 401) {
+              useAppStore.getState().resetCloudState();
+              showToast('云存档登录已失效，请重新登录');
+            } else {
               showToast('云端正文拉取失败，请检查网络后重试');
             }
           } finally {
             setHydratingCloudText(false);
           }
-        } else if (needsChapters) {
+        } else {
           showToast('这本书云端没有正文，请重新导入文件');
         }
       }
@@ -606,11 +785,21 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     });
   }, [chatHistory, streamingContent]);
 
-  // Re-measure pagination once web fonts finish loading (prevents resume-page drift)
+  // Suppress full-screen body::after grain layer during reading for pure GPU fast-path
+  useEffect(() => {
+    document.body.classList.add('reader-active');
+    return () => {
+      document.body.classList.remove('reader-active');
+    };
+  }, []);
+
+  // Re-measure pagination once web fonts finish loading (skip if already loaded)
   useEffect(() => {
     let active = true;
-    const fonts = (document as Document & { fonts?: { ready: Promise<unknown> } }).fonts;
-    if (fonts?.ready) {
+    const fonts = (
+      document as Document & { fonts?: { status?: string; ready: Promise<unknown> } }
+    ).fonts;
+    if (fonts?.ready && fonts.status !== 'loaded') {
       void fonts.ready.then(() => {
         if (active) setFontsVersion((v) => v + 1);
       });
@@ -620,15 +809,68 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     };
   }, []);
 
+  const curlTimerRef = useRef<number | null>(null);
+  const [curlSeq, setCurlSeq] = useState(0);
+  const instantJumpRef = useRef(true);
+  const [sliderChapterDraft, setSliderChapterDraft] = useState<number | null>(null);
+  const pendingWordsRef = useRef<{ bookId: string; words: number }>({
+    bookId: '',
+    words: 0,
+  });
+  const wordsFlushTimerRef = useRef<number | null>(null);
+  const progressFlushRef = useRef<(() => void) | null>(null);
+
+  const flushPendingWords = useCallback(async () => {
+    if (wordsFlushTimerRef.current !== null) {
+      window.clearTimeout(wordsFlushTimerRef.current);
+      wordsFlushTimerRef.current = null;
+    }
+    const { bookId, words } = pendingWordsRef.current;
+    if (!bookId || words <= 0) return;
+    pendingWordsRef.current = { bookId: '', words: 0 };
+    try {
+      await recordReadingWords(bookId, words);
+      await onWordsUpdated();
+    } catch {
+      // ignore transient IDB flush error
+    }
+  }, [onWordsUpdated]);
+
   useEffect(() => {
-    return () => {
-      abortRef.current?.abort();
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden') {
+        progressFlushRef.current?.();
+        void flushPendingWords();
+      }
     };
-  }, []);
+    const onPageHide = () => {
+      progressFlushRef.current?.();
+      void flushPendingWords();
+    };
+    document.addEventListener('visibilitychange', onHidden);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onHidden);
+      window.removeEventListener('pagehide', onPageHide);
+      progressFlushRef.current?.();
+      void flushPendingWords();
+      if (curlTimerRef.current !== null) {
+        window.clearTimeout(curlTimerRef.current);
+        curlTimerRef.current = null;
+      }
+      if (swipeResetTimerRef.current !== null) {
+        window.clearTimeout(swipeResetTimerRef.current);
+        swipeResetTimerRef.current = null;
+      }
+      abortRef.current?.abort();
+      outlineAbortRef.current?.abort();
+    };
+  }, [flushPendingWords]);
 
   const isSpreadActive =
     isWideViewport && twoPageSpread && pageMode !== 'scroll';
   const columnGap = isSpreadActive ? SPREAD_GAP : SINGLE_GAP;
+  const effectiveMarginX = isPhoneViewport ? Math.min(pageMarginX, 22) : pageMarginX;
 
   const chapterIndex = book
     ? Math.max(0, Math.min(book.chapters.length - 1, book.lastChapterIndex || 0))
@@ -642,6 +884,98 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       (h) => !h.chapterId || h.chapterId === currentChapter.id || !chapterIds.has(h.chapterId),
     );
   }, [book, bookHighlights, currentChapter]);
+
+  const compiledChapterHighlights = useMemo(
+    () => compileChapterHighlights(chapterHighlights),
+    [chapterHighlights],
+  );
+
+  const chapterPuzzlesByPara = useMemo(() => {
+    const map = new Map<number, Puzzle[]>();
+    for (const p of bookPuzzles) {
+      if (p.chapterIndex !== chapterIndex) continue;
+      for (const c of p.citations) {
+        const list = map.get(c.paragraphIndex);
+        if (list) {
+          if (!list.includes(p)) list.push(p);
+        } else {
+          map.set(c.paragraphIndex, [p]);
+        }
+      }
+    }
+    return map;
+  }, [bookPuzzles, chapterIndex]);
+
+  const handleInspectHighlight = useCallback((entry: BookHighlightEntry) => {
+    setInspectedHighlight(entry);
+    setSelectedQuote('');
+  }, []);
+
+  const renderSingleParagraph = useCallback(
+    (para: string, pIdx: number) => {
+      const notedHighlights = chapterHighlights.filter((h) => Boolean(h.note));
+      const paraNotes =
+        notedHighlights.length > 0
+          ? notedHighlights.filter((h) => para.includes(h.text))
+          : [];
+      const paraPuzzles = chapterPuzzlesByPara.get(pIdx) ?? [];
+      const hasBubble =
+        showParaBubbles && (paraNotes.length > 0 || paraPuzzles.length > 0);
+
+      return (
+        <p
+          key={pIdx}
+          id={`para-${pIdx}`}
+          className={pageMode === 'scroll' ? 'reader-scroll-para' : undefined}
+          style={{ textIndent: '2em', marginBottom: `${paragraphGap}em` }}
+        >
+          {renderParagraphWithHighlights(
+            para,
+            compiledChapterHighlights,
+            handleInspectHighlight,
+            pIdx,
+          )}
+          {hasBubble && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setInspectedBubble({ notes: paraNotes, puzzles: paraPuzzles });
+              }}
+              className="inline-flex items-center gap-0.5 ml-1.5 px-1.5 py-0.5 rounded-full align-middle text-[10px] font-mono select-none transition hover:opacity-80"
+              style={{
+                textIndent: 0,
+                backgroundColor: 'var(--tint-matcha-soft)',
+                color: 'var(--tint-matcha-ink)',
+              }}
+              title="查看我的想法与拼图"
+            >
+              <MessageCircle className="w-2.5 h-2.5" />
+              <span>{paraNotes.length + paraPuzzles.length}</span>
+            </button>
+          )}
+        </p>
+      );
+    },
+    [
+      chapterHighlights,
+      chapterPuzzlesByPara,
+      compiledChapterHighlights,
+      handleInspectHighlight,
+      pageMode,
+      paragraphGap,
+      showParaBubbles,
+    ],
+  );
+
+  // Memoize the entire chapter body so pageIndex, curlAnim, clockText, HUD, and AI streaming
+  // do ZERO paragraph/highlight work during page flips!
+  const renderedChapterParagraphs = useMemo(() => {
+    if (!currentChapter) return null;
+    return currentChapter.paragraphs.map((para, pIdx) =>
+      renderSingleParagraph(para, pIdx),
+    );
+  }, [currentChapter, renderSingleParagraph]);
 
   // Per-chapter marker counts for the 3-in-1 TOC drawer
   const chapterMarkerCounts = useMemo(() => {
@@ -708,7 +1042,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           setInspectedHighlight(null);
           setInspectedBubble(null);
           setShowHud(false);
-          setShowTypography(false);
+          setHudPanel('progress');
           const rect = sel.getRangeAt(0).getBoundingClientRect();
           const midX = rect.left + rect.width / 2;
           setSelectionSide(midX < window.innerWidth / 2 ? 'left' : 'right');
@@ -722,65 +1056,97 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     };
   }, []);
 
-  // Measure paginated viewport width & height via ResizeObserver
+  // Measure paginated viewport width & height via rAF-coalesced ResizeObserver
   useEffect(() => {
     const el = viewportRef.current;
     if (!el || pageMode === 'scroll') return;
 
-    const updateSize = () => {
-      const w = el.clientWidth;
-      const h = el.clientHeight;
-      if (w > 0) setPageWidth(w);
-      if (h > 0) setPageHeight(h);
+    let rafId: number | null = null;
+    const applySize = () => {
+      rafId = null;
+      const w = Math.round(el.clientWidth);
+      const h = Math.round(el.clientHeight);
+      if (w > 0) setPageWidth((prev) => (prev === w ? prev : w));
+      if (h > 0) setPageHeight((prev) => (prev === h ? prev : h));
     };
-    updateSize();
+    const scheduleSize = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(applySize);
+    };
+    applySize();
 
     if (typeof ResizeObserver !== 'undefined') {
-      const ro = new ResizeObserver(updateSize);
+      const ro = new ResizeObserver(scheduleSize);
       ro.observe(el);
-      return () => ro.disconnect();
+      return () => {
+        ro.disconnect();
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+      };
     }
-    window.addEventListener('resize', updateSize);
-    return () => window.removeEventListener('resize', updateSize);
+    window.addEventListener('resize', scheduleSize);
+    return () => {
+      window.removeEventListener('resize', scheduleSize);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
   }, [pageMode, isSpreadActive, book?.id]);
 
+  // O(log P) binary search over monotonic paragraph positions (replaces 400+ linear getBoundingClientRect scans)
   const findFirstVisibleParagraphIndex = useCallback(
     (currentPageIdx: number, step: number): number | null => {
-      if (!currentChapter || currentChapter.paragraphs.length === 0) return null;
+      const count = currentChapter?.paragraphs.length ?? 0;
+      if (count === 0) return null;
       if (pageMode === 'scroll') {
         const container = scrollContainerRef.current;
         if (!container) return null;
-        const cRect = container.getBoundingClientRect();
-        for (let i = 0; i < currentChapter.paragraphs.length; i++) {
-          const el = document.getElementById(`para-${i}`);
-          if (!el) continue;
-          const r = el.getBoundingClientRect();
-          if (r.bottom > cRect.top + 8) return i;
+        const threshold = container.getBoundingClientRect().top + 8;
+        let lo = 0;
+        let hi = count - 1;
+        let ans = 0;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const el = document.getElementById(`para-${mid}`);
+          if (!el) {
+            lo = mid + 1;
+            continue;
+          }
+          if (el.getBoundingClientRect().bottom > threshold) {
+            ans = mid;
+            hi = mid - 1;
+          } else {
+            lo = mid + 1;
+          }
         }
-        return 0;
+        return ans;
       }
       const track = trackRef.current;
       if (!track || step <= 0) return null;
-      const trackRect = track.getBoundingClientRect();
+      const trackLeft = track.getBoundingClientRect().left;
       const pageStartOffset = currentPageIdx * step - 8;
-      for (let i = 0; i < currentChapter.paragraphs.length; i++) {
-        const el = document.getElementById(`para-${i}`);
-        if (!el) continue;
-        const r = el.getBoundingClientRect();
-        // trackRef itself carries translate3d(-pageIndex * step), so r.left - trackRect.left
-        // is already the exact offset from the start of the multi-column track.
-        const offsetFromTrackStart = r.left - trackRect.left;
+      let lo = 0;
+      let hi = count - 1;
+      let ans = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const el = document.getElementById(`para-${mid}`);
+        if (!el) {
+          lo = mid + 1;
+          continue;
+        }
+        const offsetFromTrackStart = el.getBoundingClientRect().left - trackLeft;
         if (offsetFromTrackStart >= pageStartOffset) {
-          return i;
+          ans = mid;
+          hi = mid - 1;
+        } else {
+          lo = mid + 1;
         }
       }
-      return 0;
+      return ans;
     },
     [currentChapter, pageMode],
   );
 
-  // Recompute totalPages whenever content or typography changes
-  useEffect(() => {
+  // Recompute totalPages synchronously before paint via useLayoutEffect (zero backward-switch flash)
+  useLayoutEffect(() => {
     if (pageMode === 'scroll' || !trackRef.current || pageWidth <= 0) {
       if (pageMode === 'scroll') {
         setTotalPages(1);
@@ -788,58 +1154,57 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       }
       return;
     }
-    const raf = window.requestAnimationFrame(() => {
-      const track = trackRef.current;
-      if (!track || pageWidth <= 0) return;
-      const step = pageWidth + columnGap;
-      const computed = Math.max(
-        1,
-        Math.round((track.scrollWidth + columnGap) / step),
+    const track = trackRef.current;
+    const step = pageWidth + columnGap;
+    const computed = Math.max(
+      1,
+      Math.round((track.scrollWidth + columnGap) / step),
+    );
+    setTotalPages((prev) => (prev === computed ? prev : computed));
+
+    const resolveParaPage = (paraIdx: number): number | null => {
+      const el = document.getElementById(`para-${paraIdx}`);
+      if (!el) return null;
+      const trackRect = track.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const offsetFromTrackStart = elRect.left - trackRect.left;
+      return Math.max(
+        0,
+        Math.min(computed - 1, Math.floor(Math.max(0, offsetFromTrackStart) / step)),
       );
-      setTotalPages(computed);
+    };
 
-      const resolveParaPage = (paraIdx: number): number | null => {
-        const el = document.getElementById(`para-${paraIdx}`);
-        if (!el) return null;
-        const trackRect = track.getBoundingClientRect();
-        const elRect = el.getBoundingClientRect();
-        const offsetFromTrackStart = elRect.left - trackRect.left;
-        return Math.max(
-          0,
-          Math.min(computed - 1, Math.floor(Math.max(0, offsetFromTrackStart) / step)),
-        );
-      };
-
-      if (pendingLastPageRef.current) {
-        pendingLastPageRef.current = false;
-        hasRestoredInitialPosRef.current = true;
-        setPageIndex(computed - 1);
-      } else if (!hasRestoredInitialPosRef.current) {
-        const paraPage =
-          pendingRestoreParaRef.current !== null && pendingRestoreParaRef.current > 0
-            ? resolveParaPage(pendingRestoreParaRef.current)
-            : null;
-        const fallbackPage = pendingRestorePageRef.current ?? 0;
-        const restoreIdx =
-          paraPage !== null
-            ? paraPage
-            : Math.max(0, Math.min(computed - 1, fallbackPage));
-        hasRestoredInitialPosRef.current = true;
-        pendingRestorePageRef.current = null;
-        pendingRestoreParaRef.current = null;
-        setPageIndex(restoreIdx);
-      } else if (visibleParaAnchorRef.current !== null && visibleParaAnchorRef.current > 0) {
-        const anchoredPage = resolveParaPage(visibleParaAnchorRef.current);
-        if (anchoredPage !== null) {
-          setPageIndex(anchoredPage);
-        } else {
-          setPageIndex((prev) => Math.min(prev, computed - 1));
-        }
+    if (pendingLastPageRef.current) {
+      pendingLastPageRef.current = false;
+      hasRestoredInitialPosRef.current = true;
+      instantJumpRef.current = true;
+      setPageIndex(computed - 1);
+    } else if (!hasRestoredInitialPosRef.current) {
+      const paraPage =
+        pendingRestoreParaRef.current !== null && pendingRestoreParaRef.current > 0
+          ? resolveParaPage(pendingRestoreParaRef.current)
+          : null;
+      const fallbackPage = pendingRestorePageRef.current ?? 0;
+      const restoreIdx =
+        paraPage !== null
+          ? paraPage
+          : Math.max(0, Math.min(computed - 1, fallbackPage));
+      hasRestoredInitialPosRef.current = true;
+      pendingRestorePageRef.current = null;
+      pendingRestoreParaRef.current = null;
+      instantJumpRef.current = true;
+      setPageIndex(restoreIdx);
+    } else if (visibleParaAnchorRef.current !== null && visibleParaAnchorRef.current > 0) {
+      const anchoredPage = resolveParaPage(visibleParaAnchorRef.current);
+      instantJumpRef.current = true;
+      if (anchoredPage !== null) {
+        setPageIndex(anchoredPage);
       } else {
         setPageIndex((prev) => Math.min(prev, computed - 1));
       }
-    });
-    return () => window.cancelAnimationFrame(raf);
+    } else {
+      setPageIndex((prev) => Math.min(prev, computed - 1));
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     pageMode,
@@ -852,39 +1217,41 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     fontStyle,
     lineHeight,
     paragraphGap,
-    pageMarginX,
+    effectiveMarginX,
     chapterHighlights.length,
     showParaBubbles,
     fontsVersion,
   ]);
 
-  // Persist exact paginated pageIndex + paragraph anchor to IndexedDB whenever user turns pages
+  // Debounce paginated progress persistence AFTER page-turn animation settles (650ms + immediate flush on hide/unmount)
   useEffect(() => {
     if (!book || pageMode === 'scroll' || !hasRestoredInitialPosRef.current || pageWidth <= 0) {
       return;
     }
+    const bookId = book.id;
     const step = pageWidth + columnGap;
-    const raf = window.requestAnimationFrame(() => {
-      const visPara = findFirstVisibleParagraphIndex(pageIndex, step);
-      if (visPara !== null) {
-        visibleParaAnchorRef.current = visPara;
-      }
-    });
-    const timer = window.setTimeout(() => {
+    let saved = false;
+    const persistNow = () => {
+      if (saved) return;
+      saved = true;
       const visPara =
         findFirstVisibleParagraphIndex(pageIndex, step) ??
         visibleParaAnchorRef.current ??
         0;
       visibleParaAnchorRef.current = visPara;
-      void db.books.update(book.id, {
+      void db.books.update(bookId, {
         lastPageIndex: pageIndex,
         lastParagraphIndex: visPara,
         lastReadAt: Date.now(),
       });
-    }, 60);
+    };
+    progressFlushRef.current = persistNow;
+    const timer = window.setTimeout(persistNow, 650);
     return () => {
-      window.cancelAnimationFrame(raf);
       window.clearTimeout(timer);
+      if (progressFlushRef.current === persistNow) {
+        progressFlushRef.current = null;
+      }
     };
   }, [book?.id, pageIndex, pageMode, pageWidth, columnGap, findFirstVisibleParagraphIndex]);
 
@@ -949,6 +1316,88 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
 
   const turnPageRef = useRef<(delta: 1 | -1) => Promise<void>>(async () => {});
 
+  // Auto-Reading engine: (1) Timed page-turn via setTimeout chain, (2) Smooth rAF auto-scroll
+  // Respects all iOS safeguards: pauses on visibilitychange, selection, HUD, TOC, AI panel, annotation, or epilogue.
+  const isAutoReadBlocked =
+    autoPaused ||
+    showHud ||
+    showToc ||
+    showBookSearch ||
+    Boolean(aiPanelSide) ||
+    Boolean(selectedQuote) ||
+    showNoteComposer ||
+    annotateMode ||
+    showEpilogue;
+
+  useEffect(() => {
+    if (autoReadMode !== 'page' || isAutoReadBlocked || !book) return;
+    if (document.visibilityState === 'hidden') return;
+
+    let timer: number | null = null;
+    const schedule = () => {
+      timer = window.setTimeout(() => {
+        if (document.visibilityState === 'hidden') return;
+        void turnPageRef.current(1);
+      }, Math.max(3, autoPageSec) * 1000);
+    };
+    schedule();
+
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') {
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+      } else if (timer === null) {
+        schedule();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [autoReadMode, isAutoReadBlocked, autoPageSec, pageIndex, chapterIndex, autoResetSeq, book]);
+
+  useEffect(() => {
+    if (autoReadMode !== 'scroll' || isAutoReadBlocked || !book) return;
+    let rafId = 0;
+    let lastTime = performance.now();
+    autoScrollCarryRef.current = 0;
+
+    const tick = (now: number) => {
+      const container = scrollContainerRef.current;
+      if (document.visibilityState === 'hidden' || !container) {
+        lastTime = now;
+        rafId = window.requestAnimationFrame(tick);
+        return;
+      }
+      // Clamp delta to 100ms so returning from iOS background/lock-screen never jumps a whole page
+      const deltaMs = Math.min(100, Math.max(0, now - lastTime));
+      lastTime = now;
+      autoScrollCarryRef.current += (autoScrollSpeed * deltaMs) / 1000;
+      const stepPx = Math.floor(autoScrollCarryRef.current);
+      if (stepPx >= 1) {
+        autoScrollCarryRef.current -= stepPx;
+        const maxTop = container.scrollHeight - container.clientHeight;
+        if (container.scrollTop + stepPx >= maxTop - 2) {
+          if (chapterIndex < book.chapters.length - 1) {
+            void navigateChapter(chapterIndex + 1);
+            return;
+          }
+          setAutoReadMode('off');
+          showToast('已自动滚动至全书末尾');
+          return;
+        }
+        container.scrollTop += stepPx;
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [autoReadMode, isAutoReadBlocked, autoScrollSpeed, chapterIndex, book, showToast]);
+
   // Keyboard shortcuts for pagination & Escape
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -959,11 +1408,12 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         return;
       }
       if (e.key === 'Escape') {
+        setAutoReadMode('off');
         setAnnotateMode(false);
         setAiPanelSide(null);
         setShowToc(false);
         setShowBookSearch(false);
-        setShowTypography(false);
+        setHudPanel('progress');
         setShowHud(false);
         setSelectedQuote('');
         setInspectedHighlight(null);
@@ -1010,19 +1460,35 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           {hydratingCloudText ? '正在从云端拉取正文...' : '这本书当前设备暂无正文'}
         </p>
         {!hydratingCloudText && (
-          <p className="text-xs max-w-sm" style={{ color: 'var(--text-muted)' }}>
+          <p className="text-xs max-w-sm leading-relaxed" style={{ color: 'var(--text-muted)' }}>
             {book.contentKey
-              ? '请检查网络连接后重试，或重新导入原电子书文件。'
+              ? '正文可能尚未同步完成，点击下方按钮可立即重新拉取；若仍失败，请在本机重新导入原文件。'
               : '该书仅同步了元数据（如超过 15MB 或未上传正文），请在本机重新导入原文件。'}
           </p>
         )}
-        <button
-          type="button"
-          onClick={() => setTab('bookshelf')}
-          className="btn-primary px-5 py-2.5 rounded-full text-xs font-medium"
-        >
-          返回 3D 书廊
-        </button>
+        <div className="flex flex-wrap items-center justify-center gap-2.5">
+          {!hydratingCloudText && book.contentKey && (
+            <button
+              type="button"
+              onClick={() => void loadBookAndTodayChat()}
+              className="btn-primary px-5 py-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>重新从云端拉取正文</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setTab('bookshelf')}
+            className={
+              !hydratingCloudText && book.contentKey
+                ? 'btn-ghost px-5 py-2.5 rounded-full text-xs font-medium'
+                : 'btn-primary px-5 py-2.5 rounded-full text-xs font-medium'
+            }
+          >
+            返回 3D 书廊
+          </button>
+        </div>
       </div>
     );
   }
@@ -1046,29 +1512,25 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     }
     const prevChapter = book.chapters[chapterIndex];
     const nextChunks = [...book.readChunkIds];
+    let remainingWordsToAward = 0;
     if (prevChapter && !nextChunks.includes(prevChapter.id)) {
       nextChunks.push(prevChapter.id);
       const alreadyAwarded =
         awardedWordsByChapterRef.current.get(prevChapter.id) ?? 0;
-      const remainingWords = Math.max(0, prevChapter.charCount - alreadyAwarded);
-      if (remainingWords > 0) {
-        await recordReadingWords(book.id, remainingWords);
-        await onWordsUpdated();
-      }
+      remainingWordsToAward = Math.max(0, prevChapter.charCount - alreadyAwarded);
       awardedWordsByChapterRef.current.delete(prevChapter.id);
     }
+
     const bounded = Math.max(0, Math.min(book.chapters.length - 1, nextIdx));
-    const targetPage = typeof opts?.targetPageIndex === 'number' ? Math.max(0, opts.targetPageIndex) : 0;
+    const targetPage =
+      typeof opts?.targetPageIndex === 'number'
+        ? Math.max(0, opts.targetPageIndex)
+        : 0;
     const now = Date.now();
-    await db.books.update(book.id, {
-      lastChapterIndex: bounded,
-      lastPageIndex: targetPage,
-      lastParagraphIndex: 0,
-      lastScrollTop: 0,
-      lastReadAt: now,
-      readChunkIds: nextChunks,
-      updatedAt: now,
-    });
+    const bookId = book.id;
+
+    // Update UI synchronously FIRST (zero 80-350ms IDB stall before chapter paints!)
+    instantJumpRef.current = true;
     visibleParaAnchorRef.current = null;
     pendingRestoreParaRef.current = null;
     if (typeof opts?.targetPageIndex === 'number') {
@@ -1079,7 +1541,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       hasRestoredInitialPosRef.current = true;
     }
     setBook((prev) =>
-      prev && prev.id === book.id
+      prev && prev.id === bookId
         ? {
             ...prev,
             lastChapterIndex: bounded,
@@ -1096,18 +1558,46 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     setInspectedHighlight(null);
     setInspectedBubble(null);
     setShowToc(false);
+    setSliderChapterDraft(null);
+    setDragOffsetX(0);
     setPageIndex(targetPage);
+
+    // Flush batched page words + remaining chapter words & persist chapter in background
+    if (remainingWordsToAward > 0) {
+      pendingWordsRef.current = {
+        bookId,
+        words:
+          (pendingWordsRef.current.bookId === bookId
+            ? pendingWordsRef.current.words
+            : 0) + remainingWordsToAward,
+      };
+    }
+    void flushPendingWords();
+    void db.books.update(bookId, {
+      lastChapterIndex: bounded,
+      lastPageIndex: targetPage,
+      lastParagraphIndex: 0,
+      lastScrollTop: 0,
+      lastReadAt: now,
+      readChunkIds: nextChunks,
+      updatedAt: now,
+    });
   }
 
   function triggerCurlAnimation(dir: 'next' | 'prev') {
     if (pageMode !== 'curl') return;
+    if (curlTimerRef.current !== null) {
+      window.clearTimeout(curlTimerRef.current);
+    }
     setCurlAnim(dir);
-    window.setTimeout(() => {
-      setCurlAnim((cur) => (cur === dir ? null : cur));
-    }, 430);
+    setCurlSeq((s) => s + 1);
+    curlTimerRef.current = window.setTimeout(() => {
+      curlTimerRef.current = null;
+      setCurlAnim(null);
+    }, 370);
   }
 
-  async function awardCurrentPageWords(targetPageIdx: number) {
+  function awardCurrentPageWords(targetPageIdx: number) {
     if (!book || !currentChapter || totalPages <= 0) return;
     if (book.readChunkIds.includes(currentChapter.id)) return;
     const key = `${currentChapter.id}_${targetPageIdx}`;
@@ -1127,8 +1617,23 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       currentChapter.id,
       alreadyAwarded + delta,
     );
-    await recordReadingWords(book.id, delta);
-    await onWordsUpdated();
+    // Batch word writes across rapid flips (1s idle + guaranteed flush on chapter/hide/unmount)
+    if (pendingWordsRef.current.bookId && pendingWordsRef.current.bookId !== book.id) {
+      void flushPendingWords();
+    }
+    pendingWordsRef.current = {
+      bookId: book.id,
+      words:
+        (pendingWordsRef.current.bookId === book.id
+          ? pendingWordsRef.current.words
+          : 0) + delta,
+    };
+    if (wordsFlushTimerRef.current !== null) {
+      window.clearTimeout(wordsFlushTimerRef.current);
+    }
+    wordsFlushTimerRef.current = window.setTimeout(() => {
+      void flushPendingWords();
+    }, 1000);
   }
 
   async function turnPage(delta: 1 | -1) {
@@ -1137,6 +1642,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     setInspectedHighlight(null);
     setInspectedBubble(null);
     setShowNoteComposer(false);
+    instantJumpRef.current = false;
 
     if (delta === 1) {
       if (pageIndex < totalPages - 1) {
@@ -1144,11 +1650,11 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         setPageIndex(nextPage);
         triggerCurlAnimation('next');
         playPageTurnSound();
-        void awardCurrentPageWords(nextPage);
+        awardCurrentPageWords(nextPage);
       } else if (chapterIndex < book.chapters.length - 1) {
         triggerCurlAnimation('next');
         playPageTurnSound();
-        await navigateChapter(chapterIndex + 1);
+        void navigateChapter(chapterIndex + 1);
       } else {
         playDominoClack(6);
         setShowEpilogue(true);
@@ -1164,7 +1670,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       pendingLastPageRef.current = true;
       triggerCurlAnimation('prev');
       playPageTurnSound();
-      await navigateChapter(chapterIndex - 1);
+      void navigateChapter(chapterIndex - 1);
     } else {
       showToast('已是全书第一页');
     }
@@ -1172,6 +1678,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   turnPageRef.current = turnPage;
 
   function handleArticleClick(e: React.MouseEvent<HTMLElement>) {
+    if (justSwipedRef.current) return;
     const sel = window.getSelection()?.toString().trim() ?? '';
     if (sel.length >= 2) return;
     const target = e.target as HTMLElement | null;
@@ -1185,7 +1692,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     }
     if (showHud) {
       setShowHud(false);
-      setShowTypography(false);
+      setHudPanel('progress');
       return;
     }
 
@@ -1237,39 +1744,150 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   }
 
   function handleTouchStart(e: React.TouchEvent<HTMLElement>) {
+    if (
+      e.touches.length !== 1 ||
+      pageMode === 'scroll' ||
+      showHud ||
+      showToc ||
+      showBookSearch ||
+      annotateMode ||
+      Boolean(aiPanelSide)
+    ) {
+      touchStartRef.current = null;
+      return;
+    }
     const touch = e.touches[0];
     if (!touch) return;
-    touchStartRef.current = { x: touch.clientX, y: touch.clientY };
+    touchStartRef.current = {
+      x: touch.clientX,
+      y: touch.clientY,
+      time: Date.now(),
+      lockedAxis: null,
+    };
+  }
+
+  function handleTouchMove(e: React.TouchEvent<HTMLElement>) {
+    const start = touchStartRef.current;
+    if (!start || pageMode === 'scroll' || showHud || e.touches.length !== 1) return;
+    const sel = window.getSelection()?.toString().trim() ?? '';
+    if (sel.length >= 2) {
+      touchStartRef.current = null;
+      if (dragOffsetX !== 0) setDragOffsetX(0);
+      return;
+    }
+    const touch = e.touches[0];
+    if (!touch) return;
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+
+    if (start.lockedAxis === null) {
+      if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+      if (Math.abs(dx) > Math.abs(dy) * 1.25) {
+        start.lockedAxis = 'x';
+      } else {
+        start.lockedAxis = 'y';
+        return;
+      }
+    }
+
+    if (start.lockedAxis === 'x') {
+      const atVeryFirst = chapterIndex === 0 && pageIndex === 0;
+      const atVeryLast =
+        book !== null &&
+        chapterIndex >= book.chapters.length - 1 &&
+        pageIndex >= totalPages - 1;
+      let offset = dx;
+      if ((atVeryFirst && dx > 0) || (atVeryLast && dx < 0)) {
+        offset = dx * 0.28;
+      }
+      const maxOffset = pageWidth > 0 ? pageWidth * 0.85 : 320;
+      setDragOffsetX(Math.max(-maxOffset, Math.min(maxOffset, offset)));
+    }
+  }
+
+  function handleTouchCancel() {
+    touchStartRef.current = null;
+    if (dragOffsetX !== 0) setDragOffsetX(0);
   }
 
   function handleTouchEnd(e: React.TouchEvent<HTMLElement>) {
     handleSelection();
-    if (pageMode === 'scroll' || !touchStartRef.current || showHud) return;
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    if (dragOffsetX !== 0) setDragOffsetX(0);
+
+    if (pageMode === 'scroll' || !start || showHud) return;
     const sel = window.getSelection()?.toString().trim() ?? '';
-    if (sel.length >= 2) {
-      touchStartRef.current = null;
-      return;
-    }
+    if (sel.length >= 2) return;
+
     const touch = e.changedTouches[0];
     if (!touch) return;
-    const dx = touch.clientX - touchStartRef.current.x;
-    const dy = touch.clientY - touchStartRef.current.y;
-    touchStartRef.current = null;
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    const elapsed = Math.max(1, Date.now() - start.time);
+    const velocity = Math.abs(dx) / elapsed;
 
-    if (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.25) {
-      void turnPage(dx < 0 ? 1 : -1);
+    const isHorizontalSwipe =
+      start.lockedAxis === 'x' ||
+      (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.25);
+
+    if (isHorizontalSwipe) {
+      justSwipedRef.current = true;
+      if (swipeResetTimerRef.current !== null) {
+        window.clearTimeout(swipeResetTimerRef.current);
+      }
+      swipeResetTimerRef.current = window.setTimeout(() => {
+        justSwipedRef.current = false;
+        swipeResetTimerRef.current = null;
+      }, 220);
+
+      const threshold = Math.max(46, pageWidth * 0.16);
+      if (Math.abs(dx) > threshold || (Math.abs(dx) > 24 && velocity > 0.35)) {
+        void turnPage(dx < 0 ? 1 : -1);
+      }
     }
+  }
+
+  function captureSelectionMeta(selection: Selection | null) {
+    if (!selection || selection.rangeCount === 0) return;
+    const range = selection.getRangeAt(0);
+    const startNode = range.startContainer;
+    const el =
+      startNode.nodeType === Node.ELEMENT_NODE
+        ? (startNode as Element)
+        : startNode.parentElement;
+    const pEl = el?.closest('p[id^="para-"]');
+    if (!pEl) {
+      selectedQuoteMetaRef.current = {};
+      return;
+    }
+    const paraIdx = Number.parseInt(pEl.id.slice(5), 10);
+    if (!Number.isFinite(paraIdx)) {
+      selectedQuoteMetaRef.current = {};
+      return;
+    }
+    let charOffset: number | undefined;
+    try {
+      const preRange = document.createRange();
+      preRange.selectNodeContents(pEl);
+      preRange.setEnd(range.startContainer, range.startOffset);
+      charOffset = preRange.toString().length;
+    } catch {
+      charOffset = undefined;
+    }
+    selectedQuoteMetaRef.current = { paragraphIndex: paraIdx, charOffset };
   }
 
   function handleSelection() {
     const selection = window.getSelection();
     const txt = selection?.toString().trim() ?? '';
     if (txt.length >= 2) {
+      captureSelectionMeta(selection);
       setSelectedQuote(txt);
       setInspectedHighlight(null);
       setInspectedBubble(null);
       setShowHud(false);
-      setShowTypography(false);
+      setHudPanel('progress');
 
       // Detect whether selection occurred on the left or right half for Smart Page-Over AI
       if (selection && selection.rangeCount > 0) {
@@ -1295,7 +1913,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     setSelectedQuote('');
     setInspectedHighlight(null);
     setShowHud(false);
-    setShowTypography(false);
+    setHudPanel('progress');
     window.getSelection()?.removeAllRanges();
     playDominoClack(2);
   }
@@ -1335,6 +1953,14 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     const chosenColor = colorOverride ?? highlightColor;
     const cleanQuote = selectedQuote.replace(/\u00a0/g, ' ').trim();
     if (cleanQuote.length < 2) return;
+    const meta = selectedQuoteMetaRef.current;
+    const targetPara =
+      typeof meta.paragraphIndex === 'number'
+        ? currentChapter.paragraphs[meta.paragraphIndex]
+        : undefined;
+    const quoteCtx = targetPara
+      ? captureTextQuoteContext(targetPara, cleanQuote, meta.charOffset)
+      : {};
     await appendHighlight({
       id: createId('hl'),
       bookId: book.id,
@@ -1342,9 +1968,13 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       chapterId: currentChapter.id,
       color: chosenColor,
       text: cleanQuote,
+      prefix: quoteCtx.prefix,
+      suffix: quoteCtx.suffix,
+      paragraphIndex: meta.paragraphIndex,
       note: noteText?.trim() || undefined,
       createdAt: Date.now(),
     });
+    selectedQuoteMetaRef.current = {};
     setSelectedQuote('');
     setShowNoteComposer(false);
     setNoteDraft('');
@@ -1386,13 +2016,24 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
     setActiveQuoteForAI('');
     setSending(true);
     setStreamingContent('');
+    setStreamingReasoning('');
 
     const controller = new AbortController();
     abortRef.current = controller;
 
-    // Include the underlined/quoted phrase in RAG retrieval so Book & Puzzle RAG lock onto it
+    const effectivePersona = bookPersonaOverride ?? aiConfig.persona ?? 'editor';
+    const effectiveAntiSpoiler =
+      bookAntiSpoilerOverride ??
+      (effectivePersona === 'literary' ? true : aiConfig.antiSpoiler !== false);
+
+    // Include the underlined/quoted phrase in RAG retrieval; hard-filter future chapters when Anti-Spoiler is ON!
     const ragQuery = quotedText ? `${quotedText} ${q}` : q;
-    const retrieval = await routeAndRetrieve(book.id, ragQuery, aiConfig);
+    const retrieval = await routeAndRetrieve(
+      book.id,
+      ragQuery,
+      aiConfig,
+      effectiveAntiSpoiler ? chapterIndex : undefined,
+    );
 
     // Build exact local reading context anchored on the underlined quote OR the currently visible page!
     let localContext = '';
@@ -1456,16 +2097,26 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       .map((m) => `- ${m.content}`)
       .join('\n');
 
-    const systemPrompt = [
-      `你正在陪用户精读《${book.title}》，当前位于「${currentChapter?.title ?? '正文'}」（第 ${pageIndex + 1}/${totalPages} 屏）。`,
-      '请基于下方提供的【当前阅读页及划线周边原文】给出克制、敏锐且有启发性的回答。若引用书中内容请标注「来自原文」，若结合用户过往拼图请标注「来自你过去的想法」，严禁把个人偏好当成书内事实。',
-      localContext ? `\n【当前阅读页及划线周边原文】\n${localContext}` : '',
-      ragBookBlock ? `\n【全书 RAG 补充召回】\n${ragBookBlock}` : '',
-      ragPuzzleBlock ? `\n【对话记忆 RAG 召回】\n${ragPuzzleBlock}` : '',
-      userMemBlock ? `\n【用户阅读画像（仅作启发参考）】\n${userMemBlock}` : '',
-    ].join('\n');
+    const systemPrompt = buildCompanionSystemPrompt({
+      bookTitle: book.title,
+      chapterTitle: currentChapter?.title ?? '正文',
+      chapterIndex,
+      pageLabel: `第 ${pageIndex + 1}/${totalPages} 屏`,
+      localContext,
+      ragBookBlock,
+      ragPuzzleBlock,
+      userMemBlock,
+      config: aiConfig,
+      personaOverride: effectivePersona,
+      antiSpoilerOverride: effectiveAntiSpoiler,
+      steeringBias,
+    });
+    const usedBias = steeringBias;
+    if (usedBias) setSteeringBias(null);
 
     let accumulated = '';
+    let accumulatedReasoning = '';
+    let liveMetrics: StreamMetrics | null = null;
     try {
       const liveReply = await requestChatCompletionStream(
         aiConfig,
@@ -1478,6 +2129,13 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           onDelta: (delta) => {
             accumulated += delta;
             setStreamingContent(accumulated);
+          },
+          onReasoningDelta: (delta) => {
+            accumulatedReasoning += delta;
+            setStreamingReasoning(accumulatedReasoning);
+          },
+          onMetrics: (m) => {
+            liveMetrics = m;
           },
         },
       );
@@ -1496,6 +2154,12 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 : '对话结束后可点击右上角「存为拼图」沉淀到本书知识拼图墙；登录后可使用公共测试 AI，或在设置里填自己的 Key。',
             ].join('\n\n');
 
+      const grounding = verifyCitationGrounding(finalText, [
+        localContext,
+        ...retrieval.bookHits.map((h) => h.text),
+      ]);
+      const capturedMetrics = liveMetrics as StreamMetrics | null;
+
       const assistantTurn: ChatTurnSnapshot = {
         role: 'assistant',
         content: finalText,
@@ -1507,9 +2171,24 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           topicTitle: p.topicTitle,
           dateKey: p.dateKey,
         })),
+        ...(accumulatedReasoning.trim()
+          ? {
+              reasoning: accumulatedReasoning.trim(),
+              reasoningMs: capturedMetrics?.reasoningMs,
+            }
+          : {}),
+        ...(capturedMetrics
+          ? {
+              ttftMs: capturedMetrics.ttftMs,
+              charsPerSec: capturedMetrics.charsPerSec,
+            }
+          : {}),
+        groundingStatus: grounding.status,
+        groundedCount: grounding.groundedCount,
       };
       setChatHistory((prev) => [...prev, assistantTurn]);
       setStreamingContent('');
+      setStreamingReasoning('');
       setUnsavedTurns((n) => n + 2);
       await appendChatTurns([userTurn, assistantTurn]);
     } catch (err) {
@@ -1519,6 +2198,9 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           content: `${accumulated.trim()}\n\n[已中断]`,
           timestamp: Date.now(),
           bookId: book.id,
+          ...(accumulatedReasoning.trim()
+            ? { reasoning: accumulatedReasoning.trim() }
+            : {}),
         };
         setChatHistory((prev) => [...prev, partialTurn]);
         await appendChatTurns([userTurn, partialTurn]);
@@ -1532,6 +2214,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         setChatHistory((prev) => [...prev, errTurn]);
       }
       setStreamingContent('');
+      setStreamingReasoning('');
     } finally {
       setSending(false);
       abortRef.current = null;
@@ -1835,16 +2518,27 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
   const leftPageNum = isSpreadActive ? pageIndex * 2 + 1 : pageIndex + 1;
   const rightPageNum = Math.min(totalDisplayPages, pageIndex * 2 + 2);
 
+  const currentSavedStrokes = book.inkAnnotations?.[currentPageKey] ?? EMPTY_STROKES;
+  const shouldMountAnnotationLayer = annotateMode || currentSavedStrokes.length > 0;
+
   if (showEpilogue) {
     return (
       <div className={effectivePaperClass}>
-        <BookEpiloguePuzzlePage
-          book={book}
-          puzzles={bookPuzzles}
-          onBackToBook={() => setShowEpilogue(false)}
-          onBookUpdated={loadBookAndTodayChat}
-          onToast={showToast}
-        />
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 flex items-center justify-center text-xs opacity-60">
+              正在准备终章拼图页…
+            </div>
+          }
+        >
+          <BookEpiloguePuzzlePage
+            book={book}
+            puzzles={bookPuzzles}
+            onBackToBook={() => setShowEpilogue(false)}
+            onBookUpdated={loadBookAndTodayChat}
+            onToast={showToast}
+          />
+        </Suspense>
       </div>
     );
   }
@@ -1857,57 +2551,61 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         color: 'var(--paper-fg)',
       }}
     >
-      {/* Touch / Apple Pencil Freehand Annotation Layer + Smart Sentence Recognition */}
-      <TouchAnnotationLayer
-        active={annotateMode}
-        pageKey={currentPageKey}
-        savedStrokes={book.inkAnnotations?.[currentPageKey] ?? []}
-        onStrokesChange={handlePageStrokesChange}
-        onExit={() => setAnnotateMode(false)}
-        onEnterAI={(sentence, side) => {
-          setAnnotateMode(false);
-          const oppositeSide: 'left' | 'right' = isSpreadActive
-            ? side === 'left'
-              ? 'right'
-              : 'left'
-            : 'right';
-          openSmartAI(sentence, oppositeSide);
-        }}
-        onSaveHighlight={async (sentence, colorKey) => {
-          if (!currentChapter) return;
-          const cleanSentence = sentence.replace(/\u00a0/g, ' ').trim();
-          if (cleanSentence.length < 2) return;
-          await appendHighlight({
-            id: createId('hl'),
-            bookId: book.id,
-            bookTitle: book.title,
-            chapterId: currentChapter.id,
-            color: colorKey,
-            text: cleanSentence,
-            createdAt: Date.now(),
-          });
-          playDominoClack(3);
-          setBookHighlights(await getHighlightsByBook(book.id));
-          showToast('已将识别句段存为高亮');
-        }}
-      />
+      {/* Touch / Apple Pencil Freehand Annotation Layer (lazily mounted only when active or page has ink) */}
+      {shouldMountAnnotationLayer && (
+        <Suspense fallback={null}>
+          <TouchAnnotationLayer
+            active={annotateMode}
+            pageKey={currentPageKey}
+            savedStrokes={currentSavedStrokes}
+            onStrokesChange={handlePageStrokesChange}
+            onExit={() => setAnnotateMode(false)}
+            onEnterAI={(sentence, side) => {
+              setAnnotateMode(false);
+              const oppositeSide: 'left' | 'right' = isSpreadActive
+                ? side === 'left'
+                  ? 'right'
+                  : 'left'
+                : 'right';
+              openSmartAI(sentence, oppositeSide);
+            }}
+            onSaveHighlight={async (sentence, colorKey) => {
+              if (!currentChapter) return;
+              const cleanSentence = sentence.replace(/\u00a0/g, ' ').trim();
+              if (cleanSentence.length < 2) return;
+              await appendHighlight({
+                id: createId('hl'),
+                bookId: book.id,
+                bookTitle: book.title,
+                chapterId: currentChapter.id,
+                color: colorKey,
+                text: cleanSentence,
+                createdAt: Date.now(),
+              });
+              playDominoClack(3);
+              setBookHighlights(await getHighlightsByBook(book.id));
+              showToast('已将识别句段存为高亮');
+            }}
+          />
+        </Suspense>
+      )}
 
-      {/* Software Brightness Dim & Eye-Care Warmth Overlay (zero pointer interference) */}
+      {/* Software Brightness Dim & Eye-Care Warmth Overlay (pure composite opacity, zero 9999px shadow) */}
       <PuzzleDropSealOverlay
         ceremony={sealedCeremony}
         onDone={() => setSealedCeremony(null)}
       />
-      {(readerBrightness < 100 || eyeCareWarmth) && (
+      {eyeCareWarmth && (
         <div
-          className="fixed inset-0 z-30 pointer-events-none transition-all duration-200"
+          className="fixed inset-0 z-30 pointer-events-none"
+          style={{ backgroundColor: 'rgba(255, 210, 140, 0.14)' }}
+        />
+      )}
+      {readerBrightness < 100 && (
+        <div
+          className="fixed inset-0 z-30 pointer-events-none"
           style={{
-            backgroundColor: eyeCareWarmth
-              ? `rgba(255, 210, 140, 0.14)`
-              : 'transparent',
-            boxShadow:
-              readerBrightness < 100
-                ? `inset 0 0 0 9999px rgba(0, 0, 0, ${((100 - readerBrightness) / 145).toFixed(3)})`
-                : undefined,
+            backgroundColor: `rgba(0, 0, 0, ${((100 - readerBrightness) / 145).toFixed(3)})`,
           }}
         />
       )}
@@ -1965,27 +2663,34 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         onClick={handleArticleClick}
         onMouseUp={handleSelection}
         onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchCancel}
         className="relative flex-1 min-h-0 py-2 overflow-hidden"
         style={{
-          paddingLeft: `${pageMarginX}px`,
-          paddingRight: `${pageMarginX}px`,
+          paddingLeft: `${effectiveMarginX}px`,
+          paddingRight: `${effectiveMarginX}px`,
+          touchAction: 'pan-y',
         }}
       >
-        {/* Subtle Center Book-Fold Shadow in 2-Page Spread Mode */}
+        {/* Tactile Center Book-Spine Binding Gutter Shadow in 2-Page Spread Mode */}
         {isSpreadActive && (
           <div
-            className="pointer-events-none absolute inset-y-4 left-1/2 -translate-x-1/2 w-10 z-10"
-            style={{
-              background:
-                'linear-gradient(90deg, transparent 0%, rgba(24,24,27,0.035) 48%, rgba(24,24,27,0.06) 50%, rgba(24,24,27,0.025) 54%, transparent 100%)',
-            }}
-          />
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-2 left-1/2 -translate-x-1/2 w-16 z-10 reader-spread-gutter"
+          >
+            {/* Whisper-fine sewn spine centerline */}
+            <div
+              className="absolute inset-y-6 left-1/2 -translate-x-1/2 w-px opacity-30"
+              style={{ backgroundColor: 'var(--paper-border)' }}
+            />
+          </div>
         )}
 
-        {/* Curl Animation Overlay */}
+        {/* Curl Animation Overlay (keyed by curlSeq so rapid flips restart smoothly) */}
         {curlAnim && pageMode === 'curl' && (
           <div
+            key={curlSeq}
             className={`pointer-events-none absolute inset-0 z-10 ${
               curlAnim === 'next' ? 'page-curl-next' : 'page-curl-prev'
             }`}
@@ -2014,61 +2719,44 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
             }}
             className="h-full overflow-y-auto max-w-2xl mx-auto pb-20 pr-1"
           >
-            <h2
-              className={`text-xl sm:text-2xl font-bold mb-6 tracking-tight ${
-                fontStyle === 'serif' ? 'font-serif-reading' : ''
-              }`}
-            >
-              {currentChapter?.title}
-            </h2>
+            <div className="mb-7 space-y-2.5">
+              <div
+                className="inline-flex items-center gap-2.5 opacity-60"
+                style={{ color: 'var(--paper-fg)' }}
+              >
+                <MysticGlyphIcon kind={pickMysticGlyph(chapterIndex)} size={16} />
+                <span className="text-[10px] font-mono tracking-[0.22em] uppercase">
+                  CH · {String(chapterIndex + 1).padStart(2, '0')}
+                </span>
+              </div>
+              <h2
+                className={`text-xl sm:text-2xl font-semibold tracking-tight ${
+                  fontStyle === 'serif' ? 'font-serif-reading' : 'font-editorial'
+                }`}
+              >
+                {currentChapter?.title}
+              </h2>
+              <div
+                className="w-10 h-px opacity-45"
+                style={{ backgroundColor: 'var(--paper-fg)' }}
+              />
+            </div>
             <div
               className={fontStyle === 'serif' ? 'font-serif-reading' : ''}
               style={{ fontSize: `${fontSize}px`, lineHeight }}
             >
-              {currentChapter?.paragraphs.map((para, pIdx) => {
-                const paraNotes = chapterHighlights.filter(
-                  (h) => h.note && para.includes(h.text),
-                );
-                const paraPuzzles = bookPuzzles.filter(
-                  (p) =>
-                    p.chapterIndex === chapterIndex &&
-                    p.citations.some((c) => c.paragraphIndex === pIdx),
-                );
-                const hasBubble =
-                  showParaBubbles && (paraNotes.length > 0 || paraPuzzles.length > 0);
-
-                return (
-                  <p
-                    key={pIdx}
-                    id={`para-${pIdx}`}
-                    style={{ textIndent: '2em', marginBottom: `${paragraphGap}em` }}
-                  >
-                    {renderParagraphWithHighlights(para, chapterHighlights, (entry) => {
-                      setInspectedHighlight(entry);
-                      setSelectedQuote('');
-                    })}
-                    {hasBubble && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setInspectedBubble({ notes: paraNotes, puzzles: paraPuzzles });
-                        }}
-                        className="inline-flex items-center gap-0.5 ml-1.5 px-1.5 py-0.5 rounded-full align-middle text-[10px] font-mono select-none transition hover:opacity-80"
-                        style={{
-                          textIndent: 0,
-                          backgroundColor: 'var(--tint-matcha-soft)',
-                          color: 'var(--tint-matcha-ink)',
-                        }}
-                        title="查看我的想法与拼图"
-                      >
-                        <MessageCircle className="w-2.5 h-2.5" />
-                        <span>{paraNotes.length + paraPuzzles.length}</span>
-                      </button>
-                    )}
-                  </p>
-                );
-              })}
+              {currentChapter && currentChapter.paragraphs.length > 120 ? (
+                <VirtualScrollParagraphs
+                  scrollElementRef={scrollContainerRef}
+                  count={currentChapter.paragraphs.length}
+                  estimateSize={Math.round(fontSize * lineHeight * 3.4)}
+                  renderItem={(idx) =>
+                    renderSingleParagraph(currentChapter.paragraphs[idx], idx)
+                  }
+                />
+              ) : (
+                renderedChapterParagraphs
+              )}
             </div>
             <div className="mt-10 pt-6 border-t flex items-center justify-between" style={{ borderColor: 'var(--paper-border)' }}>
               <button
@@ -2103,61 +2791,34 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 lineHeight,
                 transform:
                   pageWidth > 0
-                    ? `translate3d(-${pageIndex * (pageWidth + columnGap)}px, 0, 0)`
+                    ? `translate3d(${-(pageIndex * (pageWidth + columnGap)) + dragOffsetX}px, 0, 0)`
                     : undefined,
                 transition:
-                  pageMode === 'slide'
-                    ? 'transform 0.34s cubic-bezier(0.22, 1, 0.36, 1)'
-                    : 'transform 0.16s ease-out',
+                  dragOffsetX !== 0 || instantJumpRef.current || pageMode === 'curl'
+                    ? 'none'
+                    : 'transform 0.28s cubic-bezier(0.22, 1, 0.36, 1)',
+                willChange: pageMode === 'slide' || dragOffsetX !== 0 ? 'transform' : undefined,
               }}
             >
-              <h2 className="text-xl sm:text-2xl font-bold mb-5 tracking-tight break-after-avoid">
-                {currentChapter?.title}
-              </h2>
-              {currentChapter?.paragraphs.map((para, pIdx) => {
-                const paraNotes = chapterHighlights.filter(
-                  (h) => h.note && para.includes(h.text),
-                );
-                const paraPuzzles = bookPuzzles.filter(
-                  (p) =>
-                    p.chapterIndex === chapterIndex &&
-                    p.citations.some((c) => c.paragraphIndex === pIdx),
-                );
-                const hasBubble =
-                  showParaBubbles && (paraNotes.length > 0 || paraPuzzles.length > 0);
-
-                return (
-                  <p
-                    key={pIdx}
-                    id={`para-${pIdx}`}
-                    style={{ textIndent: '2em', marginBottom: `${paragraphGap}em` }}
-                  >
-                    {renderParagraphWithHighlights(para, chapterHighlights, (entry) => {
-                      setInspectedHighlight(entry);
-                      setSelectedQuote('');
-                    })}
-                    {hasBubble && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setInspectedBubble({ notes: paraNotes, puzzles: paraPuzzles });
-                        }}
-                        className="inline-flex items-center gap-0.5 ml-1.5 px-1.5 py-0.5 rounded-full align-middle text-[10px] font-mono select-none transition hover:opacity-80"
-                        style={{
-                          textIndent: 0,
-                          backgroundColor: 'var(--tint-matcha-soft)',
-                          color: 'var(--tint-matcha-ink)',
-                        }}
-                        title="查看我的想法与拼图"
-                      >
-                        <MessageCircle className="w-2.5 h-2.5" />
-                        <span>{paraNotes.length + paraPuzzles.length}</span>
-                      </button>
-                    )}
-                  </p>
-                );
-              })}
+              <div className="mb-6 space-y-2 break-after-avoid">
+                <div
+                  className="inline-flex items-center gap-2 opacity-60"
+                  style={{ color: 'var(--paper-fg)' }}
+                >
+                  <MysticGlyphIcon kind={pickMysticGlyph(chapterIndex)} size={15} />
+                  <span className="text-[10px] font-mono tracking-[0.22em] uppercase">
+                    CH · {String(chapterIndex + 1).padStart(2, '0')}
+                  </span>
+                </div>
+                <h2 className="font-editorial text-xl sm:text-2xl font-semibold tracking-tight break-after-avoid">
+                  {currentChapter?.title}
+                </h2>
+                <div
+                  className="w-9 h-px opacity-40"
+                  style={{ backgroundColor: 'var(--paper-fg)' }}
+                />
+              </div>
+              {renderedChapterParagraphs}
             </div>
           </div>
         )}
@@ -2196,12 +2857,82 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
         )}
       </div>
 
+      {/* Whisper-light Floating Auto-Reading Control Pill */}
+      {autoReadMode !== 'off' && !showHud && !selectedQuote && !aiPanelSide && (
+        <div
+          className="fixed bottom-11 left-1/2 -translate-x-1/2 z-30 px-2.5 py-1.5 rounded-full border backdrop-blur-2xl shadow-lg flex items-center gap-1.5 text-[11px] max-w-[calc(100vw-24px)]"
+          style={{
+            marginBottom: 'var(--safe-bottom)',
+            backgroundColor: 'color-mix(in srgb, var(--surface) 90%, transparent)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text)',
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={() => setAutoPaused((p) => !p)}
+            aria-label={autoPaused ? '继续自动阅读' : '暂停自动阅读'}
+            className="w-7 h-7 rounded-full inline-flex items-center justify-center transition hover:bg-[var(--surface-2)]"
+            style={{ color: 'var(--tint-matcha-ink)' }}
+          >
+            {autoPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (autoReadMode === 'page') {
+                setAutoPageSec((s) => Math.min(60, s + 2));
+                setAutoResetSeq((v) => v + 1);
+              } else {
+                setAutoScrollSpeed((s) => Math.max(20, s - 12));
+              }
+            }}
+            className="px-2 py-1 rounded-full hover:bg-[var(--surface-2)] font-mono"
+            title="减速"
+          >
+            慢
+          </button>
+
+          <span className="font-mono tabular-nums px-1 opacity-80 whitespace-nowrap">
+            {autoReadMode === 'page' ? `${autoPageSec}s/页` : `${autoScrollSpeed}px/s`}
+          </span>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (autoReadMode === 'page') {
+                setAutoPageSec((s) => Math.max(4, s - 2));
+                setAutoResetSeq((v) => v + 1);
+              } else {
+                setAutoScrollSpeed((s) => Math.min(160, s + 12));
+              }
+            }}
+            className="px-2 py-1 rounded-full hover:bg-[var(--surface-2)] font-mono"
+            title="加速"
+          >
+            快
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAutoReadMode('off')}
+            aria-label="退出自动阅读"
+            className="w-7 h-7 rounded-full inline-flex items-center justify-center hover:bg-[var(--surface-2)]"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* ==================================================================== */}
       {/* Crisp 1-Row Floating Highlight Capsule (on text selection)           */}
       {/* ==================================================================== */}
       {selectedQuote && !showNoteComposer && (
         <div
-          className="fixed bottom-8 left-1/2 -translate-x-1/2 z-40 px-2.5 py-2 rounded-full border backdrop-blur-2xl flex items-center gap-1.5 shadow-xl max-w-[94vw] overflow-x-auto"
+          className="fixed bottom-8 left-1/2 -translate-x-1/2 z-40 px-2.5 py-2 rounded-full border backdrop-blur-2xl flex items-center gap-1.5 shadow-xl max-w-[calc(100vw-20px)] overflow-x-auto no-scrollbar"
           style={{
             marginBottom: 'var(--safe-bottom)',
             backgroundColor: 'color-mix(in srgb, var(--surface) 92%, transparent)',
@@ -2247,14 +2978,18 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           <button
             type="button"
             onClick={() => {
-              exportQuoteSharePoster({
-                quote: selectedQuote,
-                bookTitle: book.title,
-                dateKey: formatDateKey(),
-              });
+              const quoteText = selectedQuote;
+              const bookTitle = book.title;
               setSelectedQuote('');
               window.getSelection()?.removeAllRanges();
-              showToast('已生成 Ins 风金句分享图');
+              void import('../../utils/poster').then(({ exportQuoteSharePoster }) => {
+                exportQuoteSharePoster({
+                  quote: quoteText,
+                  bookTitle,
+                  dateKey: formatDateKey(),
+                });
+                showToast('已生成 Ins 风金句分享图');
+              });
             }}
             className="px-2.5 py-1 rounded-full text-xs inline-flex items-center gap-1 shrink-0 hover:bg-[var(--surface-2)] transition"
           >
@@ -2265,10 +3000,12 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
           <button
             type="button"
             onClick={() => {
-              void navigator.clipboard?.writeText(selectedQuote);
+              const quoteToCopy = selectedQuote;
               setSelectedQuote('');
               window.getSelection()?.removeAllRanges();
-              showToast('已复制原文');
+              void copyTextSafely(quoteToCopy).then((ok) => {
+                showToast(ok ? '已复制原文' : '复制失败，请手动复制');
+              });
             }}
             className="p-1.5 rounded-full shrink-0 hover:bg-[var(--surface-2)] transition"
             title="复制"
@@ -2396,13 +3133,18 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
               <button
                 type="button"
                 onClick={() => {
-                  exportQuoteSharePoster({
-                    quote: inspectedHighlight.text,
-                    bookTitle: book.title,
-                    dateKey: formatDateKey(),
-                    note: inspectedHighlight.note,
+                  const text = inspectedHighlight.text;
+                  const note = inspectedHighlight.note;
+                  const bookTitle = book.title;
+                  void import('../../utils/poster').then(({ exportQuoteSharePoster }) => {
+                    exportQuoteSharePoster({
+                      quote: text,
+                      bookTitle,
+                      dateKey: formatDateKey(),
+                      note,
+                    });
+                    showToast('已生成金句分享图');
                   });
-                  showToast('已生成金句分享图');
                 }}
                 className="btn-ghost px-2.5 py-1 rounded-full text-[11px] inline-flex items-center gap-1"
               >
@@ -2483,23 +3225,24 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
             <button
               type="button"
               onClick={() => setTab('bookshelf')}
-              className="inline-flex items-center gap-1.5 text-xs font-medium hover:opacity-75 transition"
+              className="inline-flex items-center gap-1 text-xs font-medium hover:opacity-75 transition whitespace-nowrap shrink-0"
             >
-              <ChevronLeft className="w-4 h-4" />
-              <span>返回书廊</span>
+              <ChevronLeft className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">返回书廊</span>
+              <span className="sm:hidden">书廊</span>
             </button>
 
-            <span className="text-xs font-semibold truncate max-w-[45%]">
+            <span className="text-xs font-semibold truncate min-w-0 flex-1 text-center px-1">
               {book.title}
             </span>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={() => void handleToggleBookmark()}
                 aria-label={existingPageBookmark ? '移除书签' : '添加书签'}
                 title={existingPageBookmark ? '移除当前页书签' : '为当前页添加书签'}
-                className="w-8 h-8 rounded-full inline-flex items-center justify-center hover:bg-[var(--surface-2)] transition"
+                className="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0 hover:bg-[var(--surface-2)] transition"
                 style={{
                   color: existingPageBookmark ? 'var(--tint-butter-ink)' : 'var(--text)',
                   backgroundColor: existingPageBookmark
@@ -2517,11 +3260,11 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 onClick={() => {
                   setAnnotateMode((v) => !v);
                   setShowHud(false);
-                  setShowTypography(false);
+                  setHudPanel('progress');
                   playDominoClack(2);
                 }}
                 aria-label="触屏批注模式"
-                className="px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1 transition"
+                className="px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1 transition whitespace-nowrap shrink-0"
                 style={{
                   backgroundColor: annotateMode
                     ? 'var(--tint-matcha-soft)'
@@ -2529,7 +3272,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                   color: annotateMode ? 'var(--tint-matcha-ink)' : 'var(--text)',
                 }}
               >
-                <PenTool className="w-3.5 h-3.5" />
+                <PenTool className="w-3.5 h-3.5 shrink-0" />
                 <span>批注</span>
               </button>
               <button
@@ -2539,7 +3282,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                   setShowHud(false);
                 }}
                 aria-label="书内搜索"
-                className="w-8 h-8 rounded-full inline-flex items-center justify-center hover:bg-[var(--surface-2)] transition"
+                className="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0 hover:bg-[var(--surface-2)] transition"
               >
                 <Search className="w-4 h-4" />
               </button>
@@ -2547,37 +3290,57 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 type="button"
                 onClick={() => openSmartAI(undefined, 'right')}
                 aria-label="打开 AI 伴读"
-                className="px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1"
+                className="px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0"
                 style={{
                   backgroundColor: 'var(--tint-lilac-soft)',
                   color: 'var(--tint-lilac-ink)',
                 }}
               >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>AI 伴读</span>
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">AI 伴读</span>
+                <span className="sm:hidden">AI</span>
               </button>
             </div>
           </div>
 
-          {/* Bottom Frosted 2-Level Drawer */}
+          {/* Bottom Frosted 2-Level WeRead Console */}
           <div
             className="fixed bottom-0 inset-x-0 z-40 border-t backdrop-blur-2xl rounded-t-[26px] shadow-2xl"
             style={{
-              paddingBottom: 'max(var(--safe-bottom), 12px)',
-              backgroundColor: 'color-mix(in srgb, var(--surface) 94%, transparent)',
+              paddingBottom: 'max(var(--safe-bottom), 10px)',
+              backgroundColor: 'color-mix(in srgb, var(--surface) 95%, transparent)',
               borderColor: 'var(--border)',
               color: 'var(--text)',
             }}
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Level 2: Typography, Brightness, Paper, Page-Turn, Spread Panel */}
-            {showTypography ? (
-              <div className="max-w-2xl mx-auto px-5 pt-5 pb-3 space-y-4">
-                {/* Brightness + Eye-Care */}
+            {/* Floating Chapter Preview Pill while dragging the progress slider */}
+            {hudPanel === 'progress' && sliderChapterDraft !== null && (
+              <div
+                className="pointer-events-none absolute -top-14 left-1/2 -translate-x-1/2 px-4 py-2 rounded-full border backdrop-blur-2xl shadow-lg flex items-center gap-2 max-w-[88vw]"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--surface) 96%, transparent)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text)',
+                }}
+              >
+                <span className="text-xs font-medium truncate">
+                  {book.chapters[sliderChapterDraft]?.title || `第 ${sliderChapterDraft + 1} 章`}
+                </span>
+                <span
+                  className="text-[11px] font-mono tabular-nums shrink-0"
+                  style={{ color: 'var(--tint-matcha-ink)' }}
+                >
+                  {Math.round(((sliderChapterDraft + 1) / Math.max(1, book.chapters.length)) * 100)}%
+                </span>
+              </div>
+            )}
+
+            {/* Level 2A: Dedicated Brightness & Eye-Care Sheet */}
+            {hudPanel === 'brightness' ? (
+              <div className="max-w-2xl mx-auto px-5 pt-5 pb-4 space-y-4">
                 <div className="flex items-center gap-3">
-                  <span className="text-[11px] w-9 shrink-0" style={{ color: 'var(--text-muted)' }}>
-                    亮度
-                  </span>
+                  <Sun className="w-4 h-4 shrink-0 opacity-60" />
                   <input
                     type="range"
                     min={40}
@@ -2586,10 +3349,19 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                     onChange={(e) => setReaderBrightness(Number(e.target.value))}
                     className="flex-1 accent-[var(--text)]"
                   />
+                  <span
+                    className="text-xs font-mono tabular-nums w-10 text-right shrink-0"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    {readerBrightness}%
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
                   <button
                     type="button"
                     onClick={toggleEyeCareWarmth}
-                    className="px-3 py-1 rounded-full text-[11px] inline-flex items-center gap-1 border shrink-0 transition"
+                    className="min-h-[44px] px-4 rounded-2xl border text-xs font-medium inline-flex items-center justify-center gap-2 transition active:scale-[0.98]"
                     style={
                       eyeCareWarmth
                         ? {
@@ -2597,24 +3369,53 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                             borderColor: 'var(--tint-butter)',
                             color: 'var(--tint-butter-ink)',
                           }
-                        : { borderColor: 'var(--border)', color: 'var(--text-muted)' }
+                        : {
+                            backgroundColor: 'var(--surface-2)',
+                            borderColor: 'var(--border)',
+                            color: 'var(--text)',
+                          }
                     }
                   >
-                    <Eye className="w-3 h-3" />
-                    <span>护眼</span>
+                    <Eye className="w-4 h-4" />
+                    <span>{eyeCareWarmth ? '护眼暖光 · 开' : '护眼暖光 · 关'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={toggleDarkMode}
+                    className="min-h-[44px] px-4 rounded-2xl border text-xs font-medium inline-flex items-center justify-center gap-2 transition active:scale-[0.98]"
+                    style={
+                      darkMode
+                        ? {
+                            backgroundColor: 'var(--tint-lilac-soft)',
+                            borderColor: 'var(--tint-lilac)',
+                            color: 'var(--tint-lilac-ink)',
+                          }
+                        : {
+                            backgroundColor: 'var(--surface-2)',
+                            borderColor: 'var(--border)',
+                            color: 'var(--text)',
+                          }
+                    }
+                  >
+                    {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+                    <span>{darkMode ? '切换日间纸面' : '切换静夜模式'}</span>
                   </button>
                 </div>
-
+              </div>
+            ) : hudPanel === 'typography' ? (
+              /* Level 2B: WeRead-Style Typography, 5 Paper Swatches & Page-Turn Sheet */
+              <div className="max-w-2xl mx-auto px-4 sm:px-5 pt-4 pb-3 space-y-3.5 max-h-[56dvh] overflow-y-auto">
                 {/* Font Size + Serif/Sans */}
-                <div className="flex items-center gap-3">
-                  <span className="text-[11px] w-9 shrink-0" style={{ color: 'var(--text-muted)' }}>
-                    字体
+                <div className="flex items-center gap-2.5">
+                  <span className="text-[11px] w-8 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                    字号
                   </span>
                   <div className="flex-1 flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() => setFontSize(fontSize - 1)}
-                      className="btn-ghost flex-1 py-1.5 rounded-full text-xs font-medium"
+                      className="btn-ghost flex-1 min-h-[38px] rounded-full text-xs font-semibold"
                     >
                       A-
                     </button>
@@ -2624,7 +3425,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                     <button
                       type="button"
                       onClick={() => setFontSize(fontSize + 1)}
-                      className="btn-ghost flex-1 py-1.5 rounded-full text-xs font-medium"
+                      className="btn-ghost flex-1 min-h-[38px] rounded-full text-xs font-semibold"
                     >
                       A+
                     </button>
@@ -2632,18 +3433,18 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                   <button
                     type="button"
                     onClick={toggleFontStyle}
-                    className="btn-ghost px-3 py-1.5 rounded-full text-[11px] shrink-0"
+                    className="btn-ghost px-3 min-h-[38px] rounded-full text-[11px] shrink-0"
                   >
                     {fontStyle === 'serif' ? '衬线宋体' : '现代无衬线'}
                   </button>
                 </div>
 
-                {/* Paper Color Swatches */}
-                <div className="flex items-center gap-3">
-                  <span className="text-[11px] w-9 shrink-0" style={{ color: 'var(--text-muted)' }}>
-                    纸张
+                {/* 5 Circular WeRead Paper Swatches with Checkmark & Label */}
+                <div className="flex items-start gap-2.5">
+                  <span className="text-[11px] w-8 shrink-0 pt-2.5" style={{ color: 'var(--text-muted)' }}>
+                    背景
                   </span>
-                  <div className="flex-1 flex items-center justify-between gap-2">
+                  <div className="flex-1 grid grid-cols-5 gap-1.5">
                     {PAPER_THEMES.map((t) => {
                       const active = paperTheme === t.key;
                       return (
@@ -2652,29 +3453,49 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                           type="button"
                           onClick={() => setPaperTheme(t.key)}
                           title={t.label}
-                          className="w-8 h-8 rounded-full border-2 transition hover:scale-105"
-                          style={{
-                            backgroundColor: t.bg,
-                            borderColor: active ? 'var(--tint-matcha)' : 'var(--border-strong)',
-                          }}
-                        />
+                          className="flex flex-col items-center gap-1 py-0.5 transition active:scale-95"
+                        >
+                          <span
+                            className="w-9 h-9 rounded-full border-2 inline-flex items-center justify-center transition"
+                            style={{
+                              backgroundColor: t.bg,
+                              color: t.fg,
+                              borderColor: active ? 'var(--tint-matcha)' : 'var(--border-strong)',
+                              boxShadow: active ? '0 0 0 2px var(--tint-matcha-soft)' : undefined,
+                            }}
+                          >
+                            {active && <Check className="w-3.5 h-3.5" strokeWidth={2.5} />}
+                          </span>
+                          <span
+                            className="text-[10px] leading-none"
+                            style={{
+                              color: active ? 'var(--text)' : 'var(--text-muted)',
+                              fontWeight: active ? 600 : 400,
+                            }}
+                          >
+                            {t.label}
+                          </span>
+                        </button>
                       );
                     })}
                   </div>
                 </div>
 
                 {/* Page Turn Mode + 2-Page Spread Toggle */}
-                <div className="flex flex-wrap items-center gap-3">
-                  <span className="text-[11px] w-9 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="text-[11px] w-8 shrink-0" style={{ color: 'var(--text-muted)' }}>
                     翻页
                   </span>
-                  <div className="flex-1 flex items-center gap-1.5 p-1 rounded-full" style={{ backgroundColor: 'var(--surface-2)' }}>
+                  <div
+                    className="flex-1 flex items-center gap-1 p-1 rounded-full"
+                    style={{ backgroundColor: 'var(--surface-2)' }}
+                  >
                     {PAGE_MODES.map((m) => (
                       <button
                         key={m.key}
                         type="button"
                         onClick={() => setPageMode(m.key)}
-                        className="flex-1 py-1 rounded-full text-[11px] transition"
+                        className="flex-1 py-1.5 rounded-full text-[11px] transition"
                         style={
                           pageMode === m.key
                             ? {
@@ -2702,9 +3523,9 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 </div>
 
                 {/* Continuous Stepless Sliders: Line Height, Paragraph Gap, Page Margin + Bubbles */}
-                <div className="space-y-2.5 pt-1 border-t" style={{ borderColor: 'var(--border)' }}>
+                <div className="space-y-2 pt-2 border-t" style={{ borderColor: 'var(--border)' }}>
                   <div className="flex items-center gap-3">
-                    <span className="text-[11px] w-10 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                    <span className="text-[11px] w-8 shrink-0" style={{ color: 'var(--text-muted)' }}>
                       行距
                     </span>
                     <input
@@ -2722,7 +3543,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                   </div>
 
                   <div className="flex items-center gap-3">
-                    <span className="text-[11px] w-10 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                    <span className="text-[11px] w-8 shrink-0" style={{ color: 'var(--text-muted)' }}>
                       段距
                     </span>
                     <input
@@ -2740,22 +3561,22 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                   </div>
 
                   <div className="flex items-center gap-3">
-                    <span className="text-[11px] w-10 shrink-0" style={{ color: 'var(--text-muted)' }}>
+                    <span className="text-[11px] w-8 shrink-0" style={{ color: 'var(--text-muted)' }}>
                       边距
                     </span>
                     <input
                       type="range"
                       min={16}
-                      max={72}
-                      step={4}
-                      value={pageMarginX}
+                      max={isPhoneViewport ? 28 : 72}
+                      step={2}
+                      value={isPhoneViewport ? Math.min(pageMarginX, 28) : pageMarginX}
                       onChange={(e) => setPageMarginX(Number(e.target.value))}
                       className="flex-1 accent-[var(--text)]"
                     />
                     <button
                       type="button"
                       onClick={toggleShowParaBubbles}
-                      className="px-2.5 py-0.5 rounded-full text-[10px] border shrink-0 transition"
+                      className="px-2.5 py-1 rounded-full text-[10px] border shrink-0 transition"
                       style={
                         showParaBubbles
                           ? {
@@ -2766,50 +3587,140 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                           : { borderColor: 'var(--border)', color: 'var(--text-muted)' }
                       }
                     >
-                      气泡
+                      想法气泡
                     </button>
                   </div>
                 </div>
               </div>
             ) : (
               /* Level 1: Clean Chapter Progress Slider */
-              <div className="max-w-2xl mx-auto px-5 pt-4 pb-2 space-y-2">
+              <div className="max-w-2xl mx-auto px-4 sm:px-5 pt-4 pb-2 space-y-2">
                 <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  <span className="truncate max-w-[75%]">{currentChapter?.title}</span>
-                  <span className="font-mono tabular-nums">{progressPct}%</span>
+                  <span className="truncate max-w-[75%]">
+                    {sliderChapterDraft !== null
+                      ? book.chapters[sliderChapterDraft]?.title || currentChapter?.title
+                      : currentChapter?.title}
+                  </span>
+                  <span className="font-mono tabular-nums">
+                    {chapterIndex + 1}/{book.chapters.length} · {progressPct}%
+                  </span>
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2.5">
                   <button
                     type="button"
                     disabled={chapterIndex === 0}
                     onClick={() => void navigateChapter(chapterIndex - 1)}
-                    className="p-1.5 rounded-full hover:bg-[var(--surface-2)] disabled:opacity-30"
+                    className="w-9 h-9 rounded-full inline-flex items-center justify-center hover:bg-[var(--surface-2)] disabled:opacity-30"
+                    aria-label="上一章"
                   >
-                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <ArrowLeft className="w-4 h-4" />
                   </button>
                   <input
                     type="range"
                     min={0}
                     max={Math.max(0, book.chapters.length - 1)}
-                    value={chapterIndex}
-                    onChange={(e) => void navigateChapter(Number(e.target.value))}
+                    value={sliderChapterDraft ?? chapterIndex}
+                    onChange={(e) => setSliderChapterDraft(Number(e.target.value))}
+                    onPointerUp={() => {
+                      if (sliderChapterDraft !== null && sliderChapterDraft !== chapterIndex) {
+                        void navigateChapter(sliderChapterDraft);
+                      } else {
+                        setSliderChapterDraft(null);
+                      }
+                    }}
+                    onTouchEnd={() => {
+                      if (sliderChapterDraft !== null && sliderChapterDraft !== chapterIndex) {
+                        void navigateChapter(sliderChapterDraft);
+                      } else {
+                        setSliderChapterDraft(null);
+                      }
+                    }}
+                    onKeyUp={() => {
+                      if (sliderChapterDraft !== null && sliderChapterDraft !== chapterIndex) {
+                        void navigateChapter(sliderChapterDraft);
+                      }
+                    }}
                     className="flex-1 accent-[var(--text)]"
                   />
                   <button
                     type="button"
                     disabled={chapterIndex >= book.chapters.length - 1}
                     onClick={() => void navigateChapter(chapterIndex + 1)}
-                    className="p-1.5 rounded-full hover:bg-[var(--surface-2)] disabled:opacity-30"
+                    className="w-9 h-9 rounded-full inline-flex items-center justify-center hover:bg-[var(--surface-2)] disabled:opacity-30"
+                    aria-label="下一章"
                   >
-                    <ArrowRight className="w-3.5 h-3.5" />
+                    <ArrowRight className="w-4 h-4" />
                   </button>
+                </div>
+
+                {/* Auto-Reading Quick Strip (WeRead / Readest style: Timed Page-Turn & Smooth Auto-Scroll) */}
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    自动阅读
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (autoReadMode === 'page') {
+                          setAutoReadMode('off');
+                        } else {
+                          if (pageMode === 'scroll') setPageMode('slide');
+                          setAutoPaused(false);
+                          setAutoReadMode('page');
+                          setShowHud(false);
+                          showToast(`已开启定时翻页（每 ${autoPageSec} 秒）`);
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-full text-[11px] border inline-flex items-center gap-1 transition"
+                      style={
+                        autoReadMode === 'page'
+                          ? {
+                              backgroundColor: 'var(--tint-matcha-soft)',
+                              borderColor: 'var(--tint-matcha)',
+                              color: 'var(--tint-matcha-ink)',
+                            }
+                          : { borderColor: 'var(--border)', color: 'var(--text-muted)' }
+                      }
+                    >
+                      <Play className="w-3 h-3" />
+                      <span>定时翻页</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (autoReadMode === 'scroll') {
+                          setAutoReadMode('off');
+                        } else {
+                          if (pageMode !== 'scroll') setPageMode('scroll');
+                          setAutoPaused(false);
+                          setAutoReadMode('scroll');
+                          setShowHud(false);
+                          showToast('已开启丝滑自动滚动');
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-full text-[11px] border inline-flex items-center gap-1 transition"
+                      style={
+                        autoReadMode === 'scroll'
+                          ? {
+                              backgroundColor: 'var(--tint-matcha-soft)',
+                              borderColor: 'var(--tint-matcha)',
+                              color: 'var(--tint-matcha-ink)',
+                            }
+                          : { borderColor: 'var(--border)', color: 'var(--text-muted)' }
+                      }
+                    >
+                      <ArrowUpDown className="w-3 h-3" />
+                      <span>自动滚动</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
 
-            {/* Bottom 4 Action Icons (目录 / AI 伴读 / 夜间 / 排版) */}
+            {/* Bottom 4 Action Icons (目录 / AI 伴读 / 亮度 / 排版 — 48px touch targets) */}
             <div
-              className="max-w-2xl mx-auto grid grid-cols-4 pt-2 border-t"
+              className="max-w-2xl mx-auto grid grid-cols-4 pt-1 border-t"
               style={{ borderColor: 'var(--border)' }}
             >
               <button
@@ -2817,8 +3728,9 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 onClick={() => {
                   setShowToc(true);
                   setShowHud(false);
+                  setHudPanel('progress');
                 }}
-                className="py-2 flex flex-col items-center gap-1 text-[11px]"
+                className="min-h-[48px] py-2 flex flex-col items-center justify-center gap-1 text-[11px] active:scale-95 transition"
                 style={{ color: 'var(--text-muted)' }}
               >
                 <List className="w-4 h-4" />
@@ -2827,7 +3739,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
               <button
                 type="button"
                 onClick={() => openSmartAI(undefined, 'right')}
-                className="py-2 flex flex-col items-center gap-1 text-[11px]"
+                className="min-h-[48px] py-2 flex flex-col items-center justify-center gap-1 text-[11px] active:scale-95 transition"
                 style={{ color: 'var(--text-muted)' }}
               >
                 <Sparkles className="w-4 h-4" />
@@ -2835,20 +3747,27 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
               </button>
               <button
                 type="button"
-                onClick={toggleDarkMode}
-                className="py-2 flex flex-col items-center gap-1 text-[11px]"
-                style={{ color: 'var(--text-muted)' }}
+                onClick={() =>
+                  setHudPanel((prev) => (prev === 'brightness' ? 'progress' : 'brightness'))
+                }
+                className="min-h-[48px] py-2 flex flex-col items-center justify-center gap-1 text-[11px] active:scale-95 transition"
+                style={{
+                  color: hudPanel === 'brightness' ? 'var(--text)' : 'var(--text-muted)',
+                  fontWeight: hudPanel === 'brightness' ? 600 : 400,
+                }}
               >
-                {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-                <span>{darkMode ? '日间' : '夜间'}</span>
+                {darkMode ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+                <span>亮度</span>
               </button>
               <button
                 type="button"
-                onClick={() => setShowTypography((v) => !v)}
-                className="py-2 flex flex-col items-center gap-1 text-[11px]"
+                onClick={() =>
+                  setHudPanel((prev) => (prev === 'typography' ? 'progress' : 'typography'))
+                }
+                className="min-h-[48px] py-2 flex flex-col items-center justify-center gap-1 text-[11px] active:scale-95 transition"
                 style={{
-                  color: showTypography ? 'var(--text)' : 'var(--text-muted)',
-                  fontWeight: showTypography ? 600 : 400,
+                  color: hudPanel === 'typography' ? 'var(--text)' : 'var(--text-muted)',
+                  fontWeight: hudPanel === 'typography' ? 600 : 400,
                 }}
               >
                 <Type className="w-4 h-4" />
@@ -3041,6 +3960,63 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
             </div>
           </div>
 
+          {/* Per-Book Companion Persona & Anti-Spoiler Quick Strip */}
+          <div
+            className="px-4 py-1.5 border-b flex items-center justify-between gap-2 overflow-x-auto no-scrollbar shrink-0"
+            style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-2)' }}
+          >
+            <div className="flex items-center gap-1 shrink-0">
+              {COMPANION_PERSONAS.map((p) => {
+                const cur = bookPersonaOverride ?? aiConfig.persona ?? 'editor';
+                const active = cur === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      setBookPersonaOverride(p.id);
+                      if (p.forceAntiSpoiler) setBookAntiSpoilerOverride(true);
+                    }}
+                    className="px-2 py-0.5 rounded-full text-[10.5px] font-medium transition shrink-0"
+                    style={
+                      active
+                        ? { backgroundColor: 'var(--text)', color: 'var(--surface)' }
+                        : { color: 'var(--text-muted)' }
+                    }
+                    title={p.tagline}
+                  >
+                    {p.name.slice(0, 4)}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                setBookAntiSpoilerOverride((prev) => {
+                  const cur = prev ?? (aiConfig.antiSpoiler !== false);
+                  return !cur;
+                })
+              }
+              className="px-2 py-0.5 rounded-full text-[10.5px] font-medium shrink-0 border transition"
+              style={{
+                borderColor:
+                  (bookAntiSpoilerOverride ?? (aiConfig.antiSpoiler !== false))
+                    ? 'var(--tint-matcha)'
+                    : 'var(--border)',
+                color:
+                  (bookAntiSpoilerOverride ?? (aiConfig.antiSpoiler !== false))
+                    ? 'var(--tint-matcha-ink)'
+                    : 'var(--text-muted)',
+              }}
+              title="防剧透模式：RAG 仅召回当前章节及之前的原文"
+            >
+              {(bookAntiSpoilerOverride ?? (aiConfig.antiSpoiler !== false))
+                ? '防剧透 ✓'
+                : '防剧透 关'}
+            </button>
+          </div>
+
           {/* Reading Skills Quick Pills */}
           <div className="px-4 py-2.5 border-b flex items-center gap-1.5 overflow-x-auto shrink-0" style={{ borderColor: 'var(--border)' }}>
             {readingSkills.map((skill) => (
@@ -3084,61 +4060,162 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
               </div>
             )}
 
-            {chatHistory.map((turn, idx) => (
-              <div
-                key={idx}
-                className={`flex flex-col ${
-                  turn.role === 'user' ? 'items-end' : 'items-start'
-                }`}
-              >
+            {chatHistory.map((turn, idx) => {
+              const isLatestAssistant =
+                turn.role === 'assistant' && idx === chatHistory.length - 1;
+              return (
                 <div
-                  className="max-w-[90%] rounded-[18px] px-3.5 py-2.5 leading-relaxed whitespace-pre-wrap"
-                  style={
-                    turn.role === 'user'
-                      ? {
-                          backgroundColor: 'var(--text)',
-                          color: 'var(--surface)',
-                        }
-                      : {
-                          backgroundColor: 'var(--surface-2)',
-                          color: 'var(--text)',
-                        }
-                  }
+                  key={idx}
+                  className={`flex flex-col ${
+                    turn.role === 'user' ? 'items-end' : 'items-start'
+                  }`}
                 >
-                  {turn.content}
-                </div>
-                {turn.timestamp > 0 && (
-                  <span
-                    className="text-[10px] font-mono tabular-nums mt-1 px-1"
-                    style={{ color: 'var(--text-muted)', opacity: 0.7 }}
-                  >
-                    {formatTimeOnly(turn.timestamp)}
-                  </span>
-                )}
+                  {turn.role === 'assistant' && turn.reasoning && (
+                    <details
+                      open={aiConfig.collapseReasoning === false}
+                      className="max-w-[90%] mb-1.5 rounded-2xl border px-3 py-1.5 text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--surface)',
+                        borderColor: 'var(--border)',
+                        color: 'var(--text-muted)',
+                      }}
+                    >
+                      <summary className="cursor-pointer select-none font-medium">
+                        思考过程
+                        {turn.reasoningMs
+                          ? ` · ${(turn.reasoningMs / 1000).toFixed(1)}s`
+                          : ''}
+                      </summary>
+                      <div className="mt-1.5 pt-1.5 border-t whitespace-pre-wrap leading-relaxed max-h-40 overflow-y-auto" style={{ borderColor: 'var(--border)' }}>
+                        {turn.reasoning}
+                      </div>
+                    </details>
+                  )}
 
-                {turn.citations && turn.citations.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 mt-1.5">
-                    {turn.citations.map((c, ci) => (
-                      <button
-                        key={ci}
-                        type="button"
-                        onClick={() => void jumpToCitation(c)}
-                        className="text-[10px] px-2.5 py-0.5 rounded-full inline-flex items-center gap-1 transition hover:opacity-80"
+                  <div
+                    className="max-w-[90%] rounded-[18px] px-3.5 py-2.5 leading-relaxed whitespace-pre-wrap"
+                    style={
+                      turn.role === 'user'
+                        ? {
+                            backgroundColor: 'var(--text)',
+                            color: 'var(--surface)',
+                          }
+                        : {
+                            backgroundColor: 'var(--surface-2)',
+                            color: 'var(--text)',
+                          }
+                    }
+                  >
+                    {turn.content}
+                  </div>
+
+                  {/* Timestamp + Telemetry + Zero-Token Citation Grounding Badge */}
+                  <div className="flex flex-wrap items-center gap-2 mt-1 px-1 text-[10px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                    {turn.timestamp > 0 && (
+                      <span className="opacity-75">{formatTimeOnly(turn.timestamp)}</span>
+                    )}
+                    {turn.role === 'assistant' && turn.ttftMs && (
+                      <span className="opacity-75">
+                        首字 {(turn.ttftMs / 1000).toFixed(1)}s
+                        {turn.charsPerSec ? ` · ${turn.charsPerSec}字/s` : ''}
+                      </span>
+                    )}
+                    {turn.role === 'assistant' && turn.groundingStatus === 'grounded' && (
+                      <span
+                        className="px-1.5 py-0.5 rounded-full font-sans font-medium"
                         style={{
-                          backgroundColor: 'var(--tint-sky-soft)',
-                          color: 'var(--tint-sky-ink)',
+                          backgroundColor: 'var(--tint-matcha-soft)',
+                          color: 'var(--tint-matcha-ink)',
+                        }}
+                        title="回答中引用的句子已在当前书段上下文中核验命中"
+                      >
+                        原文锚定 ✓{turn.groundedCount ? ` (${turn.groundedCount})` : ''}
+                      </span>
+                    )}
+                    {turn.role === 'assistant' && turn.groundingStatus === 'inferred' && (
+                      <span
+                        className="px-1.5 py-0.5 rounded-full font-sans"
+                        style={{
+                          backgroundColor: 'var(--tint-butter-soft)',
+                          color: 'var(--tint-butter-ink)',
+                        }}
+                        title="回答包含较多模型推论或未在当前段落逐字命中的引述"
+                      >
+                        含推论参考
+                      </span>
+                    )}
+                  </div>
+
+                  {/* 1-Tap Live Micro-Steering Pills on Latest Assistant Turn */}
+                  {isLatestAssistant && !sending && (
+                    <div className="flex items-center gap-1.5 mt-1.5 px-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSteeringBias('shorter');
+                          showToast('已标记：下一轮回答将更精简凝练');
+                        }}
+                        className="px-2 py-0.5 rounded-full text-[10px] border transition hover:bg-[var(--surface-2)]"
+                        style={{
+                          borderColor:
+                            steeringBias === 'shorter'
+                              ? 'var(--semantic-focus)'
+                              : 'var(--border)',
+                          color:
+                            steeringBias === 'shorter'
+                              ? 'var(--semantic-focus)'
+                              : 'var(--text-muted)',
                         }}
                       >
-                        <BookOpen className="w-2.5 h-2.5" />
-                        <span className="truncate max-w-[160px]">{c.chapterTitle}</span>
+                        再简短点
                       </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ))}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSteeringBias('sharper');
+                          showToast('已标记：下一轮将更犀利地挑战前提');
+                        }}
+                        className="px-2 py-0.5 rounded-full text-[10px] border transition hover:bg-[var(--surface-2)]"
+                        style={{
+                          borderColor:
+                            steeringBias === 'sharper'
+                              ? 'var(--semantic-focus)'
+                              : 'var(--border)',
+                          color:
+                            steeringBias === 'sharper'
+                              ? 'var(--semantic-focus)'
+                              : 'var(--text-muted)',
+                        }}
+                      >
+                        更犀利些
+                      </button>
+                    </div>
+                  )}
 
-            {sending && !streamingContent && (
+                  {turn.citations && turn.citations.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 mt-1.5">
+                      {turn.citations.map((c, ci) => (
+                        <button
+                          key={ci}
+                          type="button"
+                          onClick={() => void jumpToCitation(c)}
+                          className="text-[10px] px-2.5 py-0.5 rounded-full inline-flex items-center gap-1 transition hover:opacity-80"
+                          style={{
+                            backgroundColor: 'var(--tint-sky-soft)',
+                            color: 'var(--tint-sky-ink)',
+                          }}
+                        >
+                          <BookOpen className="w-2.5 h-2.5" />
+                          <span className="truncate max-w-[160px]">{c.chapterTitle}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {sending && !streamingContent && !streamingReasoning && (
               <div
                 className="max-w-[90%] rounded-[18px] px-3.5 py-2.5 leading-relaxed inline-flex items-center gap-2"
                 style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}
@@ -3146,6 +4223,25 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                 <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ backgroundColor: 'var(--accent)' }} />
                 <span>正在检索原文与思考中…</span>
               </div>
+            )}
+
+            {streamingReasoning && (
+              <details
+                open={!streamingContent}
+                className="max-w-[90%] rounded-2xl border px-3 py-1.5 text-[11px]"
+                style={{
+                  backgroundColor: 'var(--surface)',
+                  borderColor: 'var(--border)',
+                  color: 'var(--text-muted)',
+                }}
+              >
+                <summary className="cursor-pointer select-none font-medium">
+                  {streamingContent ? '思考过程（已完成）' : '深度思考中…'}
+                </summary>
+                <div className="mt-1.5 pt-1.5 border-t whitespace-pre-wrap leading-relaxed max-h-36 overflow-y-auto" style={{ borderColor: 'var(--border)' }}>
+                  {streamingReasoning}
+                </div>
+              </details>
             )}
 
             {streamingContent && (
@@ -3272,10 +4368,10 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
             }}
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Top Book Identity Row + Search Pill (matching iPad WeRead layout) */}
-            <div className="max-w-5xl w-full mx-auto px-6 pt-5 pb-3 space-y-4 shrink-0">
-              <div className="flex items-center justify-between gap-4">
-                <div className="flex items-center gap-3.5 min-w-0">
+            {/* Top Book Identity Row + Search Pill (matching mobile & iPad WeRead layout) */}
+            <div className="max-w-5xl w-full mx-auto px-4 sm:px-6 pt-4 sm:pt-5 pb-3 space-y-3.5 shrink-0">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
                   {book.coverDataUrl ? (
                     <img
                       src={book.coverDataUrl}
@@ -3296,7 +4392,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                       {book.title}
                     </h3>
                     <p className="text-xs truncate" style={{ color: 'var(--text-muted)' }}>
-                      {book.author || '本地精读藏书'}
+                      {book.author || '本地精读藏书'} · 已读 {progressPct}% · 共 {book.chapters.length} 章
                     </p>
                   </div>
                 </div>
@@ -3319,8 +4415,8 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
               </div>
 
               {/* Tabs Row: 目录 · 划线 · 拼图 · 终章拼图 + 正序/倒序 */}
-              <div className="flex items-center justify-between gap-4 border-b pb-2.5" style={{ borderColor: 'var(--border)' }}>
-                <div className="flex items-baseline gap-6 text-sm">
+              <div className="flex items-center justify-between gap-2 sm:gap-4 border-b pb-2.5" style={{ borderColor: 'var(--border)' }}>
+                <div className="flex items-baseline gap-3.5 sm:gap-6 text-sm overflow-x-auto no-scrollbar whitespace-nowrap min-w-0 py-0.5">
                   <button
                     type="button"
                     onClick={() => setTocTab('chapters')}
@@ -3397,7 +4493,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
 
             {/* Full-Width Scrollable Content */}
             <div className="flex-1 overflow-y-auto">
-              <div className="max-w-5xl w-full mx-auto px-6 py-2">
+              <div className="max-w-5xl w-full mx-auto px-4 sm:px-6 py-2">
                 {tocTab === 'chapters' && (() => {
                   const outlinesMap = book.chapterOutlines ?? {};
                   const generatedCount = book.chapters.filter((c) => Boolean(outlinesMap[c.id])).length;
@@ -3495,10 +4591,11 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                         return (
                           <div
                             key={ch.id}
+                            ref={active ? activeTocRowRef : undefined}
                             className="border-b"
                             style={{ borderColor: 'var(--border)' }}
                           >
-                            <div className="py-3 flex items-center justify-between gap-3">
+                            <div className="min-h-[48px] py-2.5 flex items-center justify-between gap-3">
                               <button
                                 type="button"
                                 onClick={() => void navigateChapter(idx)}
@@ -3508,6 +4605,12 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                                   fontWeight: active ? 600 : 400,
                                 }}
                               >
+                                {active && (
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: 'var(--tint-matcha)' }}
+                                  />
+                                )}
                                 <span className="truncate">{ch.title}</span>
                               </button>
                               <div className="flex items-center gap-2.5 shrink-0 font-mono tabular-nums text-xs">
@@ -3801,7 +4904,7 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
                   onClick={() => {
                     setShowToc(false);
                     setShowHud(true);
-                    setShowTypography(true);
+                    setHudPanel('typography');
                   }}
                   className="py-2 flex flex-col items-center gap-1 text-[11px]"
                   style={{ color: 'var(--text-muted)' }}
@@ -3874,4 +4977,4 @@ export function ReaderView({ onWordsUpdated }: ReaderViewProps) {
       )}
     </div>
   );
-}
+});

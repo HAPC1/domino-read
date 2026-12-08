@@ -1,4 +1,5 @@
 import type { CSSProperties } from 'react';
+import { sanitizeImageDataUrl } from './sanitize';
 
 export interface PuzzleSliceStyleInput {
   imageDataUrl: string;
@@ -13,13 +14,15 @@ export function getPuzzleSliceStyle({
   rows,
   cols,
 }: PuzzleSliceStyleInput): CSSProperties {
+  const safeUrl = sanitizeImageDataUrl(imageDataUrl);
+  if (!safeUrl) return {};
   const row = Math.floor(tileIndex / cols);
   const col = tileIndex % cols;
   const posX = cols > 1 ? (col / (cols - 1)) * 100 : 50;
   const posY = rows > 1 ? (row / (rows - 1)) * 100 : 50;
 
   return {
-    backgroundImage: `url(${imageDataUrl})`,
+    backgroundImage: `url("${safeUrl}")`,
     backgroundSize: `${cols * 100}% ${rows * 100}%`,
     backgroundPosition: `${posX}% ${posY}%`,
     backgroundRepeat: 'no-repeat',

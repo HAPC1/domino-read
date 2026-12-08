@@ -7,13 +7,18 @@ function getAudioContext(): AudioContext | null {
     (window as unknown as { webkitAudioContext?: typeof AudioContext })
       .webkitAudioContext;
   if (!Ctx) return null;
-  if (!audioCtx) {
-    audioCtx = new Ctx();
+  try {
+    if (!audioCtx) {
+      audioCtx = new Ctx();
+    }
+    const state = audioCtx.state as string;
+    if (state === 'suspended' || state === 'interrupted') {
+      void audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  } catch {
+    return null;
   }
-  if (audioCtx.state === 'suspended') {
-    void audioCtx.resume().catch(() => {});
-  }
-  return audioCtx;
 }
 
 // Bright pentatonic marimba/ceramic scale (C5, D5, E5, G5, A5, C6, D6, E6)
@@ -162,22 +167,37 @@ export function playDominoToppleHit(stepIndex = 0): void {
   }
 }
 
+let cachedPageTurnPool: { sampleRate: number; buffers: AudioBuffer[]; cursor: number } | null = null;
+
+function getPageTurnBuffer(ctx: AudioContext, duration: number): AudioBuffer {
+  if (!cachedPageTurnPool || cachedPageTurnPool.sampleRate !== ctx.sampleRate) {
+    const bufferSize = Math.floor(ctx.sampleRate * duration);
+    const buffers: AudioBuffer[] = [];
+    for (let v = 0; v < 3; v++) {
+      const buf = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        const env = Math.sin((i / bufferSize) * Math.PI);
+        data[i] = (Math.random() * 2 - 1) * env * 0.08;
+      }
+      buffers.push(buf);
+    }
+    cachedPageTurnPool = { sampleRate: ctx.sampleRate, buffers, cursor: 0 };
+  }
+  const buf = cachedPageTurnPool.buffers[cachedPageTurnPool.cursor];
+  cachedPageTurnPool.cursor =
+    (cachedPageTurnPool.cursor + 1) % cachedPageTurnPool.buffers.length;
+  return buf;
+}
+
 export function playPageTurnSound(): void {
   const ctx = getAudioContext();
   if (!ctx) return;
 
   try {
     const duration = 0.065;
-    const bufferSize = Math.floor(ctx.sampleRate * duration);
-    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      const env = Math.sin((i / bufferSize) * Math.PI);
-      data[i] = (Math.random() * 2 - 1) * env * 0.08;
-    }
-
     const source = ctx.createBufferSource();
-    source.buffer = buffer;
+    source.buffer = getPageTurnBuffer(ctx, duration);
 
     const filter = ctx.createBiquadFilter();
     filter.type = 'bandpass';

@@ -8,19 +8,33 @@ import {
   useState,
 } from 'react';
 import {
+  ArrowDownToLine,
   ArrowRight,
+  ArrowUpToLine,
+  BookOpen,
   Compass,
+  Copy,
   Eraser,
+  ExternalLink,
   Highlighter,
   Link2,
+  MessageSquarePlus,
   Minus,
+  Pencil,
   PenTool,
+  Pin,
+  PinOff,
   Plus,
+  Redo2,
+  RefreshCw,
+  RotateCcw,
+  RotateCw,
   Sparkles,
   Trash2,
   Undo2,
   X,
 } from 'lucide-react';
+import { useVirtualKeyboardOpen } from '../../hooks/useVirtualKeyboardOpen';
 import { playDominoClack, playPuzzleDropThud } from '../../services/sound';
 import type {
   BookRecord,
@@ -37,10 +51,19 @@ import type {
 } from '../../types/domino';
 import { createId } from '../../utils/date';
 import { compressStickerImage } from '../../utils/puzzle';
-import { CanvasNodeCard, type PortSide, type ResizeAxis } from './CanvasNodeCard';
+import {
+  CanvasNodeCard,
+  STICKER_FRAMES,
+  TONE_KEYS,
+  type PortSide,
+  type ResizeAxis,
+} from './CanvasNodeCard';
 import {
   buildSmoothStrokePath,
+  CARD_TONES,
   computeArrowHeadPath,
+  computeSmartSnap,
+  computeWorldViewport,
   EDGE_COLORS,
   EDGE_RELATION_PRESETS,
   estimateNodeSize,
@@ -49,6 +72,9 @@ import {
   hitTestStroke,
   INK_COLORS,
   isContentMetaNode,
+  isNodeVisibleInViewport,
+  isStrokeVisibleInViewport,
+  type SmartAlignmentGuide,
 } from './canvasStyles';
 
 export type CanvasLens = 'collage' | 'annotate' | 'thinking';
@@ -92,6 +118,11 @@ interface InspirationCanvasProps {
   onOpenPuzzleDetail: (puzzle: Puzzle) => void;
   onOpenBook: (bookId: string) => void;
   onContinueChat: (node: CanvasNodeRecord) => void;
+  onEnterEditMode?: () => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -136,6 +167,11 @@ export const InspirationCanvas = forwardRef<
     onOpenPuzzleDetail,
     onOpenBook,
     onContinueChat,
+    onEnterEditMode,
+    canUndo = false,
+    canRedo = false,
+    onUndo,
+    onRedo,
     onToast,
   },
   ref,
@@ -151,11 +187,15 @@ export const InspirationCanvas = forwardRef<
 
   // Selection & hover states
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [inlineEditingNodeId, setInlineEditingNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [selectedStrokeId, setSelectedStrokeId] = useState<string | null>(null);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
   const [pulseNodeId, setPulseNodeId] = useState<string | null>(null);
+  const [isManipulating, setIsManipulating] = useState(false);
+  const [smartGuides, setSmartGuides] = useState<SmartAlignmentGuide[]>([]);
+  const keyboardOpen = useVirtualKeyboardOpen();
 
   // Annotation / Ink tool state
   const [inkMode, setInkMode] = useState<CanvasInkTool | 'eraser'>('pen');
@@ -193,13 +233,21 @@ export const InspirationCanvas = forwardRef<
 
   useEffect(() => {
     if (!editMode) {
-      setSelectedNodeId(null);
+      setInlineEditingNodeId(null);
       setSelectedEdgeId(null);
       setSelectedStrokeId(null);
       setLinkingWire(null);
       setLiveNodeOverrides({});
     }
   }, [editMode]);
+
+  useEffect(() => {
+    if (!selectedNodeId) {
+      setInlineEditingNodeId(null);
+    } else if (inlineEditingNodeId && inlineEditingNodeId !== selectedNodeId) {
+      setInlineEditingNodeId(null);
+    }
+  }, [selectedNodeId, inlineEditingNodeId]);
 
   // Maps for O(1) lookup
   const puzzleMap = useMemo(() => new Map(puzzles.map((p) => [p.id, p])), [puzzles]);
@@ -549,10 +597,23 @@ export const InspirationCanvas = forwardRef<
           setSelectedNodeId(null);
         }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
-        if (lens === 'annotate' && strokes.length > 0) {
+        if (e.shiftKey) {
+          if (onRedo && canRedo) {
+            e.preventDefault();
+            onRedo();
+          }
+        } else if (onUndo && canUndo) {
+          e.preventDefault();
+          onUndo();
+        } else if (lens === 'annotate' && strokes.length > 0) {
           e.preventDefault();
           const last = strokes[strokes.length - 1];
           if (last) onDeleteStroke(last.id);
+        }
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        if (onRedo && canRedo) {
+          e.preventDefault();
+          onRedo();
         }
       }
     }
@@ -566,6 +627,10 @@ export const InspirationCanvas = forwardRef<
     selectedNodeId,
     selectedEdgeId,
     selectedStrokeId,
+    canUndo,
+    canRedo,
+    onUndo,
+    onRedo,
     onDeleteNode,
     onDeleteEdge,
     onDeleteStroke,
@@ -634,6 +699,14 @@ export const InspirationCanvas = forwardRef<
         origPanY: number;
       }
     | {
+        kind: 'pan_or_tap';
+        startClientX: number;
+        startClientY: number;
+        origPanX: number;
+        origPanY: number;
+        panned: boolean;
+      }
+    | {
         kind: 'drag_node';
         nodeId: string;
         startClientX: number;
@@ -687,27 +760,76 @@ export const InspirationCanvas = forwardRef<
     midWorld: { x: number; y: number };
   } | null>(null);
 
-  const handleViewportWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
-    // Allow scrolling inside AI chat bubble lists when hovering them
-    const targetEl = e.target as HTMLElement | null;
-    if (targetEl?.closest('.overflow-y-auto')) return;
-    e.preventDefault();
+  // Memoize committed stroke SVG paths so panning/zooming/dragging never recomputes smooth paths
+  const strokeGeometryMap = useMemo(() => {
+    const map = new Map<string, { pathD: string; arrowD: string }>();
+    for (const stroke of strokes) {
+      const pathD = buildSmoothStrokePath(stroke.points);
+      const arrowD =
+        stroke.tool === 'arrow'
+          ? computeArrowHeadPath(stroke.points, Math.max(12, stroke.width * 3.5))
+          : '';
+      map.set(stroke.id, { pathD, arrowD });
+    }
+    return map;
+  }, [strokes]);
 
-    const rect = viewportRef.current?.getBoundingClientRect();
-    const mx = e.clientX - (rect?.left ?? 0);
-    const my = e.clientY - (rect?.top ?? 0);
+  const handleSelectCanvasNode = useCallback((id: string) => {
+    setSelectedNodeId(id);
+    setSelectedEdgeId(null);
+    setSelectedStrokeId(null);
+  }, []);
 
-    setCam((prev) => {
-      const factor = Math.exp(-e.deltaY * 0.0014);
-      const nextZoom = Math.min(2.0, Math.max(0.35, prev.zoom * factor));
-      const wx = (mx - prev.panX) / prev.zoom;
-      const wy = (my - prev.panY) / prev.zoom;
-      return {
-        zoom: nextZoom,
-        panX: mx - wx * nextZoom,
-        panY: my - wy * nextZoom,
-      };
-    });
+  const handleThinkingHoverChange = useCallback((id: string | null) => {
+    setHoveredNodeId(id);
+  }, []);
+
+  const safeCapturePointer = useCallback(
+    (el: Element | null | undefined, pointerId: number) => {
+      try {
+        el?.setPointerCapture(pointerId);
+      } catch {
+        // Ignore synthetic, cancelled, or ended pointer events
+      }
+    },
+    [],
+  );
+
+  // Attach native non-passive wheel listener so e.preventDefault() reliably blocks browser page zoom/scroll
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const handleNativeWheel = (e: WheelEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const scrollEl = targetEl?.closest('.overflow-y-auto') as HTMLElement | null;
+      if (scrollEl && scrollEl.scrollHeight > scrollEl.clientHeight + 2 && !e.ctrlKey) return;
+      e.preventDefault();
+
+      // Normalize Firefox line-mode (deltaMode=1) & page-mode (deltaMode=2) wheel units
+      const scaleUnit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+      const normalizedDeltaY = e.deltaY * scaleUnit;
+      const zoomSpeed = e.ctrlKey ? 0.0065 : 0.0014;
+
+      const rect = el.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+
+      setCam((prev) => {
+        const factor = Math.exp(-normalizedDeltaY * zoomSpeed);
+        const nextZoom = Math.min(2.0, Math.max(0.35, prev.zoom * factor));
+        const wx = (mx - prev.panX) / prev.zoom;
+        const wy = (my - prev.panY) / prev.zoom;
+        return {
+          zoom: nextZoom,
+          panX: mx - wx * nextZoom,
+          panY: my - wy * nextZoom,
+        };
+      });
+    };
+    el.addEventListener('wheel', handleNativeWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', handleNativeWheel);
+    };
   }, []);
 
   const handleCanvasPointerDown = useCallback(
@@ -735,7 +857,7 @@ export const InspirationCanvas = forwardRef<
 
       // Annotation lens: draw ink or scrub eraser directly over world coordinates (only in editMode)
       if (lens === 'annotate' && editMode) {
-        e.currentTarget.setPointerCapture(e.pointerId);
+        safeCapturePointer(e.currentTarget, e.pointerId);
         const pt = clientToWorld(e.clientX, e.clientY);
         setSmartLinkCandidate(null);
         if (inkMode === 'eraser') {
@@ -775,7 +897,7 @@ export const InspirationCanvas = forwardRef<
       setSelectedEdgeId(null);
       setSelectedStrokeId(null);
       setLinkingWire(null);
-      e.currentTarget.setPointerCapture(e.pointerId);
+      safeCapturePointer(e.currentTarget, e.pointerId);
       interactionRef.current = {
         kind: 'pan',
         startClientX: e.clientX,
@@ -789,11 +911,47 @@ export const InspirationCanvas = forwardRef<
 
   const handleStartNodeDrag = useCallback(
     (e: React.PointerEvent<HTMLElement>, node: CanvasNodeRecord) => {
-      if (lens === 'annotate' || !editMode) return;
-      if (node.locked) return;
-      if (linkingWire && !linkingWire.isDrag) return;
+      if (lens === 'annotate') return;
+
+      // Track multi-touch so pinching on top of cards zooms smoothly
+      if (e.pointerType === 'touch') {
+        activeTouchesRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (activeTouchesRef.current.size === 2) {
+          e.stopPropagation();
+          const pts = Array.from(activeTouchesRef.current.values());
+          const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+          const midX = (pts[0].x + pts[1].x) / 2;
+          const midY = (pts[0].y + pts[1].y) / 2;
+          pinchStartRef.current = {
+            dist: Math.max(10, dist),
+            zoom: camRef.current.zoom,
+            midWorld: clientToWorld(midX, midY),
+          };
+          interactionRef.current = { kind: 'none' };
+          setDraggingNodeId(null);
+          return;
+        }
+      }
+
+      // CRITICAL: always stop bubbling to canvas background so tapping locked/browse cards keeps them selected!
       e.stopPropagation();
-      viewportRef.current?.setPointerCapture(e.pointerId);
+      if (linkingWire && !linkingWire.isDrag) return;
+
+      // In browse mode or on locked cards: tap keeps selected & opens secondary bar, while dragging pans canvas!
+      if (!editMode || node.locked) {
+        safeCapturePointer(viewportRef.current, e.pointerId);
+        interactionRef.current = {
+          kind: 'pan_or_tap',
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          origPanX: camRef.current.panX,
+          origPanY: camRef.current.panY,
+          panned: false,
+        };
+        return;
+      }
+
+      safeCapturePointer(viewportRef.current, e.pointerId);
 
       // If dragging a Section Frame, collect unlocked non-frame nodes inside its rectangle to move harmoniously!
       const carriedChildren: Array<{ id: string; origX: number; origY: number }> = [];
@@ -827,7 +985,7 @@ export const InspirationCanvas = forwardRef<
       };
       setDraggingNodeId(node.id);
     },
-    [editMode, lens, linkingWire, effectiveNodes],
+    [editMode, lens, linkingWire, effectiveNodes, clientToWorld],
   );
 
   const handleStartNodeResize = useCallback(
@@ -842,7 +1000,7 @@ export const InspirationCanvas = forwardRef<
         return;
       }
       e.stopPropagation();
-      viewportRef.current?.setPointerCapture(e.pointerId);
+      safeCapturePointer(viewportRef.current, e.pointerId);
       const scale = node.scale ?? 1;
       const unscaled = estimateNodeSize({ ...node, scale: 1 });
       interactionRef.current = {
@@ -864,7 +1022,7 @@ export const InspirationCanvas = forwardRef<
     (e: React.PointerEvent<HTMLElement>, node: CanvasNodeRecord) => {
       if (!editMode || node.locked) return;
       e.stopPropagation();
-      viewportRef.current?.setPointerCapture(e.pointerId);
+      safeCapturePointer(viewportRef.current, e.pointerId);
       const rect = viewportRef.current?.getBoundingClientRect();
       const sz = estimateNodeSize(node);
       const { panX, panY, zoom } = camRef.current;
@@ -889,7 +1047,7 @@ export const InspirationCanvas = forwardRef<
   const handleStartPortLink = useCallback(
     (e: React.PointerEvent<HTMLElement>, node: CanvasNodeRecord, side: PortSide) => {
       e.stopPropagation();
-      viewportRef.current?.setPointerCapture(e.pointerId);
+      safeCapturePointer(viewportRef.current, e.pointerId);
       const sz = estimateNodeSize(node);
       const startWorld =
         side === 'top'
@@ -972,24 +1130,66 @@ export const InspirationCanvas = forwardRef<
         return;
       }
 
+      if (act.kind === 'pan_or_tap') {
+        const dx = e.clientX - act.startClientX;
+        const dy = e.clientY - act.startClientY;
+        if (!act.panned && Math.hypot(dx, dy) > 6) {
+          act.panned = true;
+        }
+        if (act.panned) {
+          setCam((prev) => ({
+            ...prev,
+            panX: act.origPanX + dx,
+            panY: act.origPanY + dy,
+          }));
+        }
+        return;
+      }
+
       if (act.kind === 'drag_node') {
         const dx = (e.clientX - act.startClientX) / camRef.current.zoom;
         const dy = (e.clientY - act.startClientY) / camRef.current.zoom;
-        if (!act.moved && Math.hypot(dx, dy) > 4) act.moved = true;
+        if (!act.moved && Math.hypot(dx, dy) > 4) {
+          act.moved = true;
+          setIsManipulating(true);
+        }
         if (!act.moved) return;
+
+        const targetNode = nodes.find((n) => n.id === act.nodeId);
+        const rawX = act.origX + dx;
+        const rawY = act.origY + dy;
+        let finalX = Math.round(rawX);
+        let finalY = Math.round(rawY);
+
+        if (targetNode) {
+          const sz = estimateNodeSize(targetNode);
+          const exclude = new Set([act.nodeId, ...act.carriedChildren.map((c) => c.id)]);
+          const snap = computeSmartSnap(
+            { x: rawX, y: rawY, w: sz.w, h: sz.h },
+            nodes,
+            exclude,
+            7 / Math.max(0.5, camRef.current.zoom),
+          );
+          finalX = snap.snappedX;
+          finalY = snap.snappedY;
+          setSmartGuides(snap.guides);
+        }
+
+        const snappedDx = finalX - act.origX;
+        const snappedDy = finalY - act.origY;
 
         setLiveNodeOverrides((prev) => {
           const next = {
             ...prev,
             [act.nodeId]: {
-              x: Math.round(act.origX + dx),
-              y: Math.round(act.origY + dy),
+              x: finalX,
+              y: finalY,
             },
           };
           for (const ch of act.carriedChildren) {
             next[ch.id] = {
-              x: Math.round(ch.origX + dx),
-              y: Math.round(ch.origY + dy),
+              x: Math.round(ch.origX + snappedDx),
+              y: Math.round(ch.origY + snappedDy),
             };
           }
           return next;
@@ -998,6 +1198,7 @@ export const InspirationCanvas = forwardRef<
       }
 
       if (act.kind === 'resize_node') {
+        setIsManipulating(true);
         const factor = camRef.current.zoom * (act.nodeType === 'frame' ? 1 : act.scale);
         const rawDx = (e.clientX - act.startClientX) / factor;
         const rawDy = (e.clientY - act.startClientY) / factor;
@@ -1029,6 +1230,7 @@ export const InspirationCanvas = forwardRef<
       }
 
       if (act.kind === 'rotate_node') {
+        setIsManipulating(true);
         const curAngle = Math.atan2(
           e.clientY - act.centerClientY,
           e.clientX - act.centerClientX,
@@ -1122,22 +1324,29 @@ export const InspirationCanvas = forwardRef<
 
       const act = interactionRef.current;
       interactionRef.current = { kind: 'none' };
+      setIsManipulating(false);
+      setSmartGuides([]);
 
       if (act.kind === 'drag_node') {
         setDraggingNodeId(null);
         if (act.moved) {
-          const dx = (e.clientX - act.startClientX) / camRef.current.zoom;
-          const dy = (e.clientY - act.startClientY) / camRef.current.zoom;
+          const ov = liveNodeOverridesRef.current[act.nodeId];
+          const fallbackDx = (e.clientX - act.startClientX) / camRef.current.zoom;
+          const fallbackDy = (e.clientY - act.startClientY) / camRef.current.zoom;
+          const finalX = ov?.x ?? Math.round(act.origX + fallbackDx);
+          const finalY = ov?.y ?? Math.round(act.origY + fallbackDy);
+          const deltaX = finalX - act.origX;
+          const deltaY = finalY - act.origY;
           const batch = [
             {
               id: act.nodeId,
-              x: Math.round(act.origX + dx),
-              y: Math.round(act.origY + dy),
+              x: finalX,
+              y: finalY,
             },
             ...act.carriedChildren.map((ch) => ({
               id: ch.id,
-              x: Math.round(ch.origX + dx),
-              y: Math.round(ch.origY + dy),
+              x: Math.round(ch.origX + deltaX),
+              y: Math.round(ch.origY + deltaY),
             })),
           ];
           onBatchMoveNodes(batch);
@@ -1312,6 +1521,11 @@ export const InspirationCanvas = forwardRef<
     return set;
   }, [lens, hoveredNodeId, edges]);
 
+  const selectedNode = useMemo(
+    () => (selectedNodeId ? effectiveNodeMap.get(selectedNodeId) ?? null : null),
+    [selectedNodeId, effectiveNodeMap],
+  );
+
   const selectedEdge = useMemo(
     () => (selectedEdgeId ? edges.find((e) => e.id === selectedEdgeId) ?? null : null),
     [selectedEdgeId, edges],
@@ -1322,13 +1536,56 @@ export const InspirationCanvas = forwardRef<
     [selectedStrokeId, strokes],
   );
 
-  // Compute screen coordinates for floating Edge Inspector & Smart Link Pill
+  // Compute screen coordinates for floating Edge Inspector, Smart Link Pill & Card Secondary Toolbar
   const worldToScreen = useCallback(
     (wx: number, wy: number) => ({
       x: cam.panX + wx * cam.zoom,
       y: cam.panY + wy * cam.zoom,
     }),
     [cam],
+  );
+
+  const selectedNodeScreenBox = useMemo(() => {
+    if (!selectedNode || lens === 'annotate') return null;
+    const sz = estimateNodeSize(selectedNode);
+    const tl = worldToScreen(selectedNode.x, selectedNode.y);
+    return {
+      left: tl.x,
+      top: tl.y,
+      right: tl.x + sz.w * cam.zoom,
+      bottom: tl.y + sz.h * cam.zoom,
+      cx: tl.x + (sz.w * cam.zoom) / 2,
+    };
+  }, [selectedNode, lens, worldToScreen, cam.zoom]);
+
+  const updateSelectedNode = useCallback(
+    (id: string, patch: Partial<CanvasNodeRecord>) => {
+      const orig = nodes.find((x) => x.id === id);
+      if (orig) onUpsertNode({ ...orig, ...patch });
+    },
+    [nodes, onUpsertNode],
+  );
+
+  const duplicateCanvasNode = useCallback(
+    (node: CanvasNodeRecord) => {
+      const now = Date.now();
+      const copy: CanvasNodeRecord = {
+        ...node,
+        id: createId('cnode'),
+        x: Math.round(node.x + 28),
+        y: Math.round(node.y + 28),
+        zIndex: nextTopZ(),
+        locked: false,
+        createdAt: now,
+        updatedAt: now,
+        deletedAt: null,
+      };
+      onUpsertNode(copy);
+      setSelectedNodeId(copy.id);
+      playDominoClack(2);
+      onToast('已复制卡片到画布');
+    },
+    [nextTopZ, onUpsertNode, onToast],
   );
 
   const selectedEdgeMidScreen = useMemo(() => {
@@ -1347,13 +1604,93 @@ export const InspirationCanvas = forwardRef<
 
   const dotStep = Math.max(12, 26 * cam.zoom);
 
+  // Viewport culling for 300+ node heavy journal canvases (always keep active/interacted nodes mounted)
+  const worldViewport = useMemo(
+    () => computeWorldViewport(cam, viewSize, 360),
+    [cam, viewSize],
+  );
+
+  const pinnedMountIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (selectedNodeId) ids.add(selectedNodeId);
+    if (draggingNodeId) ids.add(draggingNodeId);
+    if (pulseNodeId) ids.add(pulseNodeId);
+    if (inlineEditingNodeId) ids.add(inlineEditingNodeId);
+    if (linkingWire?.fromNodeId) ids.add(linkingWire.fromNodeId);
+    if (linkingWire?.hoverTargetId) ids.add(linkingWire.hoverTargetId);
+    return ids;
+  }, [
+    selectedNodeId,
+    draggingNodeId,
+    pulseNodeId,
+    inlineEditingNodeId,
+    linkingWire,
+  ]);
+
+  const visibleFrameNodes = useMemo(
+    () =>
+      effectiveNodes.filter(
+        (n) =>
+          n.type === 'frame' &&
+          (pinnedMountIds.has(n.id) || isNodeVisibleInViewport(n, worldViewport)),
+      ),
+    [effectiveNodes, pinnedMountIds, worldViewport],
+  );
+
+  const visibleCardNodes = useMemo(
+    () =>
+      effectiveNodes.filter(
+        (n) =>
+          n.type !== 'frame' &&
+          (pinnedMountIds.has(n.id) || isNodeVisibleInViewport(n, worldViewport)),
+      ),
+    [effectiveNodes, pinnedMountIds, worldViewport],
+  );
+
+  const visibleStrokes = useMemo(
+    () =>
+      strokes.length <= 30
+        ? strokes
+        : strokes.filter(
+            (s) =>
+              s.id === selectedStrokeId ||
+              isStrokeVisibleInViewport(s.points, worldViewport),
+          ),
+    [strokes, selectedStrokeId, worldViewport],
+  );
+
+  const handleViewportPointerCancel = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.pointerType === 'touch') {
+        activeTouchesRef.current.delete(e.pointerId);
+        if (activeTouchesRef.current.size < 2) {
+          pinchStartRef.current = null;
+        }
+      }
+      try {
+        viewportRef.current?.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      interactionRef.current = { kind: 'none' };
+      setIsManipulating(false);
+      setDraggingNodeId(null);
+      setSmartGuides([]);
+      setLiveNodeOverrides({});
+      setLiveStrokeDelta(null);
+      setActiveDraftStroke(null);
+      setLinkingWire(null);
+    },
+    [],
+  );
+
   return (
     <div
       ref={viewportRef}
-      onWheel={handleViewportWheel}
       onPointerDown={handleCanvasPointerDown}
       onPointerMove={handleViewportPointerMove}
       onPointerUp={handleViewportPointerUp}
+      onPointerCancel={handleViewportPointerCancel}
       onDoubleClick={(e) => {
         if (lens === 'annotate' || !editMode) return;
         const target = e.target as HTMLElement | null;
@@ -1391,18 +1728,29 @@ export const InspirationCanvas = forwardRef<
             : darkMode
               ? '#141417'
               : '#f6f5f0',
-        backgroundImage: darkMode
-          ? `radial-gradient(circle, rgba(255,255,255,${lens === 'thinking' ? 0.1 : 0.085}) 1px, transparent 1px)`
-          : `radial-gradient(circle, rgba(24,24,27,${lens === 'thinking' ? 0.13 : 0.1}) 1px, transparent 1px)`,
-        backgroundSize: `${dotStep}px ${dotStep}px`,
-        backgroundPosition: `${cam.panX % dotStep}px ${cam.panY % dotStep}px`,
         transition: 'background-color 0.3s ease',
       }}
     >
-      {/* Subtle Mode & Lens Status Indicator */}
+      {/* GPU-composited infinite dot grid (translate3d instead of full-viewport backgroundPosition repaint) */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -inset-16 z-0"
+        style={{
+          backgroundImage: darkMode
+            ? `radial-gradient(circle, rgba(255,255,255,${lens === 'thinking' ? 0.1 : 0.085}) 1px, transparent 1px)`
+            : `radial-gradient(circle, rgba(24,24,27,${lens === 'thinking' ? 0.13 : 0.1}) 1px, transparent 1px)`,
+          backgroundSize: `${dotStep}px ${dotStep}px`,
+          transform: `translate3d(${cam.panX % dotStep}px, ${cam.panY % dotStep}px, 0)`,
+          willChange: 'transform',
+        }}
+      />
+
+      {/* Subtle Mode & Lens Status Indicator (Quiet Chrome: hidden while manipulating so backdrop-blur stops compositing) */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="fixed left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full border backdrop-blur-xl text-[11px] font-medium flex items-center gap-2 shadow-sm pointer-events-none whitespace-nowrap"
+        className={`fixed left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full border backdrop-blur-md text-[11px] font-medium flex items-center gap-2 shadow-sm pointer-events-none whitespace-nowrap transition-opacity duration-150 ${
+          isManipulating || Boolean(activeDraftStroke) ? 'opacity-0 invisible' : 'opacity-100'
+        }`}
         style={{
           top: 'max(var(--safe-top), 14px)',
           backgroundColor: darkMode
@@ -1443,11 +1791,9 @@ export const InspirationCanvas = forwardRef<
           willChange: 'transform',
         }}
       >
-        {/* 1. Section Frames (Bottom Layer z=1..4) */}
-        {effectiveNodes
-          .filter((n) => n.type === 'frame')
-          .map((node) => (
-              <CanvasNodeCard
+        {/* 1. Section Frames (Bottom Layer z=1..4, viewport-culled) */}
+        {visibleFrameNodes.map((node) => (
+            <CanvasNodeCard
               key={node.id}
               node={node}
               darkMode={darkMode}
@@ -1459,24 +1805,17 @@ export const InspirationCanvas = forwardRef<
               isLinkSource={false}
               isLinkTargetHover={false}
               isHighlightedPulse={pulseNodeId === node.id}
-              onSelect={(id) => {
-                setSelectedNodeId(id);
-                setSelectedEdgeId(null);
-                setSelectedStrokeId(null);
-              }}
+              isInlineEditing={inlineEditingNodeId === node.id}
+              onSetInlineEditing={(editing) =>
+                setInlineEditingNodeId(editing ? node.id : null)
+              }
+              onSelect={handleSelectCanvasNode}
               onStartDrag={handleStartNodeDrag}
               onStartResize={handleStartNodeResize}
               onStartRotate={handleStartNodeRotate}
               onStartPortLink={handleStartPortLink}
               onTapConnectTarget={handleTapConnectTarget}
-              onUpdateNode={(id, patch) => {
-                const orig = nodes.find((x) => x.id === id);
-                if (orig) onUpsertNode({ ...orig, ...patch });
-              }}
-              onDeleteNode={(id) => {
-                onDeleteNode(id);
-                setSelectedNodeId(null);
-              }}
+              onUpdateNode={updateSelectedNode}
             />
           ))}
 
@@ -1652,10 +1991,8 @@ export const InspirationCanvas = forwardRef<
           )}
         </svg>
 
-        {/* 3. All Non-Frame Meta-Component Cards (Puzzle / Note / Quote / AI Chat / Domino / Book Hub / Sticker) */}
-        {effectiveNodes
-          .filter((n) => n.type !== 'frame')
-          .map((node) => {
+        {/* 3. All Non-Frame Meta-Component Cards (viewport-culled for 300+ card smoothness) */}
+        {visibleCardNodes.map((node) => {
             const isDimmedByFilter = Boolean(
               matchingNodeIds &&
                 isContentMetaNode(node) &&
@@ -1681,29 +2018,22 @@ export const InspirationCanvas = forwardRef<
                 isLinkSource={linkingWire?.fromNodeId === node.id}
                 isLinkTargetHover={linkingWire?.hoverTargetId === node.id}
                 isHighlightedPulse={pulseNodeId === node.id}
-                onSelect={(id) => {
-                  setSelectedNodeId(id);
-                  setSelectedEdgeId(null);
-                  setSelectedStrokeId(null);
-                }}
+                isInlineEditing={inlineEditingNodeId === node.id}
+                onSetInlineEditing={(editing) =>
+                  setInlineEditingNodeId(editing ? node.id : null)
+                }
+                onSelect={handleSelectCanvasNode}
                 onStartDrag={handleStartNodeDrag}
                 onStartResize={handleStartNodeResize}
                 onStartRotate={handleStartNodeRotate}
                 onStartPortLink={handleStartPortLink}
                 onTapConnectTarget={handleTapConnectTarget}
-                onUpdateNode={(id, patch) => {
-                  const orig = nodes.find((x) => x.id === id);
-                  if (orig) onUpsertNode({ ...orig, ...patch });
-                }}
+                onUpdateNode={updateSelectedNode}
                 onUpdatePuzzleInline={onUpdatePuzzleInline}
-                onDeleteNode={(id) => {
-                  onDeleteNode(id);
-                  setSelectedNodeId(null);
-                }}
                 onOpenPuzzleDetail={onOpenPuzzleDetail}
                 onOpenBook={onOpenBook}
                 onContinueChat={onContinueChat}
-                onHoverChange={(id) => setHoveredNodeId(id)}
+                onHoverChange={lens === 'thinking' ? handleThinkingHoverChange : undefined}
               />
             );
           })}
@@ -1716,26 +2046,22 @@ export const InspirationCanvas = forwardRef<
             className="absolute top-0 left-0 overflow-visible pointer-events-none"
             style={{ zIndex: 80 }}
           >
-            {strokes.map((stroke) => {
+            {visibleStrokes.map((stroke) => {
               const delta =
                 liveStrokeDelta && liveStrokeDelta.id === stroke.id
                   ? liveStrokeDelta
                   : null;
-              const pts = delta
-                ? stroke.points.map((p) => ({
-                    ...p,
-                    x: p.x + delta.dx,
-                    y: p.y + delta.dy,
-                  }))
-                : stroke.points;
-              const pathD = buildSmoothStrokePath(pts);
-              const arrowD =
-                stroke.tool === 'arrow' ? computeArrowHeadPath(pts, Math.max(12, stroke.width * 3.5)) : '';
+              const geom = strokeGeometryMap.get(stroke.id);
+              const pathD = geom?.pathD ?? buildSmoothStrokePath(stroke.points);
+              const arrowD = geom?.arrowD ?? '';
               const isSelected = selectedStrokeId === stroke.id;
               const opacity = stroke.tool === 'highlighter' ? 0.34 : 0.92;
 
               return (
-                <g key={stroke.id}>
+                <g
+                  key={stroke.id}
+                  transform={delta ? `translate(${delta.dx}, ${delta.dy})` : undefined}
+                >
                   {/* Clickable / draggable stroke hit area in Collage Edit mode */}
                   {lens === 'collage' && editMode && (
                     <path
@@ -1750,7 +2076,7 @@ export const InspirationCanvas = forwardRef<
                         setSelectedStrokeId(stroke.id);
                         setSelectedNodeId(null);
                         setSelectedEdgeId(null);
-                        viewportRef.current?.setPointerCapture(e.pointerId);
+                        safeCapturePointer(viewportRef.current, e.pointerId);
                         interactionRef.current = {
                           kind: 'drag_stroke',
                           strokeId: stroke.id,
@@ -1830,9 +2156,456 @@ export const InspirationCanvas = forwardRef<
             )}
           </svg>
         )}
+
+        {/* 5. Magnetic Smart Alignment Guides (Apple Freeform / Figma snap feedback during card drag) */}
+        {smartGuides.length > 0 && (
+          <svg
+            width="1"
+            height="1"
+            className="absolute top-0 left-0 overflow-visible pointer-events-none"
+            style={{ zIndex: 98 }}
+          >
+            {smartGuides.map((g, idx) => {
+              const sw = Math.max(1, 1.25 / Math.max(0.4, cam.zoom));
+              const dash = `${4 / Math.max(0.4, cam.zoom)} ${3 / Math.max(0.4, cam.zoom)}`;
+              return g.orientation === 'v' ? (
+                <line
+                  key={`v-${idx}`}
+                  x1={g.pos}
+                  y1={g.start}
+                  x2={g.pos}
+                  y2={g.end}
+                  stroke="var(--semantic-focus)"
+                  strokeWidth={sw}
+                  strokeDasharray={dash}
+                  opacity={0.85}
+                />
+              ) : (
+                <line
+                  key={`h-${idx}`}
+                  x1={g.start}
+                  y1={g.pos}
+                  x2={g.end}
+                  y2={g.pos}
+                  stroke="var(--semantic-focus)"
+                  strokeWidth={sw}
+                  strokeDasharray={dash}
+                  opacity={0.85}
+                />
+              );
+            })}
+          </svg>
+        )}
       </div>
 
       {/* ---------------- FLOATING CONTEXT POPOVERS (SCREEN SPACE) ---------------- */}
+
+      {/* 0. Unified Screen-Space Card / Sticker / Frame Secondary Toolbar (Never clipped, never zoomed tiny!) */}
+      {selectedNode && selectedNodeScreenBox && (() => {
+        const isLocked = Boolean(selectedNode.locked);
+        const isSticker = selectedNode.type === 'sticker';
+        const isFrame = selectedNode.type === 'frame';
+        const isContent = isContentMetaNode(selectedNode);
+        const nodeScale = selectedNode.scale ?? 1;
+        const rot = selectedNode.rotation ?? 0;
+        const linkedPuzzle = selectedNode.puzzleId
+          ? puzzleMap.get(selectedNode.puzzleId)
+          : undefined;
+        const maxZ = nodes.reduce((mx, n) => Math.max(mx, n.zIndex || 12), 12);
+        const placeAbove = selectedNodeScreenBox.top > 132;
+        const barTop = placeAbove
+          ? Math.max(58, selectedNodeScreenBox.top - 10)
+          : Math.min(viewSize.h - 196, Math.max(66, selectedNodeScreenBox.bottom + 10));
+        const anchorLeft =
+          viewSize.w < 768
+            ? viewSize.w / 2
+            : Math.max(240, Math.min(viewSize.w - 240, selectedNodeScreenBox.cx));
+        const isEditingThis = inlineEditingNodeId === selectedNode.id;
+
+        return (
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            onWheel={(e) => e.stopPropagation()}
+            className={`fixed z-40 -translate-x-1/2 ${
+              placeAbove ? '-translate-y-full' : ''
+            } max-w-[94vw] overflow-x-auto no-scrollbar px-2.5 py-1.5 rounded-full border backdrop-blur-2xl shadow-xl flex items-center gap-1 transition-opacity duration-150 ${
+              isManipulating || Boolean(activeDraftStroke)
+                ? 'opacity-0 pointer-events-none'
+                : 'opacity-100'
+            }`}
+            style={{
+              left: anchorLeft,
+              top: barTop,
+              backgroundColor: darkMode
+                ? 'rgba(22,22,26,0.95)'
+                : 'rgba(255,255,255,0.97)',
+              borderColor: isLocked ? 'var(--semantic-lock)' : 'var(--border-strong)',
+              color: 'var(--text)',
+            }}
+          >
+            {/* Pin / Unlock Toggle — ALWAYS visible when locked, or in Edit Mode */}
+            {(isLocked || editMode) && (
+              <button
+                type="button"
+                onClick={() => {
+                  updateSelectedNode(selectedNode.id, { locked: !isLocked });
+                  onToast(isLocked ? '已解锁卡片，可自由移动与调整尺寸' : '已固定卡片位置与尺寸');
+                }}
+                className="px-2.5 py-1 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 transition shrink-0"
+                style={
+                  isLocked
+                    ? { backgroundColor: 'var(--semantic-lock)', color: '#ffffff' }
+                    : { backgroundColor: 'var(--surface-2)', color: 'var(--text)' }
+                }
+                title={isLocked ? '点击解锁卡片' : '固定卡片防误触'}
+              >
+                {isLocked ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
+                <span>{isLocked ? '已固定·解锁' : '固定'}</span>
+              </button>
+            )}
+
+            {!editMode ? (
+              <>
+                <span
+                  className="px-2 py-0.5 text-[11px] font-medium truncate max-w-[130px] shrink-0"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {getNodeDisplayName(selectedNode)}
+                </span>
+
+                {onEnterEditMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playDominoClack(1);
+                      onEnterEditMode();
+                    }}
+                    className="px-2.5 py-1 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 transition active:scale-95"
+                    style={{ backgroundColor: '#4f8c66', color: '#ffffff' }}
+                    title="进入画布编辑模式，调整配色、尺寸与位置"
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>排版编辑</span>
+                  </button>
+                )}
+
+                {(selectedNode.type === 'note' ||
+                  selectedNode.type === 'quote' ||
+                  selectedNode.type === 'puzzle' ||
+                  selectedNode.type === 'frame') &&
+                  onEnterEditMode && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onEnterEditMode();
+                        setInlineEditingNodeId(selectedNode.id);
+                      }}
+                      className="px-2 py-1 rounded-full text-[11px] font-medium hover:bg-[var(--surface-2)] inline-flex items-center gap-1 shrink-0"
+                      title="直接编辑卡片文字"
+                    >
+                      <span>改字</span>
+                    </button>
+                  )}
+              </>
+            ) : (
+              <>
+                {/* Tone / Sticker Frame Picker */}
+                {isSticker ? (
+                  <div className="inline-flex items-center gap-0.5 shrink-0">
+                    {STICKER_FRAMES.map((sf) => {
+                      const active = (selectedNode.stickerFrame || 'cutout') === sf.id;
+                      return (
+                        <button
+                          key={sf.id}
+                          type="button"
+                          onClick={() =>
+                            updateSelectedNode(selectedNode.id, { stickerFrame: sf.id })
+                          }
+                          className="px-2 py-0.5 rounded-full text-[10.5px] font-medium transition shrink-0"
+                          style={{
+                            backgroundColor: active ? 'var(--text)' : 'transparent',
+                            color: active ? 'var(--surface)' : 'var(--text-muted)',
+                          }}
+                        >
+                          {sf.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="inline-flex items-center gap-1 px-1 shrink-0">
+                    {(isFrame ? TONE_KEYS.slice(0, 6) : TONE_KEYS).map((tk) => (
+                      <button
+                        key={tk}
+                        type="button"
+                        onClick={() => updateSelectedNode(selectedNode.id, { tone: tk })}
+                        className="w-4 h-4 rounded-full border transition hover:scale-115 shrink-0"
+                        style={{
+                          backgroundColor: isFrame
+                            ? CARD_TONES[tk].accent
+                            : CARD_TONES[tk].swatch,
+                          borderColor:
+                            selectedNode.tone === tk
+                              ? '#e85d2a'
+                              : 'rgba(24,24,27,0.22)',
+                        }}
+                        title={CARD_TONES[tk].label}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {!isFrame && !isLocked && (
+                  <>
+                    <span className="w-[1px] h-4 bg-[var(--border-strong)] mx-0.5 shrink-0" />
+
+                    {/* Proportional Scale Stepper */}
+                    <div className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded-full bg-black/5 dark:bg-white/10 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateSelectedNode(selectedNode.id, {
+                            scale: Math.max(0.65, Number((nodeScale - 0.15).toFixed(2))),
+                          })
+                        }
+                        className="p-0.5 rounded-full hover:bg-[var(--surface-2)]"
+                        title="缩小尺度"
+                      >
+                        <Minus className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateSelectedNode(selectedNode.id, {
+                            scale: 1,
+                            width: isSticker ? 210 : 268,
+                            height: undefined,
+                          })
+                        }
+                        className="px-1 text-[10.5px] font-mono tabular-nums hover:opacity-75"
+                        title="点击重置标准尺寸与自适应高度"
+                      >
+                        {Math.round(nodeScale * 100)}%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateSelectedNode(selectedNode.id, {
+                            scale: Math.min(1.85, Number((nodeScale + 0.15).toFixed(2))),
+                          })
+                        }
+                        className="p-0.5 rounded-full hover:bg-[var(--surface-2)]"
+                        title="放大尺度"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    </div>
+
+                    {/* Quick Rotate (-15° / 0° / +15°) */}
+                    <div className="inline-flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateSelectedNode(selectedNode.id, {
+                            rotation: ((rot - 15 + 540) % 360) - 180,
+                          })
+                        }
+                        className="p-1 rounded-full hover:bg-[var(--surface-2)]"
+                        title="逆时针旋转 15°"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                      </button>
+                      {rot !== 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateSelectedNode(selectedNode.id, { rotation: 0 })
+                          }
+                          className="px-1 text-[10px] font-mono tabular-nums rounded-full hover:bg-[var(--surface-2)]"
+                          title="点击归零角度"
+                        >
+                          {rot}°
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateSelectedNode(selectedNode.id, {
+                            rotation: ((rot + 15 + 540) % 360) - 180,
+                          })
+                        }
+                        className="p-1 rounded-full hover:bg-[var(--surface-2)]"
+                        title="顺时针旋转 15°"
+                      >
+                        <RotateCw className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {!isFrame && (
+                  <>
+                    <span className="w-[1px] h-4 bg-[var(--border-strong)] mx-0.5 shrink-0" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateSelectedNode(selectedNode.id, { zIndex: maxZ + 1 });
+                        onToast('已置于最顶层');
+                      }}
+                      className="p-1 rounded-full hover:bg-[var(--surface-2)] shrink-0"
+                      title="置顶图层"
+                    >
+                      <ArrowUpToLine className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateSelectedNode(selectedNode.id, { zIndex: 5 });
+                        onToast('已置于底层');
+                      }}
+                      className="p-1 rounded-full hover:bg-[var(--surface-2)] shrink-0"
+                      title="置底图层"
+                    >
+                      <ArrowDownToLine className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                )}
+
+                {isContent && (
+                  <button
+                    type="button"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      handleStartPortLink(e, selectedNode, 'right');
+                    }}
+                    className="px-2 py-0.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 hover:bg-[var(--surface-2)] shrink-0"
+                    title="拖拽或点击建立思路连线"
+                  >
+                    <Link2 className="w-3 h-3" style={{ color: '#e85d2a' }} />
+                    <span>连线</span>
+                  </button>
+                )}
+
+                {(selectedNode.type === 'note' ||
+                  selectedNode.type === 'quote' ||
+                  selectedNode.type === 'puzzle' ||
+                  selectedNode.type === 'frame' ||
+                  selectedNode.type === 'ai_chat') && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setInlineEditingNodeId(isEditingThis ? null : selectedNode.id)
+                    }
+                    className="px-2 py-0.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 hover:bg-[var(--surface-2)] shrink-0"
+                    style={
+                      isEditingThis
+                        ? { backgroundColor: '#e85d2a', color: '#fff' }
+                        : undefined
+                    }
+                    title={isEditingThis ? '完成文字编辑' : '原位编辑文字'}
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>{isEditingThis ? '完成' : '编辑'}</span>
+                  </button>
+                )}
+
+                {(selectedNode.type === 'note' ||
+                  selectedNode.type === 'quote' ||
+                  selectedNode.type === 'sticker') && (
+                  <button
+                    type="button"
+                    onClick={() => duplicateCanvasNode(selectedNode)}
+                    className="p-1 rounded-full hover:bg-[var(--surface-2)] shrink-0"
+                    title="快速复制一份"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </>
+            )}
+
+            {/* Shared Contextual Actions (work in both Browse & Edit mode) */}
+            {selectedNode.type === 'puzzle' && linkedPuzzle && (
+              <button
+                type="button"
+                onClick={() => onOpenPuzzleDetail(linkedPuzzle)}
+                className="px-2 py-0.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 hover:bg-[var(--surface-2)] shrink-0"
+                title="打开拼图完整详情与原文引用"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span>详情</span>
+              </button>
+            )}
+            {selectedNode.type === 'book' && selectedNode.bookId && (
+              <button
+                type="button"
+                onClick={() => onOpenBook(selectedNode.bookId!)}
+                className="px-2 py-0.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 hover:bg-[var(--surface-2)] shrink-0"
+                title="前往阅读这本书"
+              >
+                <BookOpen className="w-3 h-3" />
+                <span>阅读</span>
+              </button>
+            )}
+            {selectedNode.type === 'ai_chat' && (
+              <button
+                type="button"
+                onClick={() => onContinueChat(selectedNode)}
+                className="px-2 py-0.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 hover:bg-[var(--surface-2)] shrink-0"
+                title="基于此对话继续追问"
+              >
+                <MessageSquarePlus className="w-3 h-3" />
+                <span>续聊</span>
+              </button>
+            )}
+            {selectedNode.type === 'domino' && (
+              <button
+                type="button"
+                onClick={() =>
+                  updateSelectedNode(selectedNode.id, {
+                    flipped: !selectedNode.flipped,
+                  })
+                }
+                className="px-2 py-0.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 hover:bg-[var(--surface-2)] shrink-0"
+                title="翻转骨牌查看背面拼图"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>翻面</span>
+              </button>
+            )}
+
+            {editMode && !isLocked && (
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteNode(selectedNode.id);
+                  setSelectedNodeId(null);
+                }}
+                className="p-1 rounded-full hover:bg-red-500/10 shrink-0"
+                style={{ color: 'var(--semantic-danger)' }}
+                title={
+                  selectedNode.type === 'puzzle'
+                    ? '从画幕移除（保留原拼图记录）'
+                    : isFrame
+                      ? '删除画框（保留内部卡片）'
+                      : '删除此卡片'
+                }
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setSelectedNodeId(null)}
+              className="p-1 rounded-full hover:bg-[var(--surface-2)] shrink-0 opacity-65 hover:opacity-100"
+              title="收起卡片操作栏"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        );
+      })()}
 
       {/* A. Smart Annotation-to-Card Link Prompt (when drawing a stroke between 2 cards!) */}
       {smartLinkCandidate && lens === 'annotate' && (() => {
@@ -2134,7 +2907,9 @@ export const InspirationCanvas = forwardRef<
       {lens === 'annotate' && (
         <div
           onPointerDown={(e) => e.stopPropagation()}
-          className="fixed left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-3 py-1.5 rounded-full border backdrop-blur-2xl shadow-lg max-w-[94vw] overflow-x-auto no-scrollbar"
+          className={`fixed left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 px-3 py-1.5 rounded-full border backdrop-blur-md shadow-lg max-w-[94vw] overflow-x-auto no-scrollbar transition-opacity duration-150 ${
+            activeDraftStroke ? 'opacity-15 pointer-events-none' : 'opacity-100'
+          }`}
           style={{
             bottom: 'calc(max(var(--safe-bottom), 14px) + 128px)',
             backgroundColor: darkMode
@@ -2240,25 +3015,55 @@ export const InspirationCanvas = forwardRef<
         </div>
       )}
 
-      {/* E. Minimal Hardware Zoom & Recenter Pill (bottom-right, clears Dynamic Island) */}
+      {/* E. Minimal Hardware Undo/Redo + Zoom & Recenter Pill (top-right on narrow mobile so bottom console & dock stay 100% clear; bottom-right on tablet/desktop) */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="fixed right-4 z-20 hidden sm:flex items-center gap-0.5 px-1.5 py-1 rounded-full border backdrop-blur-xl text-[10.5px] font-mono tabular-nums"
+        className={`fixed right-3 sm:right-4 z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-full border backdrop-blur-md text-[10.5px] font-mono tabular-nums top-[54px] sm:top-auto sm:bottom-[20px] transition-opacity duration-150 ${
+          keyboardOpen || isManipulating || Boolean(activeDraftStroke)
+            ? 'opacity-0 pointer-events-none'
+            : 'opacity-100'
+        }`}
         style={{
-          bottom: 'calc(max(var(--safe-bottom), 14px) + 18px)',
-          backgroundColor: 'color-mix(in srgb, var(--surface) 82%, transparent)',
+          marginTop: 'var(--safe-top)',
+          marginBottom: 'var(--safe-bottom)',
+          backgroundColor: 'color-mix(in srgb, var(--surface) 90%, transparent)',
           borderColor: 'var(--border-strong)',
         }}
       >
+        {onUndo && (
+          <button
+            type="button"
+            disabled={!canUndo}
+            onClick={onUndo}
+            className="hit-expand w-7 h-7 rounded-full hover:bg-[var(--surface-2)] inline-flex items-center justify-center disabled:opacity-30 transition"
+            title="撤销上一步 (Ctrl/Cmd+Z)"
+          >
+            <Undo2 className="w-3.5 h-3.5" />
+          </button>
+        )}
+        {onRedo && (
+          <button
+            type="button"
+            disabled={!canRedo}
+            onClick={onRedo}
+            className="hit-expand w-7 h-7 rounded-full hover:bg-[var(--surface-2)] inline-flex items-center justify-center disabled:opacity-30 transition"
+            title="重做 (Ctrl/Cmd+Shift+Z)"
+          >
+            <Redo2 className="w-3.5 h-3.5" />
+          </button>
+        )}
+        {(onUndo || onRedo) && (
+          <span className="w-[1px] h-3.5 bg-[var(--border-strong)] mx-0.5" />
+        )}
         <button
           type="button"
           onClick={() =>
             setCam((p) => ({ ...p, zoom: Math.max(0.35, Number((p.zoom - 0.15).toFixed(2))) }))
           }
-          className="w-6 h-6 rounded-full hover:bg-[var(--surface-2)] inline-flex items-center justify-center"
+          className="hit-expand w-7 h-7 rounded-full hover:bg-[var(--surface-2)] inline-flex items-center justify-center"
           title="缩小画幕"
         >
-          <Minus className="w-3 h-3" />
+          <Minus className="w-3.5 h-3.5" />
         </button>
         <span className="px-1.5 opacity-75">{Math.round(cam.zoom * 100)}%</span>
         <button
@@ -2266,18 +3071,18 @@ export const InspirationCanvas = forwardRef<
           onClick={() =>
             setCam((p) => ({ ...p, zoom: Math.min(2.0, Number((p.zoom + 0.15).toFixed(2))) }))
           }
-          className="w-6 h-6 rounded-full hover:bg-[var(--surface-2)] inline-flex items-center justify-center"
+          className="hit-expand w-7 h-7 rounded-full hover:bg-[var(--surface-2)] inline-flex items-center justify-center"
           title="放大画幕"
         >
-          <Plus className="w-3 h-3" />
+          <Plus className="w-3.5 h-3.5" />
         </button>
         <button
           type="button"
           onClick={fitAll}
-          className="w-6 h-6 rounded-full hover:bg-[var(--surface-2)] inline-flex items-center justify-center"
+          className="hit-expand w-7 h-7 rounded-full hover:bg-[var(--surface-2)] inline-flex items-center justify-center"
           title="总览归位"
         >
-          <Compass className="w-3 h-3" />
+          <Compass className="w-3.5 h-3.5" />
         </button>
       </div>
 

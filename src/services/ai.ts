@@ -1,6 +1,20 @@
+import pRetry, { AbortError } from 'p-retry';
+import type { z } from 'zod';
 import { cloud, CloudError } from '../lib/domino-cloud';
 import { useAppStore } from '../store/useAppStore';
 import type { AIConfig, ChatTurnSnapshot } from '../types/domino';
+import { redactSecrets, validateAIBaseUrl } from '../utils/sanitize';
+import {
+  createThinkStreamSplitter,
+  extractReasoningAndAnswer,
+  parseStructuredJson,
+} from './aiPrompts';
+import {
+  ChapterOutlineSchema,
+  DailyDigestSchema,
+  DistilledPuzzleSchema,
+  UserPreferencesSchema,
+} from './aiSchemas';
 
 export interface DailyDigestResult {
   headline: string;
@@ -12,14 +26,60 @@ export interface ChatMessage {
   content: string;
 }
 
+export interface StreamMetrics {
+  ttftMs: number;
+  totalMs: number;
+  charsPerSec: number;
+  reasoningMs?: number;
+  streamingSupported: boolean;
+}
+
 export interface StreamOptions {
   onDelta: (delta: string) => void;
+  onReasoningDelta?: (delta: string) => void;
+  onMetrics?: (metrics: StreamMetrics) => void;
+  temperature?: number;
+  modelOverride?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
 
-function formatHttpError(status: number, errText: string): string {
-  const snippet = errText.replace(/\s+/g, ' ').trim().slice(0, 140);
+export interface CompletionExtraOptions {
+  temperature?: number;
+  useFastModel?: boolean;
+  maxTokens?: number;
+}
+
+function collectConfigSecrets(config: AIConfig): string[] {
+  const secrets: string[] = [];
+  if (config.apiKey?.trim()) secrets.push(config.apiKey.trim());
+  if (Array.isArray(config.profiles)) {
+    for (const p of config.profiles) {
+      if (p?.apiKey?.trim()) secrets.push(p.apiKey.trim());
+    }
+  }
+  return secrets;
+}
+
+function getValidatedEndpoint(config: AIConfig, suffix: string): string {
+  const currentOrigin =
+    typeof window !== 'undefined' ? window.location.origin : undefined;
+  const check = validateAIBaseUrl(config.baseUrl, currentOrigin);
+  if (!check.valid || !check.normalized) {
+    throw new Error(check.reason || '模型接口 Base URL 无效，请检查设置。');
+  }
+  return `${check.normalized}${suffix}`;
+}
+
+function formatHttpError(
+  status: number,
+  errText: string,
+  knownSecrets?: string[],
+): string {
+  const snippet = redactSecrets(errText, knownSecrets)
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 140);
   if (status === 401) {
     return `认证失败 (401)：请检查 API Key 是否正确或已过期。${snippet ? `(${snippet})` : ''}`;
   }
@@ -141,11 +201,19 @@ function mapCloudAIError(err: unknown, timedOut: boolean, userAborted: boolean):
   return new Error('网络异常，公共 AI 请求失败，请稍后重试。');
 }
 
+export function resolveTaskModel(config: AIConfig, useFastModel = false): string {
+  if (useFastModel && config.fastModel?.trim()) {
+    return config.fastModel.trim();
+  }
+  return config.model.trim();
+}
+
 export async function requestChatCompletion(
   config: AIConfig,
   messages: ChatMessage[],
   timeoutMs = 30000,
   externalSignal?: AbortSignal,
+  extra?: CompletionExtraOptions,
 ): Promise<string | null> {
   if (!config.apiKey?.trim()) {
     if (!cloud.loggedIn) return null;
@@ -154,8 +222,11 @@ export async function requestChatCompletion(
       timeoutMs,
     );
     try {
-      const text = await cloud.chat(messages, { maxTokens: 2048, signal });
-      return text.trim();
+      const text = await cloud.chat(messages, {
+        maxTokens: extra?.maxTokens ?? 2048,
+        signal,
+      });
+      return extractReasoningAndAnswer(text).answer;
     } catch (err) {
       throw mapCloudAIError(err, isTimedOut(), isUserAborted());
     } finally {
@@ -163,15 +234,22 @@ export async function requestChatCompletion(
     }
   }
 
-  if (!config.baseUrl || !config.model) {
+  const targetModel = resolveTaskModel(config, extra?.useFastModel);
+  if (!config.baseUrl || !targetModel) {
     return null;
   }
 
-  const endpoint = `${config.baseUrl.replace(/\/$/, '')}/chat/completions`;
+  const endpoint = getValidatedEndpoint(config, '/chat/completions');
   const { signal, cleanup, isTimedOut, isUserAborted } = createCombinedSignal(
     externalSignal,
     timeoutMs,
   );
+
+  const temperature =
+    extra?.temperature ??
+    (extra?.useFastModel
+      ? (config.extractionTemperature ?? 0.2)
+      : (config.chatTemperature ?? 0.55));
 
   let res: Response;
   try {
@@ -182,9 +260,10 @@ export async function requestChatCompletion(
         Authorization: `Bearer ${config.apiKey}`,
       },
       body: JSON.stringify({
-        model: config.model,
+        model: targetModel,
         messages,
-        temperature: 0.7,
+        temperature,
+        ...(extra?.maxTokens ? { max_tokens: extra.maxTokens } : {}),
       }),
       signal,
     });
@@ -196,13 +275,14 @@ export async function requestChatCompletion(
   try {
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      throw new Error(formatHttpError(res.status, errText));
+      throw new Error(formatHttpError(res.status, errText, collectConfigSecrets(config)));
     }
 
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
-    return data.choices?.[0]?.message?.content?.trim() ?? '';
+    const rawContent = data.choices?.[0]?.message?.content ?? '';
+    return extractReasoningAndAnswer(rawContent).answer;
   } finally {
     cleanup();
   }
@@ -213,26 +293,80 @@ export async function requestChatCompletionStream(
   messages: ChatMessage[],
   options: StreamOptions,
 ): Promise<string | null> {
+  const startedAt = performance.now();
+  let firstTokenAt: number | null = null;
+  let reasoningStartAt: number | null = null;
+  let reasoningEndAt: number | null = null;
+  const splitter = createThinkStreamSplitter();
+
+  const emitAnswerDelta = (d: string) => {
+    if (!d) return;
+    if (firstTokenAt === null) firstTokenAt = performance.now();
+    if (reasoningStartAt !== null && reasoningEndAt === null) {
+      reasoningEndAt = performance.now();
+    }
+    options.onDelta(d);
+  };
+
+  const emitReasoningDelta = (d: string) => {
+    if (!d) return;
+    if (firstTokenAt === null) firstTokenAt = performance.now();
+    if (reasoningStartAt === null) reasoningStartAt = performance.now();
+    options.onReasoningDelta?.(d);
+  };
+
+  const finalizeMetrics = (answerLen: number, streamingSupported: boolean) => {
+    const totalMs = Math.max(1, Math.round(performance.now() - startedAt));
+    const ttftMs =
+      firstTokenAt !== null ? Math.max(1, Math.round(firstTokenAt - startedAt)) : totalMs;
+    const genSec = Math.max(0.05, (totalMs - Math.min(ttftMs, totalMs * 0.8)) / 1000);
+    const charsPerSec = Math.round(answerLen / genSec);
+    const reasoningMs =
+      reasoningStartAt !== null
+        ? Math.max(1, Math.round((reasoningEndAt ?? performance.now()) - reasoningStartAt))
+        : undefined;
+    options.onMetrics?.({
+      ttftMs,
+      totalMs,
+      charsPerSec,
+      reasoningMs,
+      streamingSupported,
+    });
+  };
+
   if (!config.apiKey?.trim()) {
     if (!cloud.loggedIn) return null;
     const { signal, cleanup, isTimedOut, isUserAborted } = createCombinedSignal(
       options.signal,
       options.timeoutMs ?? 45000,
     );
-    let accumulated = '';
+    let accumulatedAnswer = '';
     try {
       const text = await cloud.chat(messages, {
         maxTokens: 2048,
         signal,
         onDelta: (delta) => {
-          accumulated += delta;
-          options.onDelta(delta);
+          const { reasoningDelta, answerDelta } = splitter.push(delta);
+          if (reasoningDelta) emitReasoningDelta(reasoningDelta);
+          if (answerDelta) {
+            accumulatedAnswer += answerDelta;
+            emitAnswerDelta(answerDelta);
+          }
         },
       });
-      return text.trim() || accumulated.trim();
+      const tail = splitter.flush();
+      if (tail.reasoningDelta) emitReasoningDelta(tail.reasoningDelta);
+      if (tail.answerDelta) {
+        accumulatedAnswer += tail.answerDelta;
+        emitAnswerDelta(tail.answerDelta);
+      }
+      const finalAns = accumulatedAnswer.trim() || extractReasoningAndAnswer(text).answer;
+      finalizeMetrics(finalAns.length, true);
+      return finalAns;
     } catch (err) {
-      if (isUserAborted() && accumulated.trim().length > 0) {
-        return accumulated.trim();
+      if (isUserAborted() && accumulatedAnswer.trim().length > 0) {
+        finalizeMetrics(accumulatedAnswer.trim().length, true);
+        return accumulatedAnswer.trim();
       }
       throw mapCloudAIError(err, isTimedOut(), isUserAborted());
     } finally {
@@ -240,11 +374,12 @@ export async function requestChatCompletionStream(
     }
   }
 
-  if (!config.baseUrl || !config.model) {
+  const targetModel = options.modelOverride?.trim() || config.model?.trim();
+  if (!config.baseUrl || !targetModel) {
     return null;
   }
 
-  const endpoint = `${config.baseUrl.replace(/\/$/, '')}/chat/completions`;
+  const endpoint = getValidatedEndpoint(config, '/chat/completions');
   const { signal, cleanup, isTimedOut, isUserAborted } = createCombinedSignal(
     options.signal,
     options.timeoutMs ?? 45000,
@@ -259,9 +394,9 @@ export async function requestChatCompletionStream(
         Authorization: `Bearer ${config.apiKey}`,
       },
       body: JSON.stringify({
-        model: config.model,
+        model: targetModel,
         messages,
-        temperature: 0.7,
+        temperature: options.temperature ?? config.chatTemperature ?? 0.55,
         stream: true,
       }),
       signal,
@@ -274,7 +409,7 @@ export async function requestChatCompletionStream(
   if (!res.ok) {
     cleanup();
     const errText = await res.text().catch(() => '');
-    throw new Error(formatHttpError(res.status, errText));
+    throw new Error(formatHttpError(res.status, errText, collectConfigSecrets(config)));
   }
 
   const contentType = res.headers.get('content-type') || '';
@@ -283,11 +418,18 @@ export async function requestChatCompletionStream(
   if (contentType.includes('application/json') || !res.body) {
     try {
       const data = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string } }>;
+        choices?: Array<{
+          message?: { content?: string; reasoning_content?: string };
+        }>;
       };
-      const text = data.choices?.[0]?.message?.content?.trim() ?? '';
-      if (text) options.onDelta(text);
-      return text;
+      const rawContent = data.choices?.[0]?.message?.content ?? '';
+      const rawReasoning = data.choices?.[0]?.message?.reasoning_content ?? '';
+      const split = extractReasoningAndAnswer(rawContent);
+      const mergedReasoning = [rawReasoning.trim(), split.reasoning].filter(Boolean).join('\n\n');
+      if (mergedReasoning) emitReasoningDelta(mergedReasoning);
+      if (split.answer) emitAnswerDelta(split.answer);
+      finalizeMetrics(split.answer.length, false);
+      return split.answer;
     } finally {
       cleanup();
     }
@@ -296,7 +438,7 @@ export async function requestChatCompletionStream(
   const reader = res.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
-  let fullText = '';
+  let fullAnswer = '';
 
   const processSseLine = (rawLine: string): boolean => {
     const line = rawLine.trim();
@@ -306,17 +448,27 @@ export async function requestChatCompletionStream(
     try {
       const parsed = JSON.parse(payload) as {
         choices?: Array<{
-          delta?: { content?: string };
-          message?: { content?: string };
+          delta?: { content?: string; reasoning_content?: string; reasoning?: string };
+          message?: { content?: string; reasoning_content?: string };
         }>;
       };
-      const delta =
-        parsed.choices?.[0]?.delta?.content ??
-        parsed.choices?.[0]?.message?.content ??
+      const choice = parsed.choices?.[0];
+      const reasoningField =
+        choice?.delta?.reasoning_content ??
+        choice?.delta?.reasoning ??
+        choice?.message?.reasoning_content ??
         '';
-      if (delta) {
-        fullText += delta;
-        options.onDelta(delta);
+      if (reasoningField) {
+        emitReasoningDelta(reasoningField);
+      }
+      const contentDelta = choice?.delta?.content ?? choice?.message?.content ?? '';
+      if (contentDelta) {
+        const { reasoningDelta, answerDelta } = splitter.push(contentDelta);
+        if (reasoningDelta) emitReasoningDelta(reasoningDelta);
+        if (answerDelta) {
+          fullAnswer += answerDelta;
+          emitAnswerDelta(answerDelta);
+        }
       }
     } catch {
       // ignore malformed SSE keep-alive chunks
@@ -343,15 +495,30 @@ export async function requestChatCompletionStream(
 
       for (const rawLine of lines) {
         if (processSseLine(rawLine)) {
+          const tail = splitter.flush();
+          if (tail.reasoningDelta) emitReasoningDelta(tail.reasoningDelta);
+          if (tail.answerDelta) {
+            fullAnswer += tail.answerDelta;
+            emitAnswerDelta(tail.answerDelta);
+          }
           void reader.cancel().catch(() => {});
-          return fullText.trim();
+          finalizeMetrics(fullAnswer.trim().length, true);
+          return fullAnswer.trim();
         }
       }
     }
-    return fullText.trim();
+    const tail = splitter.flush();
+    if (tail.reasoningDelta) emitReasoningDelta(tail.reasoningDelta);
+    if (tail.answerDelta) {
+      fullAnswer += tail.answerDelta;
+      emitAnswerDelta(tail.answerDelta);
+    }
+    finalizeMetrics(fullAnswer.trim().length, true);
+    return fullAnswer.trim();
   } catch (err) {
-    if (isUserAborted() && fullText.trim().length > 0) {
-      return fullText.trim();
+    if (isUserAborted() && fullAnswer.trim().length > 0) {
+      finalizeMetrics(fullAnswer.trim().length, true);
+      return fullAnswer.trim();
     }
     throw buildFetchError(err, isTimedOut(), isUserAborted());
   } finally {
@@ -360,15 +527,145 @@ export async function requestChatCompletionStream(
   }
 }
 
+export interface ConnectionTestResult {
+  ok: boolean;
+  modelUsed: string;
+  ttftMs: number;
+  streamingSupported: boolean;
+  replyPreview: string;
+}
+
+export async function testAIConnectionWithMetrics(
+  config: AIConfig,
+): Promise<ConnectionTestResult> {
+  let captured: StreamMetrics | null = null;
+  const reply = await requestChatCompletionStream(
+    config,
+    [
+      { role: 'system', content: '你是一个连接探测端点，只返回简短确认词。' },
+      { role: 'user', content: '请仅回复：OK' },
+    ],
+    {
+      temperature: 0.1,
+      timeoutMs: 20000,
+      onDelta: () => {},
+      onMetrics: (m) => {
+        captured = m;
+      },
+    },
+  );
+  const metrics = captured as StreamMetrics | null;
+  return {
+    ok: Boolean(reply && reply.trim().length > 0),
+    modelUsed: config.apiKey?.trim() ? config.model : '公共测试 AI',
+    ttftMs: metrics?.ttftMs ?? 0,
+    streamingSupported: metrics?.streamingSupported ?? false,
+    replyPreview: (reply ?? '').slice(0, 32),
+  };
+}
+
+async function requestStructuredJsonWithRepair<T>(
+  config: AIConfig,
+  systemPrompt: string,
+  userPrompt: string,
+  schemaHint: string,
+  schema: z.ZodType<T>,
+  timeoutMs = 30000,
+  signal?: AbortSignal,
+): Promise<{ parsed: T | null; raw: string | null }> {
+  const extractionTemp = config.extractionTemperature ?? 0.2;
+
+  const callWithRetry = () =>
+    pRetry(
+      async () => {
+        try {
+          return await requestChatCompletion(
+            config,
+            [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userPrompt },
+            ],
+            timeoutMs,
+            signal,
+            { useFastModel: true, temperature: extractionTemp },
+          );
+        } catch (err) {
+          if (
+            signal?.aborted ||
+            (err instanceof CloudError && (err.status === 401 || err.status === 403 || err.status === 400))
+          ) {
+            throw new AbortError(err instanceof Error ? err : new Error(String(err)));
+          }
+          throw err;
+        }
+      },
+      {
+        retries: 1,
+        minTimeout: 600,
+        maxTimeout: 1600,
+        signal,
+      },
+    );
+
+  const raw = await callWithRetry();
+  if (!raw) return { parsed: null, raw: null };
+
+  const validateRaw = (text: string): T | null => {
+    const obj = parseStructuredJson<unknown>(text);
+    if (!obj) return null;
+    const checked = schema.safeParse(obj);
+    return checked.success ? checked.data : null;
+  };
+
+  const firstTry = validateRaw(raw);
+  if (firstTry) return { parsed: firstTry, raw };
+
+  // Lightweight 1-shot JSON repair pass before falling back to line-prefix parsing
+  try {
+    const repaired = await requestChatCompletion(
+      config,
+      [
+        {
+          role: 'system',
+          content:
+            '你是一个严格的 JSON 格式化器。只输出合法 JSON 对象，不加 Markdown 代码块、不加解释。',
+        },
+        {
+          role: 'user',
+          content: `请把下面内容整理为符合此结构的合法 JSON：${schemaHint}\n\n【待整理内容】\n${raw.slice(0, 2400)}`,
+        },
+      ],
+      18000,
+      signal,
+      { useFastModel: true, temperature: 0.1 },
+    );
+    if (repaired) {
+      const secondTry = validateRaw(repaired);
+      if (secondTry) return { parsed: secondTry, raw: repaired };
+    }
+  } catch {
+    // ignore repair errors and fall back to prefix parser
+  }
+  return { parsed: null, raw };
+}
+
+function cleanPrefixLine(rawLine: string): string {
+  return rawLine
+    .trim()
+    .replace(/^[-*•\d.)\s]+/, '')
+    .replace(/\*\*/g, '')
+    .trim();
+}
+
 export async function summarizeDailyThought(
   config: AIConfig,
   highlights: string[],
   chatTurns: ChatTurnSnapshot[],
 ): Promise<DailyDigestResult | null> {
   const prompt = [
-    '请根据我今天的阅读摘录和 AI 对话记录，提炼为一张每日思考卡片：',
-    '1. 第一行输出一句不超过 20 字的卡片标题（不要加序号或引号）。',
-    '2. 随后用 3 条简洁要点总结今天的核心洞察。',
+    '请根据我今天的阅读摘录和 AI 对话记录，提炼为一张每日思考卡片。',
+    '只输出严格 JSON（不要 Markdown 代码块、不要客套话）：',
+    '{"headline":"不超过20字的核心标题","points":["要点1","要点2","要点3"]}',
     '',
     '【今日摘录】',
     highlights.length ? highlights.join('\n- ') : '（无）',
@@ -379,18 +676,31 @@ export async function summarizeDailyThought(
       : '（无）',
   ].join('\n');
 
-  const raw = await requestChatCompletion(config, [
-    {
-      role: 'system',
-      content: '你是一位克制、敏锐的阅读复盘助手，擅长提炼精准的思考卡片。',
-    },
-    { role: 'user', content: prompt },
-  ]);
+  const { parsed, raw } = await requestStructuredJsonWithRepair(
+    config,
+    '你是一位克制、敏锐的阅读复盘助手，严格输出合法 JSON，禁用空泛八股文。',
+    prompt,
+    '{"headline":"string","points":["string","string","string"]}',
+    DailyDigestSchema,
+  );
+
+  if (parsed?.headline) {
+    const pts = Array.isArray(parsed.points)
+      ? parsed.points.map((s) => String(s).trim()).filter(Boolean)
+      : [];
+    return {
+      headline: String(parsed.headline).trim().slice(0, 28) || '今日阅读思考',
+      summary:
+        pts.length > 0
+          ? pts.map((p, i) => `${i + 1}. ${p}`).join('\n')
+          : String(parsed.summary || '').trim() || raw || '',
+    };
+  }
 
   if (!raw) return null;
-  const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
+  const lines = raw.split('\n').map((l) => cleanPrefixLine(l)).filter(Boolean);
   return {
-    headline: lines[0] ?? '今日阅读思考',
+    headline: lines[0]?.slice(0, 28) ?? '今日阅读思考',
     summary: lines.slice(1).join('\n') || raw,
   };
 }
@@ -429,13 +739,9 @@ export async function distillPuzzleFromChat(
   }
 
   const prompt = [
-    `请把以下围绕《${bookTitle}》（${chapterTitle}）的阅读对话提炼为一个“思考拼图”：`,
-    '严格按以下格式输出（不要 Markdown 代码块）：',
-    '标题：<不超过18字的主题标题>',
-    '标签：<1到3个关键词，用逗号分隔>',
-    '摘要：<1到2句精炼总结>',
-    '洞察1：<核心洞察>',
-    '洞察2：<核心洞察（可选）>',
+    `请把以下围绕《${bookTitle}》（${chapterTitle}）的阅读对话提炼为一个“思考拼图”。`,
+    '只输出严格 JSON（不要 Markdown 代码块、不要思考过程、不要套话）：',
+    '{"topicTitle":"不超过18字的锐利主题标题","tags":["标签1","标签2"],"aiSummary":"1到2句精炼总结，禁用综上所述等套话","insights":["核心洞察1","核心洞察2"]}',
     '',
     '【对话记录】',
     chatTurns
@@ -444,22 +750,44 @@ export async function distillPuzzleFromChat(
       .join('\n'),
   ].join('\n');
 
+  let parsed: Partial<DistilledPuzzleResult> | null = null;
   let raw: string | null = null;
   try {
-    raw = await requestChatCompletion(config, [
-      {
-        role: 'system',
-        content: '你是一位精炼的阅读笔记提炼助手。',
-      },
-      { role: 'user', content: prompt },
-    ]);
+    const res = await requestStructuredJsonWithRepair(
+      config,
+      '你是一位精准克制的阅读笔记提炼器，严格忠于对话内容，仅输出合法 JSON。',
+      prompt,
+      '{"topicTitle":"string","tags":["string"],"aiSummary":"string","insights":["string"]}',
+      DistilledPuzzleSchema,
+    );
+    parsed = res.parsed;
+    raw = res.raw;
   } catch {
     return fallback;
   }
 
+  if (parsed && (parsed.topicTitle || parsed.aiSummary)) {
+    const cleanInsights = Array.isArray(parsed.insights)
+      ? parsed.insights.map((s) => String(s).trim()).filter(Boolean).slice(0, 4)
+      : [];
+    const cleanTags = Array.isArray(parsed.tags)
+      ? parsed.tags
+          .map((s) => String(s).replace(/^#/, '').trim())
+          .filter(Boolean)
+          .slice(0, 3)
+      : [];
+    return {
+      topicTitle: String(parsed.topicTitle || '').trim().slice(0, 24) || fallback.topicTitle,
+      aiSummary: String(parsed.aiSummary || '').trim() || fallback.aiSummary,
+      insights: cleanInsights.length > 0 ? cleanInsights : fallback.insights,
+      tags: cleanTags.length > 0 ? cleanTags : fallback.tags,
+    };
+  }
+
   if (!raw) return fallback;
 
-  const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
+  // Fallback resilient prefix parser (handles bold markdown & bullets)
+  const lines = raw.split('\n').map(cleanPrefixLine).filter(Boolean);
   let topicTitle = fallback.topicTitle;
   let aiSummary = fallback.aiSummary;
   const insights: string[] = [];
@@ -472,7 +800,7 @@ export async function distillPuzzleFromChat(
       tags = line
         .slice(3)
         .split(/[,，、]/)
-        .map((s) => s.trim())
+        .map((s) => s.replace(/^#/, '').trim())
         .filter(Boolean)
         .slice(0, 3);
     } else if (line.startsWith('摘要：') || line.startsWith('摘要:')) {
@@ -563,34 +891,52 @@ export async function distillUserPreferences(
   }
 
   const prompt = [
-    '请从用户今天的阅读摘录与提问方式中，提炼 1~2 条稳定的“个人阅读画像/偏好”（不要包含具体书内事实，只总结用户的思考偏好、关注方向或提问习惯）：',
-    '严格按以下格式输出（每行一条）：',
-    '偏好：<用户偏好的表达方式或阅读视角>',
-    '洞察：<用户长期关注的认知主题或思考习惯>',
+    '请从用户今天的阅读摘录与提问方式中，提炼 1~2 条稳定的“个人阅读画像/偏好”（不要包含具体书内事实，只总结用户的思考偏好、关注方向或提问习惯）。',
+    '只输出严格 JSON：{"items":[{"category":"preference","content":"..."},{"category":"insight","content":"..."}]}',
     '',
     `【今日标题】${headline}`,
     `【今日摘录】${highlights.slice(0, 3).join('；') || '无'}`,
     `【用户提问】${userTurns.slice(-4).join('\n') || '无'}`,
   ].join('\n');
 
+  let parsed: { items?: Array<{ category?: string; content?: string }> } | null = null;
   let raw: string | null = null;
   try {
-    raw = await requestChatCompletion(config, [
-      {
-        role: 'system',
-        content: '你是一位精准提炼用户阅读偏好的助手，输出必须简短客观。',
-      },
-      { role: 'user', content: prompt },
-    ]);
+    const res = await requestStructuredJsonWithRepair(
+      config,
+      '你是一位精准提炼用户阅读偏好的助手，只输出简短客观的合法 JSON。',
+      prompt,
+      '{"items":[{"category":"preference"|"insight","content":"string"}]}',
+      UserPreferencesSchema,
+    );
+    parsed = res.parsed;
+    raw = res.raw;
   } catch {
     return localFallback;
+  }
+
+  if (parsed && Array.isArray(parsed.items)) {
+    const valid = parsed.items
+      .filter(
+        (item): item is { category?: string; content?: string } =>
+          Boolean(item && typeof item === 'object'),
+      )
+      .map((item) => ({
+        category: (item.category === 'preference' ? 'preference' : 'insight') as
+          | 'preference'
+          | 'insight',
+        content: String(item.content || '').trim(),
+      }))
+      .filter((x) => x.content.length > 0)
+      .slice(0, 2);
+    if (valid.length > 0) return valid;
   }
 
   if (!raw) return localFallback;
 
   const items: DistilledMemoryItem[] = [];
   for (const rawLine of raw.split('\n')) {
-    const line = rawLine.trim();
+    const line = cleanPrefixLine(rawLine);
     if (line.startsWith('偏好：') || line.startsWith('偏好:')) {
       const content = line.slice(3).trim();
       if (content) items.push({ category: 'preference', content });
@@ -617,7 +963,12 @@ export async function requestEmbeddings(
     return null;
   }
 
-  const endpoint = `${config.baseUrl.replace(/\/$/, '')}/embeddings`;
+  let endpoint: string;
+  try {
+    endpoint = getValidatedEndpoint(config, '/embeddings');
+  } catch {
+    return null;
+  }
   const { signal, cleanup } = createCombinedSignal(undefined, timeoutMs);
 
   try {
@@ -689,36 +1040,41 @@ export async function generateChapterOutline(
   }
 
   const prompt = [
-    `请为《${bookTitle}》的章节「${chapterTitle}」提炼一份精炼的“目录章节大纲”，帮助读者快速把握本章脉络：`,
-    '严格按以下格式输出（不要多余客套或 Markdown 标题）：',
-    '概括：<用 1 句话概括本章核心主旨，25~50 字>',
-    '要点1：<本章关键论点/情节推进或核心概念，15~35 字>',
-    '要点2：<本章关键论点/情节推进或核心概念，15~35 字>',
-    '要点3：<本章关键论点/情节推进或核心概念，15~35 字>',
+    `请为《${bookTitle}》的章节「${chapterTitle}」提炼一份精炼的“目录章节大纲”，帮助读者快速把握本章脉络。`,
+    '只输出严格 JSON（不要 Markdown 代码块、不要多余客套）：',
+    '{"summary":"25~50字概括本章核心主旨","keyPoints":["要点1(15~35字)","要点2","要点3"]}',
     '',
     '【章节正文节选】',
     excerpt,
   ].join('\n');
 
-  const raw = await requestChatCompletion(
+  const { parsed, raw } = await requestStructuredJsonWithRepair(
     config,
-    [
-      {
-        role: 'system',
-        content: '你是一位擅长提炼书籍目录结构的阅读助手，输出必须简洁准确、忠于原文。',
-      },
-      { role: 'user', content: prompt },
-    ],
+    '你是一位擅长提炼书籍目录结构的阅读助手，严格忠于原文并仅输出合法 JSON。',
+    prompt,
+    '{"summary":"string","keyPoints":["string","string","string"]}',
+    ChapterOutlineSchema,
     35000,
     signal,
   );
+
+  if (parsed && (parsed.summary || (Array.isArray(parsed.keyPoints) && parsed.keyPoints.length > 0))) {
+    const pts = Array.isArray(parsed.keyPoints)
+      ? parsed.keyPoints.map((s) => String(s).trim()).filter(Boolean).slice(0, 4)
+      : [];
+    return {
+      summary: String(parsed.summary || '').trim() || fallback.summary,
+      keyPoints: pts.length > 0 ? pts : fallback.keyPoints,
+      isAi: true,
+    };
+  }
 
   if (!raw) return fallback;
 
   let summary = '';
   const keyPoints: string[] = [];
   for (const rawLine of raw.split('\n')) {
-    const line = rawLine.trim();
+    const line = cleanPrefixLine(rawLine);
     if (!line) continue;
     if (line.startsWith('概括：') || line.startsWith('概括:')) {
       summary = line.slice(3).trim();

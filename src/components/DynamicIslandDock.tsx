@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
 import {
   BookMarked,
   Grid2x2,
@@ -11,8 +10,11 @@ import {
   Sun,
   X,
 } from 'lucide-react';
+import { useVirtualKeyboardOpen } from '../hooks/useVirtualKeyboardOpen';
 import { playDominoClack } from '../services/sound';
 import { type TabKey, useAppStore } from '../store/useAppStore';
+import { preloadTab } from '../utils/tabPrefetch';
+import { MysticGlyphIcon } from './MysticGlyphs';
 
 interface DynamicIslandDockProps {
   todayWords: number;
@@ -50,12 +52,14 @@ export function DynamicIslandDock({
   const [swipeOffset, setSwipeOffset] = useState(0);
   const startXRef = useRef<number | null>(null);
   const swipedRef = useRef(false);
+  const keyboardOpen = useVirtualKeyboardOpen();
+  const effectiveHidden = hidden || keyboardOpen;
 
   useEffect(() => {
-    if (hidden && expanded) {
+    if (effectiveHidden && expanded) {
       setExpanded(false);
     }
-  }, [hidden, expanded]);
+  }, [effectiveHidden, expanded]);
 
   useEffect(() => {
     if (!expanded) return;
@@ -92,41 +96,33 @@ export function DynamicIslandDock({
   return (
     <>
       {/* Subtle click-away backdrop when island is expanded */}
-      <AnimatePresence>
-        {expanded && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            className="fixed inset-0 z-40 bg-black/12 backdrop-blur-[3px]"
-            onClick={() => setExpanded(false)}
-          />
-        )}
-      </AnimatePresence>
+      {expanded && (
+        <div
+          className="fixed inset-0 z-40 bg-black/14 modal-backdrop-in"
+          onClick={() => setExpanded(false)}
+        />
+      )}
 
       <div
-        className={`fixed bottom-4 sm:bottom-6 inset-x-0 z-50 flex justify-center px-4 pointer-events-none transition-all duration-300 ${
-          hidden ? 'translate-y-24 opacity-0' : 'translate-y-0 opacity-100'
+        className={`fixed bottom-4 sm:bottom-6 inset-x-0 z-50 flex justify-center px-4 pointer-events-none transition-[transform,opacity] duration-300 ${
+          effectiveHidden ? 'translate-y-24 opacity-0' : 'translate-y-0 opacity-100'
         }`}
         style={{ paddingBottom: 'var(--safe-bottom)' }}
       >
-        <AnimatePresence mode="wait">
         {!expanded ? (
           /* Collapsed Single Dynamic Island Capsule (supports horizontal swipe to switch spaces) */
-          <motion.button
+          <button
             key="island-collapsed"
             type="button"
-            initial={{ opacity: 0, scale: 0.9, y: 8 }}
-            animate={{ opacity: 1, scale: 1, y: 0, x: swipeOffset }}
-            exit={{ opacity: 0, scale: 0.92, y: 6 }}
-            transition={{ type: 'spring', stiffness: 520, damping: 32 }}
-            whileTap={{ scale: 0.95 }}
             onPointerDown={(e) => {
               if (e.button !== 0) return;
               startXRef.current = e.clientX;
               swipedRef.current = false;
-              (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+              try {
+                (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+              } catch {
+                // Ignore synthetic or ended pointers
+              }
             }}
             onPointerMove={(e) => {
               if (startXRef.current === null) return;
@@ -142,41 +138,57 @@ export function DynamicIslandDock({
             onPointerUp={() => {
               startXRef.current = null;
               setSwipeOffset(0);
-              if (!swipedRef.current) {
-                playDominoClack(0);
-                setExpanded(true);
-              }
             }}
             onPointerCancel={() => {
               startXRef.current = null;
               setSwipeOffset(0);
             }}
+            onClick={() => {
+              if (swipedRef.current) {
+                swipedRef.current = false;
+                return;
+              }
+              playDominoClack(0);
+              setExpanded(true);
+              preloadTab('domino');
+              preloadTab('cards');
+            }}
             aria-label="展开灵动岛导航（左右滑动切换展厅）"
-            className="pointer-events-auto group flex items-center gap-2.5 pl-3.5 pr-4 h-11 rounded-full border backdrop-blur-2xl select-none touch-none"
+            className="pointer-events-auto spring-enter group flex items-center gap-2.5 pl-3.5 pr-4 h-11 rounded-full border backdrop-blur-md select-none touch-none active:scale-95 transition-transform duration-150"
             style={{
-              backgroundColor: 'color-mix(in srgb, var(--surface) 84%, transparent)',
+              transform: swipeOffset ? `translate3d(${swipeOffset}px, 0, 0)` : undefined,
+              backgroundColor: 'color-mix(in srgb, var(--surface) 90%, transparent)',
               borderColor: 'var(--border-strong)',
               boxShadow:
-                '0 12px 32px -8px rgba(24, 24, 27, 0.16), 0 2px 6px rgba(24, 24, 27, 0.05), inset 0 1px 0 rgba(255,255,255,0.65)',
+                '0 14px 34px -10px rgba(46, 38, 30, 0.2), 0 2px 6px rgba(46, 38, 30, 0.06), inset 0 1px 0 rgba(255, 252, 245, 0.78)',
             }}
           >
-            {/* Contextual status pip (turns red if cloud version conflict needs attention) */}
+            {/* Contextual bold minimalist mystical glyph + status indicator */}
             <span
-              className="w-2 h-2 rounded-full shrink-0 transition-colors"
+              className="inline-flex items-center justify-center shrink-0 transition-colors"
               style={{
-                backgroundColor: cloudHasConflict
-                  ? '#e05252'
+                color: cloudHasConflict
+                  ? 'var(--semantic-danger)'
                   : goalPct >= 100
                     ? 'var(--tint-matcha)'
-                    : tab === 'bookshelf'
-                      ? 'var(--tint-matcha)'
-                      : tab === 'domino'
-                        ? 'var(--tint-sky)'
-                        : 'var(--tint-lilac)',
+                    : 'var(--text)',
               }}
-            />
+            >
+              <MysticGlyphIcon
+                kind={
+                  tab === 'bookshelf'
+                    ? 'portal'
+                    : tab === 'domino'
+                      ? 'monolith'
+                      : tab === 'cards' || tab === 'paper_ai'
+                        ? 'oracle'
+                        : 'eclipse'
+                }
+                size={15}
+              />
+            </span>
 
-            <span className="text-xs font-medium tracking-tight tabular-nums whitespace-nowrap">
+            <span className="text-xs font-medium tracking-[0.02em] tabular-nums whitespace-nowrap">
               {collapsedText}
             </span>
 
@@ -190,39 +202,37 @@ export function DynamicIslandDock({
                     width: tab === s.key ? 10 : 4,
                     height: 4,
                     backgroundColor:
-                      tab === s.key ? 'var(--text)' : 'var(--text-muted)',
+                      tab === s.key ? 'var(--accent)' : 'var(--text-muted)',
                   }}
                 />
               ))}
             </span>
-          </motion.button>
+          </button>
         ) : (
           /* Expanded Spring Squircle Island */
-          <motion.div
+          <div
             key="island-expanded"
-            initial={{ opacity: 0, scale: 0.88, y: 18 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.9, y: 12 }}
-            transition={{ type: 'spring', stiffness: 460, damping: 28, mass: 0.95 }}
-            className="pointer-events-auto w-full max-w-[360px] rounded-[28px] border backdrop-blur-2xl p-3.5 space-y-3"
+            className="pointer-events-auto modal-sheet-in w-full max-w-[360px] rounded-[28px] border backdrop-blur-md p-3.5 space-y-3"
             style={{
-              backgroundColor: 'color-mix(in srgb, var(--surface) 92%, transparent)',
+              backgroundColor: 'color-mix(in srgb, var(--surface) 95%, transparent)',
               borderColor: 'var(--border-strong)',
               boxShadow:
-                '0 22px 54px -14px rgba(24, 24, 27, 0.24), 0 4px 12px rgba(24, 24, 27, 0.06), inset 0 1px 0 rgba(255,255,255,0.75)',
+                '0 24px 54px -16px rgba(46, 38, 30, 0.28), 0 4px 12px rgba(46, 38, 30, 0.08), inset 0 1px 0 rgba(255, 252, 245, 0.82)',
             }}
           >
             {/* Header strip: DominoRead + Today's progress bar + close */}
             <div className="flex items-center justify-between gap-2 px-1">
               <div className="flex items-center gap-2 min-w-0">
                 <span
-                  className="w-2 h-2 rounded-full shrink-0"
+                  className="inline-flex items-center justify-center shrink-0"
                   style={{
-                    backgroundColor:
-                      goalPct >= 100 ? 'var(--tint-matcha)' : 'var(--tint-butter)',
+                    color:
+                      goalPct >= 100 ? 'var(--tint-matcha)' : 'var(--text)',
                   }}
-                />
-                <span className="text-xs font-semibold tracking-tight">
+                >
+                  <MysticGlyphIcon kind="monolith" size={16} />
+                </span>
+                <span className="font-editorial text-[13px] font-semibold tracking-[0.02em]">
                   DominoRead
                 </span>
                 <span
@@ -253,12 +263,15 @@ export function DynamicIslandDock({
                   <button
                     key={space.key}
                     type="button"
+                    onPointerEnter={() => preloadTab(space.key)}
+                    onFocus={() => preloadTab(space.key)}
+                    onTouchStart={() => preloadTab(space.key)}
                     onClick={() => {
                       playDominoClack(1);
                       setTab(space.key);
                       setExpanded(false);
                     }}
-                    className="py-2.5 px-2 rounded-[18px] flex flex-col items-center justify-center gap-1 text-xs transition-all active:scale-95"
+                    className="py-2.5 px-2 rounded-[18px] flex flex-col items-center justify-center gap-1 text-xs transition-transform active:scale-95"
                     style={{
                       backgroundColor: active ? 'var(--text)' : 'var(--surface-2)',
                       color: active ? 'var(--surface)' : 'var(--text)',
@@ -276,6 +289,9 @@ export function DynamicIslandDock({
             <div className="grid grid-cols-4 gap-1.5 pt-1 border-t" style={{ borderColor: 'var(--border)' }}>
               <button
                 type="button"
+                onPointerEnter={() => preloadTab('paper_ai')}
+                onFocus={() => preloadTab('paper_ai')}
+                onTouchStart={() => preloadTab('paper_ai')}
                 onClick={() => {
                   setTab('paper_ai');
                   setExpanded(false);
@@ -291,6 +307,9 @@ export function DynamicIslandDock({
 
               <button
                 type="button"
+                onPointerEnter={() => preloadTab('bookshelf')}
+                onFocus={() => preloadTab('bookshelf')}
+                onTouchStart={() => preloadTab('bookshelf')}
                 onClick={() => {
                   setTab('bookshelf');
                   setShelfCatalogOpen(true);
@@ -318,6 +337,9 @@ export function DynamicIslandDock({
 
               <button
                 type="button"
+                onPointerEnter={() => preloadTab('settings')}
+                onFocus={() => preloadTab('settings')}
+                onTouchStart={() => preloadTab('settings')}
                 onClick={() => {
                   setTab('settings');
                   setExpanded(false);
@@ -339,9 +361,8 @@ export function DynamicIslandDock({
                 <span>设置</span>
               </button>
             </div>
-          </motion.div>
+          </div>
         )}
-        </AnimatePresence>
       </div>
     </>
   );

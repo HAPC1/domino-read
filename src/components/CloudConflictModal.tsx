@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertTriangle, CloudDownload, CloudUpload, Laptop, Smartphone, X } from 'lucide-react';
+import { AlertTriangle, CloudDownload, CloudUpload, GitMerge, Laptop, Smartphone, X } from 'lucide-react';
 import {
   buildPreparedCloudSnapshot,
   cloud,
@@ -10,8 +10,11 @@ import {
   downloadAndApplyCloudSnapshot,
   formatCloudErrorMessage,
   formatCloudTimestamp,
+  hydrateCloudBooksAfterPull,
+  mergeCloudAndLocalAndUpload,
   syncPendingBookContents,
 } from '../services/cloudSync';
+import { broadcastTabEvent, withCloudSyncLock } from '../services/storageGuard';
 import { useAppStore } from '../store/useAppStore';
 
 interface CloudConflictModalProps {
@@ -34,22 +37,93 @@ export function CloudConflictModal({
   onResolved,
 }: CloudConflictModalProps) {
   const { showToast, markCloudSynced, resetCloudState } = useAppStore();
-  const [busyAction, setBusyAction] = useState<'pull' | 'push' | null>(null);
+  const [busyAction, setBusyAction] = useState<'pull' | 'push' | 'merge' | null>(null);
+  const [hydrateHint, setHydrateHint] = useState<string | null>(null);
 
   const localDevice = deviceName();
   const remoteSummary = conflict.remote.summary ?? {};
 
+  async function handleSmartMerge() {
+    if (busyAction) return;
+    setBusyAction('merge');
+    setHydrateHint(null);
+    try {
+      const lockRun = await withCloudSyncLock(async () => {
+        const res = await mergeCloudAndLocalAndUpload((label) => setHydrateHint(label));
+        if (!res) return null;
+        markCloudSynced({
+          cloud_rev: res.cloudRev,
+          device_name: localDevice,
+          updated_at: res.updatedAt,
+          summary: res.summary,
+        });
+        broadcastTabEvent('cloud_synced', {
+          cloudRev: res.cloudRev,
+          pulled: true,
+        });
+        return res;
+      });
+      if (lockRun.skipped) {
+        showToast('另一标签页正在同步中，请稍后再试');
+        setBusyAction(null);
+        setHydrateHint(null);
+        return;
+      }
+      if (!lockRun.result) {
+        showToast('云端暂无可合并的存档');
+        setBusyAction(null);
+        setHydrateHint(null);
+        return;
+      }
+      showToast(`已智能合并双端数据并同步至 rev ${lockRun.result.cloudRev}，正在刷新...`);
+      window.location.reload();
+    } catch (err) {
+      if (err instanceof CloudError && err.status === 401) {
+        cloud.logout();
+        resetCloudState();
+      }
+      showToast(formatCloudErrorMessage(err));
+      setBusyAction(null);
+      setHydrateHint(null);
+    }
+  }
+
   async function handleUseCloud() {
     if (busyAction) return;
     setBusyAction('pull');
+    setHydrateHint(null);
     try {
-      const snap = await downloadAndApplyCloudSnapshot();
+      const lockRun = await withCloudSyncLock(async () => {
+        const snap = await downloadAndApplyCloudSnapshot();
+        if (!snap) return null;
+        await hydrateCloudBooksAfterPull((done, total, title) => {
+          setHydrateHint(`正在拉取正文 (${done}/${total})《${title}》`);
+        });
+        markCloudSynced({
+          cloud_rev: snap.cloud_rev,
+          device_name: snap.device_name,
+          updated_at: snap.updated_at,
+          summary: snap.summary,
+        });
+        broadcastTabEvent('cloud_synced', {
+          cloudRev: snap.cloud_rev,
+          pulled: true,
+        });
+        return snap;
+      });
+      if (lockRun.skipped) {
+        showToast('另一标签页正在同步中，请稍后再试');
+        setBusyAction(null);
+        setHydrateHint(null);
+        return;
+      }
+      const snap = lockRun.result;
       if (!snap) {
         showToast('云端暂无可恢复的快照');
         setBusyAction(null);
+        setHydrateHint(null);
         return;
       }
-      markCloudSynced(conflict.remote);
       showToast(`已从云端 rev ${snap.cloud_rev} 恢复本地数据，正在刷新...`);
       window.location.reload();
     } catch (err) {
@@ -59,6 +133,7 @@ export function CloudConflictModal({
       }
       showToast(formatCloudErrorMessage(err));
       setBusyAction(null);
+      setHydrateHint(null);
     }
   }
 
@@ -66,30 +141,42 @@ export function CloudConflictModal({
     if (busyAction) return;
     setBusyAction('push');
     try {
-      await syncPendingBookContents();
-      const prepared = await buildPreparedCloudSnapshot();
-      if (prepared.overBudget) {
+      const lockRun = await withCloudSyncLock(async () => {
+        await syncPendingBookContents();
+        const prepared = await buildPreparedCloudSnapshot();
+        if (prepared.overBudget) {
+          return { overBudget: true as const, bytes: prepared.bytes };
+        }
+        const res = await cloud.upload({
+          payload: prepared.payload,
+          summary: prepared.summary,
+          expectedRev: 0,
+          force: true,
+        });
+        const latest = await cloud.status().catch(() => ({
+          cloud_rev: res.cloud_rev,
+          device_name: localDevice,
+          updated_at: res.updated_at,
+          summary: prepared.summary,
+        }));
+        markCloudSynced(latest);
+        broadcastTabEvent('cloud_synced', { cloudRev: res.cloud_rev });
+        return { overBudget: false as const, cloudRev: res.cloud_rev };
+      });
+      if (lockRun.skipped) {
+        showToast('另一标签页正在同步中，请稍后再试');
+        setBusyAction(null);
+        return;
+      }
+      if (lockRun.result?.overBudget) {
         showToast(
-          `存档仍有 ${(prepared.bytes / 1048576).toFixed(1)} MB，请精简后再覆盖云端`,
+          `存档仍有 ${(lockRun.result.bytes / 1048576).toFixed(1)} MB，请精简后再覆盖云端`,
         );
         setBusyAction(null);
         return;
       }
-      const res = await cloud.upload({
-        payload: prepared.payload,
-        summary: prepared.summary,
-        expectedRev: 0,
-        force: true,
-      });
-      const latest = await cloud.status().catch(() => ({
-        cloud_rev: res.cloud_rev,
-        device_name: localDevice,
-        updated_at: res.updated_at,
-        summary: prepared.summary,
-      }));
-      markCloudSynced(latest);
       await onResolved();
-      showToast(`已用本机覆盖云端 · rev ${res.cloud_rev}`);
+      showToast(`已用本机覆盖云端 · rev ${lockRun.result?.cloudRev ?? cloud.syncedRev}`);
     } catch (err) {
       if (err instanceof CloudError && err.status === 401) {
         cloud.logout();
@@ -224,20 +311,20 @@ export function CloudConflictModal({
           </div>
         </div>
 
-        <div className="flex flex-col sm:flex-row sm:items-center justify-end gap-2 pt-1">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-end gap-2 pt-1">
           <button
             type="button"
             disabled={busyAction !== null}
             onClick={onCancel}
-            className="btn-ghost px-4 py-2.5 rounded-xl text-xs font-medium order-3 sm:order-1"
+            className="btn-ghost px-3.5 py-2.5 rounded-xl text-xs font-medium order-4 sm:order-1"
           >
-            取消（暂不覆盖）
+            取消
           </button>
           <button
             type="button"
             disabled={busyAction !== null}
             onClick={() => void handleForceUploadLocal()}
-            className="btn-ghost px-4 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-2"
+            className="btn-ghost px-3.5 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-3 sm:order-2"
             style={{
               borderColor: 'var(--tint-coral)',
               color: 'var(--tint-coral-ink, #c94a4a)',
@@ -250,10 +337,23 @@ export function CloudConflictModal({
             type="button"
             disabled={busyAction !== null}
             onClick={() => void handleUseCloud()}
-            className="btn-primary px-4 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-1 sm:order-3"
+            className="btn-ghost px-3.5 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-2 sm:order-3"
           >
             <CloudDownload className="w-3.5 h-3.5" />
-            <span>{busyAction === 'pull' ? '正在恢复本地...' : '云端覆盖本地'}</span>
+            <span>
+              {busyAction === 'pull' ? hydrateHint || '正在恢复本地...' : '云端覆盖本地'}
+            </span>
+          </button>
+          <button
+            type="button"
+            disabled={busyAction !== null}
+            onClick={() => void handleSmartMerge()}
+            className="btn-primary px-4 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-1 sm:order-4"
+          >
+            <GitMerge className="w-3.5 h-3.5" />
+            <span>
+              {busyAction === 'merge' ? hydrateHint || '正在智能合并...' : '智能合并双方（推荐）'}
+            </span>
           </button>
         </div>
       </div>
