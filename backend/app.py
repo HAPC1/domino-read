@@ -26,8 +26,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
+from starlette.requests import ClientDisconnect
 
-VERSION = "v1.1.2"
+VERSION = "v1.1.3"
 
 DB_PATH = os.environ.get("DOMINO_DB", "/var/lib/domino/domino.db")
 MAGPIE_BASE = os.environ.get("MAGPIE_BASE_URL", "http://127.0.0.1:3425/v1").rstrip("/")
@@ -130,6 +131,18 @@ def _startup() -> None:
     init_db()
 
 
+class ClientClosedRequest(Exception):
+    """客户端在请求体传输途中断开：不回包（也回不了），只记一条日志。"""
+
+    def __init__(self, read_bytes: int = 0):
+        self.read_bytes = read_bytes
+
+
+@app.exception_handler(ClientClosedRequest)
+async def _client_closed(_: Request, exc: ClientClosedRequest):
+    return Response(status_code=499)
+
+
 @app.exception_handler(ApiError)
 async def _api_error_handler(_: Request, exc: ApiError):
     body = {"error": {"code": exc.code, "message": exc.message}}
@@ -189,15 +202,24 @@ async def _read_limited(request: Request, limit: int) -> bytes:
     total = 0
     overflow = False
     grace = limit + 4 * 1024 * 1024
-    async for chunk in request.stream():
-        total += len(chunk)
-        if not overflow:
-            if total > limit:
-                overflow = True
-            else:
-                buf.extend(chunk)
-        if overflow and total > grace:
-            break
+    try:
+        async for chunk in request.stream():
+            total += len(chunk)
+            if not overflow:
+                if total > limit:
+                    overflow = True
+                else:
+                    buf.extend(chunk)
+            if overflow and total > grace:
+                break
+    except ClientDisconnect:
+        # iOS/移动端在上传中途切后台、锁屏、换网时非常常见：fetch 被中断后
+        # Starlette 从 request.stream() 抛 ClientDisconnect。原样冒泡会被
+        # ServerErrorMiddleware 当未处理异常，uvicorn 打整段堆栈、连接直接断，
+        # 反代侧记成 502，客户端只看到「网络异常」而服务端日志全是噪音。
+        logging.warning("client disconnected during body read: path=%s read=%d bytes",
+                        request.url.path, total)
+        raise ClientClosedRequest(total)
     if overflow:
         logging.warning("413 body too large: read=%d limit=%d path=%s",
                         total, limit, request.url.path)
