@@ -1,13 +1,21 @@
 import type { TabKey } from '../store/useAppStore';
+import { importWithRecovery } from './chunkRecovery';
 
-export const loadBookshelfView = () => import('../features/reader/BookshelfView');
+// 所有路由分包都经过 importWithRecovery：弱网重试一次、发版后自动刷新一次。
+export const loadBookshelfView = () =>
+  importWithRecovery(() => import('../features/reader/BookshelfView'));
 export const loadBookshelf3DCarousel = () =>
-  import('../features/reader/Bookshelf3DCarousel');
-export const loadReaderView = () => import('../features/reader/ReaderView');
-export const loadPaperBookAIView = () => import('../features/paper/PaperBookAIView');
-export const loadDominoView = () => import('../features/domino/DominoView');
-export const loadCardsView = () => import('../features/cards/CardsView');
-export const loadSettingsView = () => import('../features/settings/SettingsView');
+  importWithRecovery(() => import('../features/reader/Bookshelf3DCarousel'));
+export const loadReaderView = () =>
+  importWithRecovery(() => import('../features/reader/ReaderView'));
+export const loadPaperBookAIView = () =>
+  importWithRecovery(() => import('../features/paper/PaperBookAIView'));
+export const loadDominoView = () =>
+  importWithRecovery(() => import('../features/domino/DominoView'));
+export const loadCardsView = () =>
+  importWithRecovery(() => import('../features/cards/CardsView'));
+export const loadSettingsView = () =>
+  importWithRecovery(() => import('../features/settings/SettingsView'));
 
 const prefetched = new Set<string>();
 

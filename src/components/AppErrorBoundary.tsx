@@ -1,6 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, Copy, Download, Home, RotateCcw } from 'lucide-react';
 import { buildDiagnosticReport, recordDiagnostic } from '../services/storageGuard';
+import { isChunkLoadError, reloadForNewBuild } from '../utils/chunkRecovery';
 
 interface AppErrorBoundaryProps {
   scope: string;
@@ -12,6 +13,8 @@ interface AppErrorBoundaryState {
   hasError: boolean;
   errorMessage: string;
   feedback: string | null;
+  /** 错误来自分包加载失败 = 本地跑的是过期构建，不是真正的渲染 bug */
+  staleBuild: boolean;
 }
 
 export class AppErrorBoundary extends Component<
@@ -22,12 +25,14 @@ export class AppErrorBoundary extends Component<
     hasError: false,
     errorMessage: '',
     feedback: null,
+    staleBuild: false,
   };
 
   static getDerivedStateFromError(error: Error): Partial<AppErrorBoundaryState> {
     return {
       hasError: true,
       errorMessage: error?.message || '页面渲染出现意外异常',
+      staleBuild: isChunkLoadError(error),
     };
   }
 
@@ -38,6 +43,9 @@ export class AppErrorBoundary extends Component<
       `boundary:${this.props.scope}`,
       `${error?.message || 'Unknown error'} ${stackSnippet}`,
     );
+    // 过期构建：自动刷新一次换新版本；已刷满上限时 reloadForNewBuild 会返回 false，
+    // 界面会给「立即刷新」按钮兜底。
+    if (isChunkLoadError(error)) reloadForNewBuild(error.message || 'chunk load failed');
   }
 
   private handleRetry = () => {
@@ -80,6 +88,38 @@ export class AppErrorBoundary extends Component<
   render(): ReactNode {
     if (!this.state.hasError) {
       return this.props.children;
+    }
+
+    // 过期构建：不吓用户，直接说明「本地是旧版本，正在更新」
+    if (this.state.staleBuild) {
+      return (
+        <div
+          className="w-full min-h-[70dvh] flex items-center justify-center p-6"
+          style={{
+            paddingTop: 'max(var(--safe-top), 24px)',
+            paddingBottom: 'max(var(--safe-bottom), 24px)',
+          }}
+        >
+          <div
+            className="panel w-full max-w-md rounded-[28px] p-6 space-y-4 text-center shadow-xl border"
+            style={{ borderColor: 'var(--border-strong)' }}
+          >
+            <h2 className="text-base font-semibold tracking-tight">正在更新到最新版本</h2>
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              「{this.props.scope}」的代码刚发过新版本，页面正在换到新构建。你的本地数据都在
+              IndexedDB 里，不受影响。
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="btn-primary px-4 py-2 rounded-full text-xs font-medium inline-flex items-center gap-1.5"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>立即刷新</span>
+            </button>
+          </div>
+        </div>
+      );
     }
 
     return (
