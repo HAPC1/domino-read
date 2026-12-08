@@ -183,7 +183,9 @@ export function CardsView() {
   const [canvasEditMode, setCanvasEditMode] = useState(false);
   const [filterBookId, setFilterBookId] = useState<string>('all');
   const [filterTag, setFilterTag] = useState<string>('all');
-  const [puzzleLayout, setPuzzleLayout] = useState<'canvas' | 'latest' | 'chapter' | 'topic'>('canvas');
+  const [puzzleLayout, setPuzzleLayout] = useState<'canvas' | 'latest' | 'chapter' | 'topic'>(() =>
+    typeof window !== 'undefined' && window.innerWidth < 768 ? 'latest' : 'canvas',
+  );
   const [activePopover, setActivePopover] = useState<'none' | 'add' | 'books' | 'tags' | 'search'>('none');
   const [assetPickerOpen, setAssetPickerOpen] = useState(false);
   const [assetPickerTab, setAssetPickerTab] = useState<AssetPickerTab>('books');

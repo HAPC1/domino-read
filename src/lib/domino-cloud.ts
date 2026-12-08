@@ -194,6 +194,22 @@ export function decodeText(bytes: Uint8Array): { text: string; encoding: string;
   }
 }
 
+/**
+ * Compresses UTF-8 text into a gzip Uint8Array using native CompressionStream('gzip')
+ * (Chrome 80+, Safari 16.4+, Firefox 113+, Node 18+). Returns null if unsupported.
+ */
+export async function tryGzipCompress(text: string): Promise<Uint8Array | null> {
+  if (typeof CompressionStream === "undefined") return null;
+  try {
+    const input = new TextEncoder().encode(text);
+    const stream = new Blob([input]).stream().pipeThrough(new CompressionStream("gzip"));
+    const buf = await new Response(stream).arrayBuffer();
+    return new Uint8Array(buf);
+  } catch {
+    return null;
+  }
+}
+
 export class DominoCloud {
   base: string;
   private token: string | null;
@@ -301,17 +317,48 @@ export class DominoCloud {
     expectedRev: number;
     force?: boolean;
   }): Promise<{ cloud_rev: number; updated_at: number }> {
-    const j = await this.call("/cloud/snapshot", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        device_name: deviceName(),
-        expected_cloud_rev: args.expectedRev,
-        force: !!args.force,
-        summary: args.summary,
-        payload: args.payload,
-      }),
+    const rawJson = JSON.stringify({
+      device_name: deviceName(),
+      expected_cloud_rev: args.expectedRev,
+      force: !!args.force,
+      summary: args.summary,
+      payload: args.payload,
     });
+
+    let j: { cloud_rev: number; updated_at: number };
+    const gz = rawJson.length > 8192 ? await tryGzipCompress(rawJson) : null;
+    if (gz && gz.byteLength < rawJson.length * 0.92) {
+      try {
+        j = await this.call("/cloud/snapshot", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Encoding": "gzip",
+          },
+          body: new Blob([gz.buffer as ArrayBuffer]),
+        });
+      } catch (err) {
+        // Automatic fallback if backend has not yet been restarted with gzip support
+        if (
+          err instanceof CloudError &&
+          (err.status === 415 || (err.status === 400 && (err.code === "BAD_JSON" || err.code === "BAD_GZIP")))
+        ) {
+          j = await this.call("/cloud/snapshot", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: rawJson,
+          });
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      j = await this.call("/cloud/snapshot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: rawJson,
+      });
+    }
     this.setSyncedRev(j.cloud_rev);
     return j;
   }
@@ -344,7 +391,31 @@ export class DominoCloud {
   async putContentIfNeeded(bookId: string, text: string): Promise<{ uploaded: boolean; sha256: string }> {
     const sha = await sha256Hex(text);
     if (await this.hasContent(bookId, sha)) return { uploaded: false, sha256: sha };
-    await this.call(`/books/${encodeURIComponent(bookId)}/content`, {
+    const url = `/books/${encodeURIComponent(bookId)}/content`;
+    const gz = text.length > 16384 ? await tryGzipCompress(text) : null;
+    if (gz && gz.byteLength < text.length * 0.92) {
+      try {
+        await this.call(url, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Content-Encoding": "gzip",
+          },
+          body: new Blob([gz.buffer as ArrayBuffer]),
+        });
+        return { uploaded: true, sha256: sha };
+      } catch (err) {
+        if (
+          !(
+            err instanceof CloudError &&
+            (err.status === 415 || (err.status === 400 && (err.code === "INVALID_ENCODING" || err.code === "BAD_GZIP")))
+          )
+        ) {
+          throw err;
+        }
+      }
+    }
+    await this.call(url, {
       method: "PUT",
       headers: { "Content-Type": "text/plain; charset=utf-8" },
       body: text,

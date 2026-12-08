@@ -165,6 +165,118 @@ async function buildEpubTocMap(
 }
 
 const BLOCK_SELECTOR = 'p, h1, h2, h3, h4, h5, li, blockquote, pre';
+const INLINE_IMG_MARKER_RE = /^\[\[IMG:([^\]|]+)(?:\|([^\]]*))?\]\]$/;
+const MAX_INLINE_IMAGES_PER_CHAPTER = 24;
+
+function inferImageMime(path: string): string {
+  const clean = path.split('#')[0].split('?')[0].toLowerCase();
+  const ext = clean.split('.').pop() ?? '';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  return '';
+}
+
+async function compressIllustrationDataUrl(
+  rawDataUrl: string,
+): Promise<string | undefined> {
+  const safe = sanitizeImageDataUrl(rawDataUrl);
+  if (!safe) return undefined;
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return safe.length <= 160_000 ? safe : undefined;
+  }
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image decode failed'));
+      el.src = safe;
+    });
+    const natW = img.naturalWidth || img.width || 0;
+    const natH = img.naturalHeight || img.height || 0;
+    // Skip tiny decorative bullets / 1px spacers
+    if (natW < 32 || natH < 32) return undefined;
+    if (safe.length <= 90_000 && natW <= 960 && natH <= 960) return safe;
+
+    const maxEdge = 960;
+    const scale = Math.min(1, maxEdge / Math.max(natW, natH));
+    const w = Math.max(1, Math.round(natW * scale));
+    const h = Math.max(1, Math.round(natH * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return undefined;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    const out = canvas.toDataURL('image/jpeg', 0.78);
+    return out.startsWith('data:image/jpeg') && out.length <= 220_000
+      ? out
+      : canvas.toDataURL('image/jpeg', 0.58);
+  } catch {
+    return undefined;
+  }
+}
+
+async function injectChapterInlineImages(
+  doc: Document,
+  zip: import('jszip'),
+  chapterPath: string,
+): Promise<Record<string, string>> {
+  const images: Record<string, string> = {};
+  const chapterDir = chapterPath.includes('/')
+    ? chapterPath.slice(0, chapterPath.lastIndexOf('/') + 1)
+    : '';
+  const candidates = Array.from(doc.querySelectorAll('img, image'));
+  let count = 0;
+
+  for (const el of candidates) {
+    if (count >= MAX_INLINE_IMAGES_PER_CHAPTER) break;
+    const rawSrc =
+      el.getAttribute('src') ||
+      el.getAttribute('href') ||
+      el.getAttribute('xlink:href') ||
+      '';
+    if (!rawSrc || rawSrc.startsWith('http://') || rawSrc.startsWith('https://')) continue;
+
+    let rawDataUrl: string | undefined;
+    if (rawSrc.startsWith('data:image/')) {
+      rawDataUrl = rawSrc;
+    } else {
+      const imgZipPath = resolveZipPath(chapterDir, rawSrc);
+      const mime = inferImageMime(imgZipPath);
+      if (!mime) continue;
+      const entry = getZipEntry(zip, imgZipPath);
+      if (!entry) continue;
+      const b64 = await entry.async('base64');
+      if (!b64) continue;
+      rawDataUrl = `data:${mime};base64,${b64}`;
+    }
+
+    const compressed = await compressIllustrationDataUrl(rawDataUrl);
+    if (!compressed) continue;
+
+    const imgId = `img_${count++}`;
+    images[imgId] = compressed;
+    const alt = (el.getAttribute('alt') || el.getAttribute('title') || '')
+      .replace(/[|\]]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+
+    const marker = doc.createElement('p');
+    marker.textContent = alt ? `[[IMG:${imgId}|${alt}]]` : `[[IMG:${imgId}]]`;
+
+    // Replace SVG wrapper or img element in-place so reading order is preserved
+    const targetToReplace =
+      el.tagName.toLowerCase() === 'image' ? el.closest('svg') || el : el;
+    targetToReplace.replaceWith(marker);
+  }
+
+  return images;
+}
 
 export function extractCleanParagraphs(doc: Document): string[] {
   doc
@@ -411,6 +523,7 @@ export async function parseBookFile(file: File): Promise<ParsedBookResult> {
       const rawHtml = await getZipEntry(zip, path)?.async('string');
       if (!rawHtml) continue;
       const doc = htmlParser.parseFromString(rawHtml, 'text/html');
+      const chapterImages = await injectChapterInlineImages(doc, zip, path);
       const paragraphs = extractCleanParagraphs(doc);
       if (paragraphs.length === 0) continue;
 
@@ -421,12 +534,17 @@ export async function parseBookFile(file: File): Promise<ParsedBookResult> {
         doc.querySelector('title')?.textContent?.replace(/\s+/g, ' ').trim() ||
         `章节 ${chapters.length + 1}`;
 
-      const charCount = paragraphs.reduce((acc, p) => acc + p.length, 0);
+      const charCount = paragraphs.reduce(
+        (acc, p) => (INLINE_IMG_MARKER_RE.test(p) ? acc : acc + p.length),
+        0,
+      );
+      const hasImages = Object.keys(chapterImages).length > 0;
       chapters.push({
         id: createId('ch'),
         title: heading,
         paragraphs,
         charCount,
+        ...(hasImages ? { images: chapterImages } : {}),
       });
     }
 

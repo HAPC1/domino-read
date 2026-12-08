@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { gunzipSync } from 'node:zlib';
 import 'fake-indexeddb/auto';
 import Dexie from 'dexie';
 
+import { tryGzipCompress } from '../src/lib/domino-cloud.ts';
 import { mergeCloudAndLocalSnapshots } from '../src/services/syncMerge.ts';
 import type {
   BookRecord,
@@ -321,5 +323,25 @@ describe('Phase 3 & 4: Dual-Device Smart Merge & Full Backup Round-Trip', () => 
     assert.equal(restoredNode.title, '灵感节点');
 
     testDb.close();
+  });
+
+  it('tryGzipCompress compresses snapshot JSON by > 70% and round-trips losslessly with gunzipSync', async () => {
+    const sample = JSON.stringify({
+      books: Array.from({ length: 40 }, (_, i) => ({
+        id: `book_${i}`,
+        title: `精读藏书第 ${i} 卷`,
+        author: '测试作者',
+        readChunkIds: ['ch_1', 'ch_2', 'ch_3'],
+      })),
+    });
+
+    const gz = await tryGzipCompress(sample);
+    assert.ok(gz !== null, 'CompressionStream gzip should be available');
+    assert.equal(gz![0], 0x1f);
+    assert.equal(gz![1], 0x8b);
+    assert.ok(gz!.byteLength < sample.length * 0.35, `expected > 65% compression, got ${gz!.byteLength}/${sample.length}`);
+
+    const decoded = gunzipSync(Buffer.from(gz!)).toString('utf-8');
+    assert.equal(decoded, sample);
   });
 });

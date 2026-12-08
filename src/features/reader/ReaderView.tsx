@@ -105,6 +105,7 @@ import {
   captureTextQuoteContext,
   findTextQuoteInParagraph,
 } from '../../utils/textAnchor';
+import { sanitizeImageDataUrl } from '../../utils/sanitize';
 import { tokenizeText } from '../../utils/tokenizer';
 import { VirtualScrollParagraphs } from './VirtualScrollParagraphs';
 
@@ -430,6 +431,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
   const [showBookSearch, setShowBookSearch] = useState(false);
   const [bookSearchQuery, setBookSearchQuery] = useState('');
   const [showEpilogue, setShowEpilogue] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
   const [annotateMode, setAnnotateMode] = useState(false);
 
   // Auto-Reading (Readest / WeRead style): timed page-turn & smooth rAF auto-scroll
@@ -913,6 +915,41 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
 
   const renderSingleParagraph = useCallback(
     (para: string, pIdx: number) => {
+      const imgMatch = /^\[\[IMG:([^\]|]+)(?:\|([^\]]*))?\]\]$/.exec(para.trim());
+      if (imgMatch) {
+        const imgId = imgMatch[1];
+        const alt = imgMatch[2]?.trim() || '';
+        const safeSrc = sanitizeImageDataUrl(currentChapter?.images?.[imgId]);
+        if (!safeSrc) return null;
+        return (
+          <figure
+            key={pIdx}
+            id={`para-${pIdx}`}
+            className="my-4 flex flex-col items-center gap-1.5 break-inside-avoid select-none"
+          >
+            <img
+              src={safeSrc}
+              alt={alt || '书内插图'}
+              loading="lazy"
+              onClick={(e) => {
+                e.stopPropagation();
+                setLightboxImage({ src: safeSrc, alt: alt || '书内插图' });
+              }}
+              className="max-w-full max-h-[44dvh] w-auto object-contain rounded-xl border cursor-zoom-in transition hover:opacity-95"
+              style={{ borderColor: 'var(--paper-border)' }}
+            />
+            {alt && (
+              <figcaption
+                className="text-[11px] text-center leading-snug max-w-[88%]"
+                style={{ color: 'var(--paper-muted)' }}
+              >
+                {alt}
+              </figcaption>
+            )}
+          </figure>
+        );
+      }
+
       const notedHighlights = chapterHighlights.filter((h) => Boolean(h.note));
       const paraNotes =
         notedHighlights.length > 0
@@ -961,6 +998,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
       chapterHighlights,
       chapterPuzzlesByPara,
       compiledChapterHighlights,
+      currentChapter?.images,
       handleInspectHighlight,
       pageMode,
       paragraphGap,
@@ -4915,6 +4953,26 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Inline Illustration Zoom Lightbox */}
+      {lightboxImage && (
+        <div
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex flex-col items-center justify-center p-4 gap-3"
+          onClick={() => setLightboxImage(null)}
+        >
+          <img
+            src={lightboxImage.src}
+            alt={lightboxImage.alt}
+            className="max-w-full max-h-[82dvh] object-contain rounded-2xl shadow-2xl"
+          />
+          {lightboxImage.alt && (
+            <p className="text-xs text-white/80 text-center max-w-md px-2">
+              {lightboxImage.alt}
+            </p>
+          )}
+          <span className="text-[11px] text-white/50 font-mono">轻触任意处关闭</span>
         </div>
       )}
 
