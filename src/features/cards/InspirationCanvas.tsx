@@ -760,28 +760,76 @@ export const InspirationCanvas = forwardRef<
     midWorld: { x: number; y: number };
   } | null>(null);
 
-  const handleViewportWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
-    // Allow scrolling inside AI chat bubble lists or sized card bodies ONLY when they actually overflow
-    const targetEl = e.target as HTMLElement | null;
-    const scrollEl = targetEl?.closest('.overflow-y-auto') as HTMLElement | null;
-    if (scrollEl && scrollEl.scrollHeight > scrollEl.clientHeight + 2) return;
-    e.preventDefault();
+  // Memoize committed stroke SVG paths so panning/zooming/dragging never recomputes smooth paths
+  const strokeGeometryMap = useMemo(() => {
+    const map = new Map<string, { pathD: string; arrowD: string }>();
+    for (const stroke of strokes) {
+      const pathD = buildSmoothStrokePath(stroke.points);
+      const arrowD =
+        stroke.tool === 'arrow'
+          ? computeArrowHeadPath(stroke.points, Math.max(12, stroke.width * 3.5))
+          : '';
+      map.set(stroke.id, { pathD, arrowD });
+    }
+    return map;
+  }, [strokes]);
 
-    const rect = viewportRef.current?.getBoundingClientRect();
-    const mx = e.clientX - (rect?.left ?? 0);
-    const my = e.clientY - (rect?.top ?? 0);
+  const handleSelectCanvasNode = useCallback((id: string) => {
+    setSelectedNodeId(id);
+    setSelectedEdgeId(null);
+    setSelectedStrokeId(null);
+  }, []);
 
-    setCam((prev) => {
-      const factor = Math.exp(-e.deltaY * 0.0014);
-      const nextZoom = Math.min(2.0, Math.max(0.35, prev.zoom * factor));
-      const wx = (mx - prev.panX) / prev.zoom;
-      const wy = (my - prev.panY) / prev.zoom;
-      return {
-        zoom: nextZoom,
-        panX: mx - wx * nextZoom,
-        panY: my - wy * nextZoom,
-      };
-    });
+  const handleThinkingHoverChange = useCallback((id: string | null) => {
+    setHoveredNodeId(id);
+  }, []);
+
+  const safeCapturePointer = useCallback(
+    (el: Element | null | undefined, pointerId: number) => {
+      try {
+        el?.setPointerCapture(pointerId);
+      } catch {
+        // Ignore synthetic, cancelled, or ended pointer events
+      }
+    },
+    [],
+  );
+
+  // Attach native non-passive wheel listener so e.preventDefault() reliably blocks browser page zoom/scroll
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const handleNativeWheel = (e: WheelEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const scrollEl = targetEl?.closest('.overflow-y-auto') as HTMLElement | null;
+      if (scrollEl && scrollEl.scrollHeight > scrollEl.clientHeight + 2 && !e.ctrlKey) return;
+      e.preventDefault();
+
+      // Normalize Firefox line-mode (deltaMode=1) & page-mode (deltaMode=2) wheel units
+      const scaleUnit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+      const normalizedDeltaY = e.deltaY * scaleUnit;
+      const zoomSpeed = e.ctrlKey ? 0.0065 : 0.0014;
+
+      const rect = el.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+
+      setCam((prev) => {
+        const factor = Math.exp(-normalizedDeltaY * zoomSpeed);
+        const nextZoom = Math.min(2.0, Math.max(0.35, prev.zoom * factor));
+        const wx = (mx - prev.panX) / prev.zoom;
+        const wy = (my - prev.panY) / prev.zoom;
+        return {
+          zoom: nextZoom,
+          panX: mx - wx * nextZoom,
+          panY: my - wy * nextZoom,
+        };
+      });
+    };
+    el.addEventListener('wheel', handleNativeWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', handleNativeWheel);
+    };
   }, []);
 
   const handleCanvasPointerDown = useCallback(
@@ -809,7 +857,7 @@ export const InspirationCanvas = forwardRef<
 
       // Annotation lens: draw ink or scrub eraser directly over world coordinates (only in editMode)
       if (lens === 'annotate' && editMode) {
-        e.currentTarget.setPointerCapture(e.pointerId);
+        safeCapturePointer(e.currentTarget, e.pointerId);
         const pt = clientToWorld(e.clientX, e.clientY);
         setSmartLinkCandidate(null);
         if (inkMode === 'eraser') {
@@ -849,7 +897,7 @@ export const InspirationCanvas = forwardRef<
       setSelectedEdgeId(null);
       setSelectedStrokeId(null);
       setLinkingWire(null);
-      e.currentTarget.setPointerCapture(e.pointerId);
+      safeCapturePointer(e.currentTarget, e.pointerId);
       interactionRef.current = {
         kind: 'pan',
         startClientX: e.clientX,
@@ -891,7 +939,7 @@ export const InspirationCanvas = forwardRef<
 
       // In browse mode or on locked cards: tap keeps selected & opens secondary bar, while dragging pans canvas!
       if (!editMode || node.locked) {
-        viewportRef.current?.setPointerCapture(e.pointerId);
+        safeCapturePointer(viewportRef.current, e.pointerId);
         interactionRef.current = {
           kind: 'pan_or_tap',
           startClientX: e.clientX,
@@ -903,7 +951,7 @@ export const InspirationCanvas = forwardRef<
         return;
       }
 
-      viewportRef.current?.setPointerCapture(e.pointerId);
+      safeCapturePointer(viewportRef.current, e.pointerId);
 
       // If dragging a Section Frame, collect unlocked non-frame nodes inside its rectangle to move harmoniously!
       const carriedChildren: Array<{ id: string; origX: number; origY: number }> = [];
@@ -952,7 +1000,7 @@ export const InspirationCanvas = forwardRef<
         return;
       }
       e.stopPropagation();
-      viewportRef.current?.setPointerCapture(e.pointerId);
+      safeCapturePointer(viewportRef.current, e.pointerId);
       const scale = node.scale ?? 1;
       const unscaled = estimateNodeSize({ ...node, scale: 1 });
       interactionRef.current = {
@@ -974,7 +1022,7 @@ export const InspirationCanvas = forwardRef<
     (e: React.PointerEvent<HTMLElement>, node: CanvasNodeRecord) => {
       if (!editMode || node.locked) return;
       e.stopPropagation();
-      viewportRef.current?.setPointerCapture(e.pointerId);
+      safeCapturePointer(viewportRef.current, e.pointerId);
       const rect = viewportRef.current?.getBoundingClientRect();
       const sz = estimateNodeSize(node);
       const { panX, panY, zoom } = camRef.current;
@@ -999,7 +1047,7 @@ export const InspirationCanvas = forwardRef<
   const handleStartPortLink = useCallback(
     (e: React.PointerEvent<HTMLElement>, node: CanvasNodeRecord, side: PortSide) => {
       e.stopPropagation();
-      viewportRef.current?.setPointerCapture(e.pointerId);
+      safeCapturePointer(viewportRef.current, e.pointerId);
       const sz = estimateNodeSize(node);
       const startWorld =
         side === 'top'
@@ -1639,7 +1687,6 @@ export const InspirationCanvas = forwardRef<
   return (
     <div
       ref={viewportRef}
-      onWheel={handleViewportWheel}
       onPointerDown={handleCanvasPointerDown}
       onPointerMove={handleViewportPointerMove}
       onPointerUp={handleViewportPointerUp}
@@ -1681,19 +1728,28 @@ export const InspirationCanvas = forwardRef<
             : darkMode
               ? '#141417'
               : '#f6f5f0',
-        backgroundImage: darkMode
-          ? `radial-gradient(circle, rgba(255,255,255,${lens === 'thinking' ? 0.1 : 0.085}) 1px, transparent 1px)`
-          : `radial-gradient(circle, rgba(24,24,27,${lens === 'thinking' ? 0.13 : 0.1}) 1px, transparent 1px)`,
-        backgroundSize: `${dotStep}px ${dotStep}px`,
-        backgroundPosition: `${cam.panX % dotStep}px ${cam.panY % dotStep}px`,
         transition: 'background-color 0.3s ease',
       }}
     >
-      {/* Subtle Mode & Lens Status Indicator (Quiet Chrome: auto-dims while manipulating) */}
+      {/* GPU-composited infinite dot grid (translate3d instead of full-viewport backgroundPosition repaint) */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -inset-16 z-0"
+        style={{
+          backgroundImage: darkMode
+            ? `radial-gradient(circle, rgba(255,255,255,${lens === 'thinking' ? 0.1 : 0.085}) 1px, transparent 1px)`
+            : `radial-gradient(circle, rgba(24,24,27,${lens === 'thinking' ? 0.13 : 0.1}) 1px, transparent 1px)`,
+          backgroundSize: `${dotStep}px ${dotStep}px`,
+          transform: `translate3d(${cam.panX % dotStep}px, ${cam.panY % dotStep}px, 0)`,
+          willChange: 'transform',
+        }}
+      />
+
+      {/* Subtle Mode & Lens Status Indicator (Quiet Chrome: hidden while manipulating so backdrop-blur stops compositing) */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
         className={`fixed left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full border backdrop-blur-md text-[11px] font-medium flex items-center gap-2 shadow-sm pointer-events-none whitespace-nowrap transition-opacity duration-150 ${
-          isManipulating || Boolean(activeDraftStroke) ? 'opacity-15' : 'opacity-100'
+          isManipulating || Boolean(activeDraftStroke) ? 'opacity-0 invisible' : 'opacity-100'
         }`}
         style={{
           top: 'max(var(--safe-top), 14px)',
@@ -1753,11 +1809,7 @@ export const InspirationCanvas = forwardRef<
               onSetInlineEditing={(editing) =>
                 setInlineEditingNodeId(editing ? node.id : null)
               }
-              onSelect={(id) => {
-                setSelectedNodeId(id);
-                setSelectedEdgeId(null);
-                setSelectedStrokeId(null);
-              }}
+              onSelect={handleSelectCanvasNode}
               onStartDrag={handleStartNodeDrag}
               onStartResize={handleStartNodeResize}
               onStartRotate={handleStartNodeRotate}
@@ -1970,11 +2022,7 @@ export const InspirationCanvas = forwardRef<
                 onSetInlineEditing={(editing) =>
                   setInlineEditingNodeId(editing ? node.id : null)
                 }
-                onSelect={(id) => {
-                  setSelectedNodeId(id);
-                  setSelectedEdgeId(null);
-                  setSelectedStrokeId(null);
-                }}
+                onSelect={handleSelectCanvasNode}
                 onStartDrag={handleStartNodeDrag}
                 onStartResize={handleStartNodeResize}
                 onStartRotate={handleStartNodeRotate}
@@ -1985,7 +2033,7 @@ export const InspirationCanvas = forwardRef<
                 onOpenPuzzleDetail={onOpenPuzzleDetail}
                 onOpenBook={onOpenBook}
                 onContinueChat={onContinueChat}
-                onHoverChange={(id) => setHoveredNodeId(id)}
+                onHoverChange={lens === 'thinking' ? handleThinkingHoverChange : undefined}
               />
             );
           })}
@@ -2003,21 +2051,17 @@ export const InspirationCanvas = forwardRef<
                 liveStrokeDelta && liveStrokeDelta.id === stroke.id
                   ? liveStrokeDelta
                   : null;
-              const pts = delta
-                ? stroke.points.map((p) => ({
-                    ...p,
-                    x: p.x + delta.dx,
-                    y: p.y + delta.dy,
-                  }))
-                : stroke.points;
-              const pathD = buildSmoothStrokePath(pts);
-              const arrowD =
-                stroke.tool === 'arrow' ? computeArrowHeadPath(pts, Math.max(12, stroke.width * 3.5)) : '';
+              const geom = strokeGeometryMap.get(stroke.id);
+              const pathD = geom?.pathD ?? buildSmoothStrokePath(stroke.points);
+              const arrowD = geom?.arrowD ?? '';
               const isSelected = selectedStrokeId === stroke.id;
               const opacity = stroke.tool === 'highlighter' ? 0.34 : 0.92;
 
               return (
-                <g key={stroke.id}>
+                <g
+                  key={stroke.id}
+                  transform={delta ? `translate(${delta.dx}, ${delta.dy})` : undefined}
+                >
                   {/* Clickable / draggable stroke hit area in Collage Edit mode */}
                   {lens === 'collage' && editMode && (
                     <path
@@ -2032,7 +2076,7 @@ export const InspirationCanvas = forwardRef<
                         setSelectedStrokeId(stroke.id);
                         setSelectedNodeId(null);
                         setSelectedEdgeId(null);
-                        viewportRef.current?.setPointerCapture(e.pointerId);
+                        safeCapturePointer(viewportRef.current, e.pointerId);
                         interactionRef.current = {
                           kind: 'drag_stroke',
                           strokeId: stroke.id,
@@ -2971,15 +3015,16 @@ export const InspirationCanvas = forwardRef<
         </div>
       )}
 
-      {/* E. Minimal Hardware Undo/Redo + Zoom & Recenter Pill (Quiet Chrome + 28px+ touch ergonomics) */}
+      {/* E. Minimal Hardware Undo/Redo + Zoom & Recenter Pill (top-right on narrow mobile so bottom console & dock stay 100% clear; bottom-right on tablet/desktop) */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className={`fixed right-3 sm:right-4 z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-full border backdrop-blur-md text-[10.5px] font-mono tabular-nums bottom-[86px] sm:bottom-[20px] transition-opacity duration-150 ${
+        className={`fixed right-3 sm:right-4 z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-full border backdrop-blur-md text-[10.5px] font-mono tabular-nums top-[54px] sm:top-auto sm:bottom-[20px] transition-opacity duration-150 ${
           keyboardOpen || isManipulating || Boolean(activeDraftStroke)
             ? 'opacity-0 pointer-events-none'
             : 'opacity-100'
         }`}
         style={{
+          marginTop: 'var(--safe-top)',
           marginBottom: 'var(--safe-bottom)',
           backgroundColor: 'color-mix(in srgb, var(--surface) 90%, transparent)',
           borderColor: 'var(--border-strong)',

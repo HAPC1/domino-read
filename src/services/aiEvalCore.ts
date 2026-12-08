@@ -485,7 +485,14 @@ export function formatEvalReportMarkdown(run: EvalRunRecord): string {
     if (c.notes.length > 0) {
       lines.push(`- 评语：${c.notes.join('；')}`);
     }
-    lines.push('', '```text', c.error ? `[ERROR] ${c.error}` : c.output.slice(0, 600), '```', '');
+    const safeError = c.error
+      ? c.error
+          .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+          .replace(/\b(?:sk|rk|pk)-[A-Za-z0-9_-]{6,}/g, 'sk-[REDACTED]')
+          .replace(/\bAIza[0-9A-Za-z_-]{12,}/g, 'AIza[REDACTED]')
+          .replace(/([?&](?:api_?key|key|token|secret)=)[^&\s"'<>]+/gi, '$1[REDACTED]')
+      : '';
+    lines.push('', '```text', safeError ? `[ERROR] ${safeError}` : c.output.slice(0, 600), '```', '');
   }
   return lines.join('\n');
 }

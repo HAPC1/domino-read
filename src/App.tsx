@@ -1,18 +1,15 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
 import { ArrowRight, CheckCircle2, Cloud } from 'lucide-react';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
-import { CloudLoginModal } from './components/CloudLoginModal';
 import { DynamicIslandDock } from './components/DynamicIslandDock';
 import { MysticGlyphIcon } from './components/MysticGlyphs';
-import { ensureSeedData, getOrCreateTodaySnapshot } from './db/repository';
 import {
-  buildPreparedCloudSnapshot,
-  cloud,
-  CloudError,
-  deviceName,
-  syncPendingBookContents,
-} from './services/cloudSync';
+  ensureSeedData,
+  getOrCreateTodaySnapshot,
+  isAlreadySeededFast,
+} from './db/boot';
+import { db, subscribeLocalMutations } from './db/schema';
+import { cloud, CloudError, deviceName } from './lib/domino-cloud';
 import { playDominoClack } from './services/sound';
 import {
   broadcastTabEvent,
@@ -24,24 +21,39 @@ import {
   withCloudSyncLock,
 } from './services/storageGuard';
 import { CLOUD_LAST_SYNC_KEY, useAppStore } from './store/useAppStore';
+import {
+  loadBookshelf3DCarousel,
+  loadBookshelfView,
+  loadCardsView,
+  loadDominoView,
+  loadPaperBookAIView,
+  loadReaderView,
+  loadSettingsView,
+  preloadTab,
+} from './utils/tabPrefetch';
 
+const CloudLoginModal = lazy(() =>
+  import('./components/CloudLoginModal').then((m) => ({
+    default: m.CloudLoginModal,
+  })),
+);
 const BookshelfView = lazy(() =>
-  import('./features/reader/BookshelfView').then((m) => ({ default: m.BookshelfView })),
+  loadBookshelfView().then((m) => ({ default: m.BookshelfView })),
 );
 const ReaderView = lazy(() =>
-  import('./features/reader/ReaderView').then((m) => ({ default: m.ReaderView })),
+  loadReaderView().then((m) => ({ default: m.ReaderView })),
 );
 const PaperBookAIView = lazy(() =>
-  import('./features/paper/PaperBookAIView').then((m) => ({ default: m.PaperBookAIView })),
+  loadPaperBookAIView().then((m) => ({ default: m.PaperBookAIView })),
 );
 const DominoView = lazy(() =>
-  import('./features/domino/DominoView').then((m) => ({ default: m.DominoView })),
+  loadDominoView().then((m) => ({ default: m.DominoView })),
 );
 const CardsView = lazy(() =>
-  import('./features/cards/CardsView').then((m) => ({ default: m.CardsView })),
+  loadCardsView().then((m) => ({ default: m.CardsView })),
 );
 const SettingsView = lazy(() =>
-  import('./features/settings/SettingsView').then((m) => ({ default: m.SettingsView })),
+  loadSettingsView().then((m) => ({ default: m.SettingsView })),
 );
 
 export default function App() {
@@ -58,7 +70,11 @@ export default function App() {
   } = useAppStore();
   const isImmersive = tab === 'reader' && immersiveReader;
   const isFullViewportSpace =
-    tab === 'bookshelf' || tab === 'reader' || tab === 'domino' || tab === 'cards';
+    tab === 'bookshelf' ||
+    tab === 'reader' ||
+    tab === 'paper_ai' ||
+    tab === 'domino' ||
+    tab === 'cards';
   const [todayWords, setTodayWords] = useState(0);
   const [ready, setReady] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
@@ -92,6 +108,28 @@ export default function App() {
           return;
         }
 
+        // Only upload in background when local mutations actually marked state dirty;
+        // prevents freshly opened/re-seeded devices from overwriting newer cloud snapshots.
+        if (!useAppStore.getState().cloudPending) {
+          return;
+        }
+
+        // Extra safety guard against silent cloud wipe after browser IndexedDB eviction
+        if (cloud.syncedRev > 0) {
+          const [bookCount, puzzleCount, planCount] = await Promise.all([
+            db.books.count(),
+            db.puzzles.count(),
+            db.readingPlans.count(),
+          ]);
+          if (bookCount === 0 && puzzleCount === 0 && planCount === 0) {
+            useAppStore.getState().setCloudHasConflict(true);
+            return;
+          }
+        }
+
+        const { syncPendingBookContents, buildPreparedCloudSnapshot } = await import(
+          './services/cloudSync'
+        );
         await syncPendingBookContents();
         const prepared = await buildPreparedCloudSnapshot();
         if (prepared.overBudget) return;
@@ -129,6 +167,18 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const unsubscribeMutations = subscribeLocalMutations(() => {
+      if (cloud.loggedIn) {
+        useAppStore.getState().setCloudPending(true);
+      }
+      broadcastTabEvent('data_changed');
+    });
+    return () => {
+      unsubscribeMutations();
+    };
+  }, []);
+
+  useEffect(() => {
     if (ready && cloud.loggedIn) {
       void runForegroundCloudSync(true);
     }
@@ -138,6 +188,18 @@ export default function App() {
       }
     };
     const unsubscribeTabs = subscribeTabEvents((ev) => {
+      if (ev.pulled) {
+        // Another tab performed a full cloud restore or replace-mode backup import;
+        // reload so stale React state in this tab can never overwrite fresh IndexedDB data.
+        window.location.reload();
+        return;
+      }
+      if (ev.type === 'data_changed') {
+        void getOrCreateTodaySnapshot()
+          .then((snap) => setTodayWords(snap.readingWords))
+          .catch(() => undefined);
+        return;
+      }
       if (ev.type === 'cloud_synced' && cloud.loggedIn) {
         void cloud
           .status()
@@ -159,7 +221,13 @@ export default function App() {
 
   const refreshTodayWords = useCallback(async () => {
     const snap = await getOrCreateTodaySnapshot();
-    setTodayWords(snap.readingWords);
+    setTodayWords((prev) => (prev === snap.readingWords ? prev : snap.readingWords));
+  }, []);
+
+  const triggerThreePreload = useCallback(() => {
+    void Promise.all([loadBookshelfView(), loadBookshelf3DCarousel()])
+      .then(() => setThreePreloaded(true))
+      .catch(() => setThreePreloaded(true));
   }, []);
 
   useEffect(() => {
@@ -173,8 +241,13 @@ export default function App() {
   useEffect(() => {
     void (async () => {
       try {
-        await ensureSeedData();
-        await refreshTodayWords();
+        // Returning users run seed verification & today snapshot read in parallel
+        if (isAlreadySeededFast()) {
+          await Promise.all([ensureSeedData(), refreshTodayWords()]);
+        } else {
+          await ensureSeedData();
+          await refreshTodayWords();
+        }
         // Request persistent storage & check browser quota safely in background
         void ensurePersistentStorage();
         void getStorageQuotaInfo().then((quota) => {
@@ -202,14 +275,27 @@ export default function App() {
       }
     })();
 
-    // Silently preload BookshelfView + Three.js 3D Gallery chunk during the entry screen
-    void Promise.all([
-      import('./features/reader/BookshelfView'),
-      import('./features/reader/Bookshelf3DCarousel'),
-    ])
-      .then(() => setThreePreloaded(true))
-      .catch(() => setThreePreloaded(true));
-  }, [refreshTodayWords]);
+    // Defer 535 kB Three.js chunk preload until browser is idle (or user hovers the 3D Bookshelf card)
+    const idleApi = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    let idleId: number | null = null;
+    let timerId: number | null = null;
+    if (typeof idleApi.requestIdleCallback === 'function') {
+      idleId = idleApi.requestIdleCallback(() => triggerThreePreload(), { timeout: 1400 });
+    } else {
+      timerId = window.setTimeout(() => triggerThreePreload(), 650);
+    }
+    return () => {
+      if (idleId !== null && typeof idleApi.cancelIdleCallback === 'function') {
+        idleApi.cancelIdleCallback(idleId);
+      }
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [refreshTodayWords, triggerThreePreload]);
 
   const goal = aiConfig.dailyGoal || 1500;
 
@@ -232,23 +318,18 @@ export default function App() {
         {/* Quiet Naoshima Nordic Natural Window Sunlight */}
         <div className="gallery-window-light" aria-hidden="true" />
 
-        {/* Pale Nordic Skylight Ambient Wash */}
+        {/* Pale Nordic Skylight Ambient Wash (pure radial gradient, zero GPU blur-3xl) */}
         <div
-          className="pointer-events-none absolute top-[10%] left-1/2 -translate-x-1/2 w-[700px] h-[360px] rounded-full blur-3xl ambient-aura z-0"
+          className="pointer-events-none absolute top-[10%] left-1/2 -translate-x-1/2 w-[700px] h-[360px] rounded-full z-0 opacity-85"
           style={{
             background:
-              'radial-gradient(circle, rgba(255, 253, 248, 0.78) 0%, var(--tint-matcha-soft) 48%, transparent 78%)',
+              'radial-gradient(circle, rgba(255, 253, 248, 0.72) 0%, var(--tint-matcha-soft) 45%, transparent 74%)',
           }}
         />
 
         <div className="relative z-10 w-full max-w-[650px] space-y-9 sm:space-y-10 text-center">
           {/* Bold Minimalist Monolith Totem & Aesop Nordic Wordmark */}
-          <motion.div
-            initial={{ y: -12, opacity: 0 }}
-            animate={{ y: 0, opacity: 1 }}
-            transition={{ type: 'spring', stiffness: 320, damping: 28 }}
-            className="space-y-4"
-          >
+          <div className="space-y-4 view-stage-enter">
             {/* Sculptural Heavy Minimalist Monolith Brand Sigil */}
             <div className="inline-flex flex-col items-center gap-3">
               <div
@@ -290,18 +371,16 @@ export default function App() {
                 </span>
               </div>
             </div>
-          </motion.div>
+          </div>
 
           {/* Dual Gateway Cards: Pale Nordic Stone Trays × Bold Mystical Symbols */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-5 text-left">
-            <motion.div
-              initial={{ y: 20, opacity: 0, scale: 0.97 }}
-              animate={{ y: 0, opacity: 1, scale: 1 }}
-              transition={{ type: 'spring', stiffness: 340, damping: 28, delay: 0.08 }}
-              className="bezel-tray rounded-[30px]"
-            >
+            <div className="bezel-tray rounded-[30px] spring-enter">
               <button
                 type="button"
+                onPointerEnter={triggerThreePreload}
+                onFocus={triggerThreePreload}
+                onTouchStart={triggerThreePreload}
                 onPointerMove={handleGatewaySpotlight}
                 onClick={() => {
                   playDominoClack(2);
@@ -381,16 +460,17 @@ export default function App() {
                   </p>
                 </div>
               </button>
-            </motion.div>
+            </div>
 
-            <motion.div
-              initial={{ y: 20, opacity: 0, scale: 0.97 }}
-              animate={{ y: 0, opacity: 1, scale: 1 }}
-              transition={{ type: 'spring', stiffness: 340, damping: 28, delay: 0.15 }}
-              className="bezel-tray rounded-[30px]"
+            <div
+              className="bezel-tray rounded-[30px] spring-enter"
+              style={{ animationDelay: '70ms' }}
             >
               <button
                 type="button"
+                onPointerEnter={() => preloadTab('paper_ai')}
+                onFocus={() => preloadTab('paper_ai')}
+                onTouchStart={() => preloadTab('paper_ai')}
                 onPointerMove={handleGatewaySpotlight}
                 onClick={() => {
                   playDominoClack(4);
@@ -458,15 +538,13 @@ export default function App() {
                   </p>
                 </div>
               </button>
-            </motion.div>
+            </div>
           </div>
 
           {/* Direct Cloud Sync Entry & Quiet Mystic Symbol Cadence */}
-          <motion.div
-            initial={{ y: 12, opacity: 0 }}
-            animate={{ y: 0, opacity: 1 }}
-            transition={{ type: 'spring', stiffness: 340, damping: 28, delay: 0.22 }}
-            className="flex flex-col items-center justify-center gap-4 pt-1"
+          <div
+            className="flex flex-col items-center justify-center gap-4 pt-1 spring-enter"
+            style={{ animationDelay: '130ms' }}
           >
             <button
               type="button"
@@ -508,17 +586,21 @@ export default function App() {
               <MysticGlyphIcon kind="cairn" size={14} />
               <MysticGlyphIcon kind="solstice" size={14} />
             </div>
-          </motion.div>
+          </div>
         </div>
 
-        <CloudLoginModal
-          open={showCloudModal}
-          onClose={() => setShowCloudModal(false)}
-          onGoToSettings={() => {
-            setTab('settings');
-            setShowGateway(false);
-          }}
-        />
+        {showCloudModal && (
+          <Suspense fallback={null}>
+            <CloudLoginModal
+              open={showCloudModal}
+              onClose={() => setShowCloudModal(false)}
+              onGoToSettings={() => {
+                setTab('settings');
+                setShowGateway(false);
+              }}
+            />
+          </Suspense>
+        )}
 
         {toastMessage && (
           <div
@@ -585,7 +667,19 @@ export default function App() {
             }
             onGoHome={tab !== 'bookshelf' ? () => setTab('bookshelf') : undefined}
           >
-            <Suspense fallback={null}>
+            <Suspense
+              fallback={
+                <div className="w-full h-[65dvh] flex items-center justify-center">
+                  <div className="inline-flex items-center gap-2.5 px-4 py-2 rounded-full panel-subtle text-xs font-medium opacity-75">
+                    <span
+                      className="w-2 h-2 rounded-full animate-pulse"
+                      style={{ backgroundColor: 'var(--accent)' }}
+                    />
+                    <span>展厅加载中…</span>
+                  </div>
+                </div>
+              }
+            >
               <div
                 key={tab}
                 className={

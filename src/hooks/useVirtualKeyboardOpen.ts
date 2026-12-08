@@ -26,8 +26,9 @@ export function useVirtualKeyboardOpen(): boolean {
     const evaluate = () => {
       const focusedEditable = isEditableElement(document.activeElement);
       if (vv) {
+        const isPinchZoomed = Math.abs((vv.scale || 1) - 1) >= 0.05;
         const heightDelta = window.innerHeight - vv.height;
-        if (heightDelta > 135) {
+        if (!isPinchZoomed && heightDelta > 135) {
           setOpen(true);
           return;
         }

@@ -1,4 +1,4 @@
-import { Component, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
+import { Component, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Pencil,
@@ -8,17 +8,19 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { deleteBookAndCleanup } from '../../db/repository';
 import { db } from '../../db/schema';
 import {
   attachBookTextIfWithinLimit,
+  buildBookTextAndManifest,
   cloud,
   decodeText,
-  extractBookPlainText,
+  hydrateCloudBooksAfterPull,
 } from '../../services/cloudSync';
 import { useAppStore } from '../../store/useAppStore';
 import type { BookRecord } from '../../types/domino';
 import { createId, formatDateTime, formatRelativeTime } from '../../utils/date';
-import { parseBookFile } from '../../utils/epub';
+import { preloadTab } from '../../utils/tabPrefetch';
 
 const PRESET_CATEGORIES = [
   '文学小说',
@@ -132,6 +134,7 @@ export function BookshelfView() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const hydratingRef = useRef(false);
 
   const loadBooks = useCallback(async () => {
     const list = await db.books.orderBy('updatedAt').reverse().toArray();
@@ -142,9 +145,39 @@ export function BookshelfView() {
     setBooks(active);
   }, []);
 
+  // Preload ReaderView chunk while browsing the 3D gallery so opening any book is instant
+  useEffect(() => {
+    const timer = window.setTimeout(() => preloadTab('reader'), 350);
+    return () => window.clearTimeout(timer);
+  }, []);
+
   useEffect(() => {
     void loadBooks();
   }, [loadBooks]);
+
+  // Quietly hydrate any cloud-pulled books whose chapters haven't been fetched yet
+  useEffect(() => {
+    if (!cloud.loggedIn || hydratingRef.current) return;
+    const hasPendingCloudBooks = books.some(
+      (b) => (!b.chapters || b.chapters.length === 0) && Boolean(b.contentKey),
+    );
+    if (!hasPendingCloudBooks) return;
+
+    hydratingRef.current = true;
+    let cancelled = false;
+    void hydrateCloudBooksAfterPull()
+      .then((res) => {
+        if (!cancelled && res.hydrated > 0) {
+          void loadBooks();
+        }
+      })
+      .finally(() => {
+        hydratingRef.current = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [books, loadBooks]);
 
   async function handleImportBook(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -152,7 +185,6 @@ export function BookshelfView() {
     try {
       const lowerName = file.name.toLowerCase();
       let transcodedFrom: string | null = null;
-      let decodedPlainForTxt: string | null = null;
 
       if (lowerName.endsWith('.txt')) {
         const bytes = new Uint8Array(await file.arrayBuffer());
@@ -161,14 +193,18 @@ export function BookshelfView() {
           ((bytes[0] === 0xff && bytes[1] === 0xfe) ||
             (bytes[0] === 0xfe && bytes[1] === 0xff));
         if (!isUtf16) {
-          const decoded = decodeText(bytes);
-          decodedPlainForTxt = decoded.text;
-          if (decoded.transcoded) {
-            transcodedFrom = decoded.encoding;
+          try {
+            const decoded = decodeText(bytes);
+            if (decoded.transcoded) {
+              transcodedFrom = decoded.encoding;
+            }
+          } catch {
+            // Fall back to parseBookFile's permissive decoder for non-UTF-8/GB18030 text files
           }
         }
       }
 
+      const { parseBookFile } = await import('../../utils/epub');
       const parsed = await parseBookFile(file);
       const now = Date.now();
       const record: BookRecord = {
@@ -187,9 +223,13 @@ export function BookshelfView() {
         deletedAt: null,
       };
 
+      const { text: plainText, manifest } = buildBookTextAndManifest(record);
+      if (manifest.length > 0) {
+        record.cloudChapterManifest = manifest;
+      }
+
       let tooLargeForCloud = false;
       if (cloud.loggedIn) {
-        const plainText = decodedPlainForTxt ?? extractBookPlainText(record);
         try {
           const attachRes = await attachBookTextIfWithinLimit(record, plainText);
           tooLargeForCloud = attachRes.tooLarge;
@@ -232,10 +272,7 @@ export function BookshelfView() {
       setConfirmDeleteId(book.id);
       return;
     }
-    await db.transaction('rw', db.books, db.bookChunks, async () => {
-      await db.books.delete(book.id);
-      await db.bookChunks.where('bookId').equals(book.id).delete();
-    });
+    await deleteBookAndCleanup(book.id);
     if (activeBookId === book.id) {
       setActiveBookId(null);
     }

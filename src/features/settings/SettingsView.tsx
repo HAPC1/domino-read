@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
@@ -23,8 +23,6 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { AIEvalLabModal } from '../../components/AIEvalLabModal';
-import { CloudConflictModal } from '../../components/CloudConflictModal';
 import {
   CURATED_READING_SKILLS,
   READING_SKILL_CATEGORIES,
@@ -33,7 +31,31 @@ import {
 import { clearAllLocalData, ensureSeedData, seedPublicDomainBooks } from '../../db/repository';
 import { db } from '../../db/schema';
 import { testAIConnectionWithMetrics } from '../../services/ai';
-import { loadEvalHistory, type EvalRunRecord } from '../../services/aiEval';
+import type { EvalRunRecord } from '../../services/aiEvalCore';
+
+const AIEvalLabModal = lazy(() =>
+  import('../../components/AIEvalLabModal').then((m) => ({
+    default: m.AIEvalLabModal,
+  })),
+);
+const CloudConflictModal = lazy(() =>
+  import('../../components/CloudConflictModal').then((m) => ({
+    default: m.CloudConflictModal,
+  })),
+);
+
+function readLatestEvalRecord(): EvalRunRecord | null {
+  try {
+    const raw = localStorage.getItem('domino_read_eval_history_v1');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0
+      ? (parsed[0] as EvalRunRecord)
+      : null;
+  } catch {
+    return null;
+  }
+}
 import {
   AI_PROVIDER_PRESETS,
   COMPANION_PERSONAS,
@@ -53,12 +75,14 @@ import {
 import {
   broadcastTabEvent,
   buildDiagnosticReport,
+  clearDiagnostics,
   ensurePersistentStorage,
   formatBytesCompact,
   getStorageQuotaInfo,
   withCloudSyncLock,
   type StorageQuotaInfo,
 } from '../../services/storageGuard';
+import { parseSafeJson, validateAIBaseUrl } from '../../utils/sanitize';
 import { DEFAULT_READING_SKILLS, useAppStore } from '../../store/useAppStore';
 import type {
   AICompanionPersona,
@@ -73,6 +97,7 @@ import {
   getDaysSinceLastBackup,
   importLocalBackup,
 } from '../../utils/backup';
+import { copyTextSafely } from '../../utils/clipboard';
 import { createId, formatDateKey } from '../../utils/date';
 import {
   buildReadingNotesMarkdown,
@@ -143,7 +168,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   const [evalModalOpen, setEvalModalOpen] = useState(false);
   const [evalAutoMode, setEvalAutoMode] = useState<'quick' | 'full' | null>(null);
   const [latestEval, setLatestEval] = useState<EvalRunRecord | null>(
-    () => loadEvalHistory()[0] ?? null,
+    () => readLatestEvalRecord(),
   );
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
 
@@ -230,7 +255,17 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
 
   function handleSaveAI(e: React.FormEvent) {
     e.preventDefault();
-    setAIConfig(buildDraftAIConfig());
+    const draft = buildDraftAIConfig();
+    if (draft.baseUrl) {
+      const check = validateAIBaseUrl(draft.baseUrl, window.location.origin);
+      if (!check.valid) {
+        showToast(check.reason || '模型接口地址无效');
+        return;
+      }
+      draft.baseUrl = check.normalized!;
+      setBaseUrl(check.normalized!);
+    }
+    setAIConfig(draft);
     showToast('AI 伴读与路由配置已保存');
   }
 
@@ -320,16 +355,16 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     setCloudBusy(true);
     try {
       await cloud.login(cloudUser, cloudInvite);
-      const meta = await cloud.status();
       setCloudLoggedIn(true);
-      setCloudMeta(meta);
       setCloudInvite('');
-      if (meta.cloud_rev !== cloud.syncedRev) {
-        setCloudHasConflict(true);
-      } else {
-        setCloudHasConflict(false);
+      try {
+        const meta = await cloud.status();
+        setCloudMeta(meta);
+        setCloudHasConflict(meta.cloud_rev !== cloud.syncedRev);
+        showToast(`登录成功 · 云端 rev ${meta.cloud_rev}`);
+      } catch {
+        showToast('登录成功，云端状态将在恢复网络后自动刷新');
       }
-      showToast(`登录成功 · 云端 rev ${meta.cloud_rev}`);
     } catch (err) {
       if (err instanceof CloudError && err.status === 401) {
         showToast(err.message || '用户名或邀请码无效');
@@ -372,30 +407,30 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     setCloudBusy(true);
     let localSummary = await computeLocalCloudSummary();
     try {
-      const remote = await cloud.status();
-      setCloudMeta(remote);
-
-      if (remote.cloud_rev !== cloud.syncedRev) {
-        setCloudHasConflict(true);
-        setConflictState({ local: localSummary, remote });
-        return;
-      }
-
-      const contentRes = await syncPendingBookContents();
-      if (contentRes.skippedTooLarge > 0) {
-        showToast(`有 ${contentRes.skippedTooLarge} 本书超过 15MB，将仅同步元数据`);
-      }
-
-      const prepared = await buildPreparedCloudSnapshot();
-      localSummary = prepared.summary;
-      if (prepared.overBudget) {
-        showToast(
-          `存档仍有 ${(prepared.bytes / 1048576).toFixed(1)} MB（上限 8MB），请先精简数据`,
-        );
-        return;
-      }
-
       const lockRun = await withCloudSyncLock(async () => {
+        const remote = await cloud.status();
+        setCloudMeta(remote);
+
+        if (remote.cloud_rev !== cloud.syncedRev) {
+          setCloudHasConflict(true);
+          setConflictState({ local: localSummary, remote });
+          return { status: 'conflict' as const };
+        }
+
+        const contentRes = await syncPendingBookContents();
+        if (contentRes.skippedTooLarge > 0) {
+          showToast(`有 ${contentRes.skippedTooLarge} 本书超过 15MB，将仅同步元数据`);
+        }
+
+        const prepared = await buildPreparedCloudSnapshot();
+        localSummary = prepared.summary;
+        if (prepared.overBudget) {
+          showToast(
+            `存档仍有 ${(prepared.bytes / 1048576).toFixed(1)} MB（上限 8MB），请先精简数据`,
+          );
+          return { status: 'over_budget' as const };
+        }
+
         const res = await cloud.upload({
           payload: prepared.payload,
           summary: prepared.summary,
@@ -409,14 +444,16 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
         }));
         markCloudSynced(latest);
         broadcastTabEvent('cloud_synced', { cloudRev: res.cloud_rev });
-        return res;
+        return { status: 'uploaded' as const, cloudRev: res.cloud_rev };
       });
       if (lockRun.skipped) {
         showToast('另一标签页正在同步中，请稍后再试');
         return;
       }
-      await refreshStats();
-      showToast(`已上传 · rev ${lockRun.result?.cloud_rev ?? cloud.syncedRev}`);
+      if (lockRun.result?.status === 'uploaded') {
+        await refreshStats();
+        showToast(`已上传 · rev ${lockRun.result.cloudRev}`);
+      }
     } catch (err) {
       if (err instanceof CloudError && err.code === 'CONFLICT_REV' && err.cloud) {
         setCloudMeta(err.cloud);
@@ -452,7 +489,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       }
       if ('serviceWorker' in navigator) {
         const regs = await navigator.serviceWorker.getRegistrations();
-        await Promise.all(regs.map((r) => r.update().catch(() => undefined)));
+        await Promise.all(regs.map((r) => r.unregister().catch(() => false)));
       }
     } finally {
       window.location.reload();
@@ -482,11 +519,15 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const payload = JSON.parse(await file.text()) as BackupPayload;
+      const payload = parseSafeJson<BackupPayload>(await file.text());
       const res = await importLocalBackup(payload, importMode);
       if (res.readingSkills?.length) {
         setReadingSkills(res.readingSkills);
       }
+      if (cloud.loggedIn) {
+        setCloudPending(true);
+      }
+      broadcastTabEvent('data_changed', { pulled: importMode === 'replace' });
       await onDataChanged();
       await refreshStats();
       showToast(
@@ -507,7 +548,11 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       return;
     }
     await clearAllLocalData();
+    cloud.logout();
+    resetCloudState();
+    clearDiagnostics();
     resetLocalPreferences();
+    setConflictState(null);
     setBaseUrl('https://api.openai.com/v1');
     setApiKey('');
     setModel('gpt-4o-mini');
@@ -1169,7 +1214,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
           <div className="space-y-3">
             <div
               className="panel-subtle rounded-xl px-3.5 py-2.5 text-xs leading-relaxed flex items-start gap-2"
-              style={{ color: 'var(--text-main)' }}
+              style={{ color: 'var(--text)' }}
             >
               {cloudHasConflict ? (
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: '#c94a4a' }} />
@@ -1300,7 +1345,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                   className="px-2.5 py-1 rounded-full text-[11px] font-medium shrink-0 border transition"
                   style={{
                     backgroundColor: active ? 'var(--accent)' : 'var(--surface-2)',
-                    color: active ? 'var(--accent-fg)' : 'var(--text-muted)',
+                    color: active ? 'var(--accent-ink)' : 'var(--text-muted)',
                     borderColor: active ? 'var(--accent)' : 'var(--border)',
                   }}
                 >
@@ -1354,7 +1399,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                       className="px-2.5 py-1 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 transition"
                       style={{
                         backgroundColor: enabled ? 'var(--accent)' : 'var(--surface-2)',
-                        color: enabled ? 'var(--accent-fg)' : 'var(--text-main)',
+                        color: enabled ? 'var(--accent-ink)' : 'var(--text)',
                       }}
                     >
                       {enabled ? (
@@ -1448,7 +1493,8 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                 db.dailyThoughtSnapshots.toArray(),
               ])
                 .then(([books, puzzles, snapshots]) => {
-                  const md = buildReadingNotesMarkdown({ books, puzzles, snapshots });
+                  const activeBooks = books.filter((b) => !b.deletedAt);
+                  const md = buildReadingNotesMarkdown({ books: activeBooks, puzzles, snapshots });
                   downloadMarkdownFile(`domino-read-notes-${formatDateKey()}.md`, md);
                   showToast('已导出 Markdown 精读笔记（兼容 Obsidian / Notion）');
                 })
@@ -1513,8 +1559,14 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
               type="button"
               onClick={() => {
                 void buildDiagnosticReport()
-                  .then((report) => navigator.clipboard.writeText(report))
-                  .then(() => showToast('已复制脱敏诊断报告到剪贴板'))
+                  .then((report) => copyTextSafely(report))
+                  .then((ok) =>
+                    showToast(
+                      ok
+                        ? '已复制脱敏诊断报告到剪贴板'
+                        : '当前浏览器禁止写入剪贴板，请在 HTTPS 或本地地址重试',
+                    ),
+                  )
                   .catch(() => showToast('复制诊断报告失败，请检查剪贴板权限'));
               }}
               className="btn-ghost px-3 py-1.5 rounded-xl text-xs inline-flex items-center gap-1"
@@ -1543,28 +1595,34 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       </div>
 
       {conflictState && (
-        <CloudConflictModal
-          conflict={conflictState}
-          onCancel={() => setConflictState(null)}
-          onResolved={async () => {
-            setConflictState(null);
-            await onDataChanged();
-            await refreshStats();
-          }}
-        />
+        <Suspense fallback={null}>
+          <CloudConflictModal
+            conflict={conflictState}
+            onCancel={() => setConflictState(null)}
+            onResolved={async () => {
+              setConflictState(null);
+              await onDataChanged();
+              await refreshStats();
+            }}
+          />
+        </Suspense>
       )}
 
-      <AIEvalLabModal
-        open={evalModalOpen}
-        config={buildDraftAIConfig()}
-        autoRunMode={evalAutoMode}
-        onClose={() => {
-          setEvalModalOpen(false);
-          setEvalAutoMode(null);
-        }}
-        onToast={showToast}
-        onRunSaved={(run) => setLatestEval(run)}
-      />
+      {evalModalOpen && (
+        <Suspense fallback={null}>
+          <AIEvalLabModal
+            open={evalModalOpen}
+            config={buildDraftAIConfig()}
+            autoRunMode={evalAutoMode}
+            onClose={() => {
+              setEvalModalOpen(false);
+              setEvalAutoMode(null);
+            }}
+            onToast={showToast}
+            onRunSaved={(run) => setLatestEval(run)}
+          />
+        </Suspense>
+      )}
     </section>
   );
 }

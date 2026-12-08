@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react';
-import { useRef } from 'react';
+import { memo, useRef } from 'react';
 import type { DominoTile } from '../../types/domino';
 import { getPuzzleSliceStyle } from '../../utils/puzzle';
 
@@ -31,7 +31,7 @@ const PIP_COLORS = [
   'var(--tint-coral)',
 ];
 
-export function DominoCard({
+export const DominoCard = memo(function DominoCard({
   tile,
   rows,
   cols,
@@ -343,4 +343,4 @@ export function DominoCard({
       </div>
     </button>
   );
-}
+});

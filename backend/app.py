@@ -461,6 +461,8 @@ async def cloud_snapshot_upload(request: Request):
                 raise ApiError(400, "MISSING_EXPECTED_REV",
                                "必须携带 expected_cloud_rev（首次上传传 0）")
         else:
+            if isinstance(expected, bool):
+                raise ApiError(400, "BAD_REQUEST", "expected_cloud_rev 必须是整数")
             try:
                 expected = int(expected)
             except (TypeError, ValueError):
@@ -650,6 +652,8 @@ async def ai_chat(request: Request):
     stream = bool(body.get("stream"))
 
     max_tokens = body.get("max_tokens")
+    if isinstance(max_tokens, bool):
+        raise ApiError(400, "BAD_REQUEST", "max_tokens 必须是整数")
     try:
         max_tokens = int(max_tokens) if max_tokens is not None else 2048
     except (TypeError, ValueError):

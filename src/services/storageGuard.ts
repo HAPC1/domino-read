@@ -25,6 +25,7 @@ export interface TabSyncEvent {
   tabId: string;
   at: number;
   cloudRev?: number;
+  pulled?: boolean;
 }
 
 const DIAG_KEY = 'domino_read_diag_log_v1';
@@ -34,11 +35,21 @@ const CHANNEL_NAME = 'domino-read-sync-channel-v1';
 const TAB_ID = `tab_${Math.random().toString(36).slice(2, 10)}`;
 
 function sanitizeMessage(raw: string): string {
-  // Never persist secrets, bearer tokens, or API keys in local diagnostics
-  return raw
+  // Never persist secrets, bearer tokens, Google API keys, or query-string secrets in local diagnostics
+  return String(raw)
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
-    .replace(/sk-[A-Za-z0-9_-]{8,}/g, 'sk-[REDACTED]')
+    .replace(/\b(?:sk|rk|pk)-[A-Za-z0-9_-]{6,}/g, 'sk-[REDACTED]')
+    .replace(/\bAIza[0-9A-Za-z_-]{12,}/g, 'AIza[REDACTED]')
+    .replace(/([?&](?:api_?key|key|token|access_token|secret)=)[^&\s"'<>]+/gi, '$1[REDACTED]')
     .slice(0, 320);
+}
+
+export function clearDiagnostics(): void {
+  try {
+    localStorage.removeItem(DIAG_KEY);
+  } catch {
+    // ignore
+  }
 }
 
 export function recordDiagnostic(
@@ -203,6 +214,7 @@ export async function withCloudSyncLock<T>(
     return { skipped: false, result };
   }
 
+  let lockAcquired = false;
   try {
     return await locks.request(
       'domino-read-cloud-sync-lock',
@@ -211,11 +223,17 @@ export async function withCloudSyncLock<T>(
         if (!lock) {
           return { skipped: true };
         }
+        lockAcquired = true;
         const result = await task();
         return { skipped: false, result };
       },
     );
-  } catch {
+  } catch (err) {
+    // Only fall back to unlocked execution if the Web Locks API itself threw;
+    // NEVER re-execute task() when task() threw (e.g. 409/401/413/network error).
+    if (lockAcquired) {
+      throw err;
+    }
     const result = await task();
     return { skipped: false, result };
   }
@@ -223,7 +241,7 @@ export async function withCloudSyncLock<T>(
 
 export function broadcastTabEvent(
   type: TabSyncEventType,
-  extra?: { cloudRev?: number },
+  extra?: { cloudRev?: number; pulled?: boolean },
 ): void {
   if (typeof BroadcastChannel === 'undefined') return;
   try {

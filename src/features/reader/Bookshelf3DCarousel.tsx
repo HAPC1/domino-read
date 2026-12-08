@@ -991,6 +991,7 @@ export default function Bookshelf3DCarousel({
         antialias: !isTouchOrCompact,
         alpha: true,
         powerPreference: 'default',
+        preserveDrawingBuffer: true,
       });
     } catch {
       setUseCssFallback(true);
@@ -1127,23 +1128,29 @@ export default function Bookshelf3DCarousel({
           isTouchOrCompact,
           maxAnisotropy,
         );
-        const proceduralCover = createProceduralCoverTextures(
-          book,
-          palette,
-          idx,
-          isTouchOrCompact,
-          maxAnisotropy,
-        );
-        let frontTex: THREE.Texture = proceduralCover.map;
-        const frontRoughTex: THREE.Texture = proceduralCover.roughnessMap;
+        // Skip expensive 512x740 procedural cover + roughness canvas baking when coverDataUrl is present
+        let frontTex: THREE.Texture | null = null;
+        let frontRoughTex: THREE.Texture | null = null;
+        if (!book.coverDataUrl) {
+          const proceduralCover = createProceduralCoverTextures(
+            book,
+            palette,
+            idx,
+            isTouchOrCompact,
+            maxAnisotropy,
+          );
+          frontTex = proceduralCover.map;
+          frontRoughTex = proceduralCover.roughnessMap;
+        }
 
         const frontMat = new THREE.MeshStandardMaterial({
+          color: book.coverDataUrl ? new THREE.Color(palette.cover) : 0xffffff,
           map: frontTex,
           roughnessMap: frontRoughTex,
           bumpMap: linenBumpCoverTex,
-          bumpScale: 0.018,
-          roughness: 0.96,
-          metalness: 0.14,
+          bumpScale: book.coverDataUrl ? 0.009 : 0.018,
+          roughness: book.coverDataUrl ? 0.72 : 0.96,
+          metalness: book.coverDataUrl ? 0.04 : 0.14,
         });
 
         const spineMat = new THREE.MeshStandardMaterial({
@@ -1169,8 +1176,11 @@ export default function Bookshelf3DCarousel({
             }
             loaded.colorSpace = THREE.SRGBColorSpace;
             loaded.anisotropy = maxAnisotropy;
-            frontTex.dispose();
+            frontTex?.dispose();
+            frontRoughTex?.dispose();
+            frontRoughTex = null;
             frontTex = loaded;
+            frontMat.color.setHex(0xffffff);
             frontMat.map = loaded;
             frontMat.roughnessMap = null;
             frontMat.roughness = 0.72;
@@ -1244,13 +1254,13 @@ export default function Bookshelf3DCarousel({
         disposables.push(
           geo,
           spineTex,
-          frontTex,
-          frontRoughTex,
           frontMat,
           spineMat,
           backMat,
           pageMat,
         );
+        if (frontTex) disposables.push(frontTex);
+        if (frontRoughTex) disposables.push(frontRoughTex);
       });
     } catch {
       for (const item of disposables) item.dispose();
@@ -1434,8 +1444,10 @@ export default function Bookshelf3DCarousel({
 
     let wheelLock = 0;
     const onWheel = (e: WheelEvent) => {
-      const delta =
-        Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      const unitScale = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+      const dx = e.deltaX * unitScale;
+      const dy = e.deltaY * unitScale;
+      const delta = Math.abs(dx) > Math.abs(dy) ? dx : dy;
       if (Math.abs(delta) < 12) return;
       e.preventDefault();
       const now = performance.now();
@@ -1453,14 +1465,20 @@ export default function Bookshelf3DCarousel({
     dom.addEventListener('wheel', onWheel, { passive: false });
 
     const syncViewport = () => {
-      const w = container.clientWidth || window.innerWidth;
-      const h = container.clientHeight || window.innerHeight;
+      if (isDisposed) return;
+      const w = Math.round(container.clientWidth || window.innerWidth);
+      const h = Math.round(container.clientHeight || window.innerHeight);
       if (w <= 0 || h <= 0) return;
+      const dynamicMaxDpr = w < 1024 ? 1.5 : 2;
       camera.aspect = w / h;
       updateCameraDistance(w, h);
       camera.updateProjectionMatrix();
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, dynamicMaxDpr));
       renderer.setSize(w, h, false);
+      renderer.domElement.style.width = '100%';
+      renderer.domElement.style.height = '100%';
+      // Render immediately so resizing never leaves a cleared blank WebGL buffer
+      renderer.render(scene, camera);
       wakeLoop();
     };
 
@@ -1470,6 +1488,10 @@ export default function Bookshelf3DCarousel({
       resumeTimers.push(window.setTimeout(syncViewport, 120));
       resumeTimers.push(window.setTimeout(syncViewport, 360));
     };
+
+    // Sync again after initial mount / view-stage-enter transition settles
+    resumeTimers.push(window.setTimeout(syncViewport, 60));
+    resumeTimers.push(window.setTimeout(syncViewport, 240));
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
@@ -1512,21 +1534,27 @@ export default function Bookshelf3DCarousel({
   const activeBook = books[focusedIndex];
   const prevBook = focusedIndex > 0 ? books[focusedIndex - 1] : null;
   const nextBook = focusedIndex < books.length - 1 ? books[focusedIndex + 1] : null;
-  const pct = activeBook
-    ? Math.min(
-        100,
-        Math.round(
-          (activeBook.readChunkIds.length / Math.max(1, activeBook.chapters.length)) * 100,
-        ),
-      )
-    : 0;
+  const isCloudTextPending = Boolean(
+    activeBook &&
+      (!activeBook.chapters || activeBook.chapters.length === 0) &&
+      activeBook.contentKey,
+  );
+  const pct =
+    activeBook && activeBook.chapters.length > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (activeBook.readChunkIds.length / Math.max(1, activeBook.chapters.length)) * 100,
+          ),
+        )
+      : 0;
 
   if (!activeBook) return null;
   const activePalette = getBookPalette(activeBook.id, focusedIndex);
 
   return (
     <div
-      className={`relative w-full h-dvh overflow-hidden select-none transition-all duration-700 ease-out ${
+      className={`relative w-full h-dvh overflow-hidden select-none transition-[background-color,opacity] duration-700 ease-out ${
         opening ? 'opacity-0' : 'opacity-100'
       }`}
       style={{
@@ -1546,8 +1574,8 @@ export default function Bookshelf3DCarousel({
 
       {/* Editorial Top Horizontal Title Rail (left faded · center crisp serif · right faded) */}
       <div
-        className="absolute top-0 inset-x-0 z-20 px-6 sm:px-10 flex items-baseline justify-between gap-6 pointer-events-none"
-        style={{ paddingTop: 'max(var(--safe-top), 22px)' }}
+        className="absolute top-0 inset-x-0 z-20 px-4 sm:px-10 flex items-baseline justify-between gap-4 sm:gap-6 pointer-events-none"
+        style={{ paddingTop: 'max(var(--safe-top), 18px)' }}
       >
         <button
           type="button"
@@ -1569,7 +1597,9 @@ export default function Bookshelf3DCarousel({
           >
             {activeBook.author || '本地藏书'}
             {activeBook.category ? ` · ${activeBook.category}` : ''}
-            {` · ${activeBook.chapters.length} 节 · ${pct}%`}
+            {isCloudTextPending
+              ? ' · 云端正文待同步'
+              : ` · ${activeBook.chapters.length} 节 · ${pct}%`}
             {` · 最近 ${formatRelativeTime(activeBook.lastReadAt ?? activeBook.updatedAt)}`}
           </p>
         </div>
@@ -1601,12 +1631,15 @@ export default function Bookshelf3DCarousel({
           />
         )}
 
-        {/* Centered Archival Cloth Pill Floating Over Active Cover */}
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-20">
+        {/* Archival Cloth Pill positioned cleanly below the 3D cover rim so it never obscures cover typography */}
+        <div
+          className="pointer-events-none absolute inset-x-0 flex justify-center z-20"
+          style={{ bottom: 'calc(max(var(--safe-bottom), 14px) + 116px)' }}
+        >
           <button
             type="button"
             onClick={() => triggerOpenBook(activeBook)}
-            className="pointer-events-auto mt-16 px-4.5 py-2.5 rounded-full text-xs font-medium tracking-[0.06em] inline-flex items-center gap-2 backdrop-blur-xl border transition-all duration-300 hover:scale-[1.04] active:scale-95"
+            className="pointer-events-auto px-4.5 py-2.5 rounded-full text-xs font-medium tracking-[0.06em] inline-flex items-center gap-2 backdrop-blur-xl border transition-all duration-300 hover:scale-[1.04] active:scale-95"
             style={{
               backgroundColor: darkMode
                 ? 'rgba(232, 222, 204, 0.9)'
@@ -1620,7 +1653,9 @@ export default function Bookshelf3DCarousel({
             }}
           >
             <BookOpen className="w-3.5 h-3.5" strokeWidth={1.7} />
-            <span>{pct > 0 ? '继续阅读' : '打开阅读'}</span>
+            <span>
+              {isCloudTextPending ? '拉取并阅读' : pct > 0 ? '继续阅读' : '打开阅读'}
+            </span>
           </button>
         </div>
 

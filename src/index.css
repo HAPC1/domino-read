@@ -147,16 +147,16 @@ html.dark {
 
 /* ============================================================================
  * Site-wide Continuous Curvature Corners (Apple Squircle)
- * Applies native CSS `corner-shape: squircle` to every non-circular rounded
- * element across the app; key cards also wrap with <Squircle> for Safari parity.
+ * Scoped to explicit surface classes (avoiding universal [class*="rounded-"] scans).
  * ============================================================================ */
-[class*="rounded-"]:not(.rounded-full):not(.rounded-none),
 .panel,
 .panel-subtle,
 .btn-primary,
 .btn-ghost,
 .input-field,
-.squircle {
+.squircle,
+.domino-face,
+.domino-face-back {
   corner-shape: squircle;
 }
 
@@ -164,10 +164,12 @@ html {
   width: 100%;
   background-color: var(--bg);
   overflow-x: hidden;
+  overscroll-behavior-y: contain;
 }
 
 body {
   width: 100%;
+  min-height: 100vh;
   min-height: 100dvh;
   background-color: var(--bg);
   background-image: var(--bg-glow);
@@ -176,7 +178,23 @@ body {
   font-family: 'PingFang SC', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Helvetica Neue', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
   transition: background-color 0.25s ease, color 0.25s ease;
   -webkit-tap-highlight-color: transparent;
+  overscroll-behavior-y: contain;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+/* Prevent iOS Safari / iPadOS auto-zoom when tapping <16px inputs, and suppress unwanted long-press callouts on canvas/3D controls */
+@media (pointer: coarse) {
+  input:not([type="range"]):not([type="checkbox"]):not([type="radio"]),
+  textarea,
+  select,
+  .input-field {
+    font-size: 16px !important;
+  }
+}
+
+.select-none {
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 button,
@@ -225,21 +243,26 @@ select:focus-visible {
   box-shadow: var(--tactile-depth-pressed);
 }
 
-/* Fixed tactile cotton-rag paper grain overlay (pointer-events-none, GPU-safe) */
+/* Subtle GPU-safe paper texture without full-viewport mix-blend-mode or feTurbulence readback */
 body::after {
   content: "";
   position: fixed;
   inset: 0;
   z-index: 60;
   pointer-events: none;
-  opacity: 0.055;
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 240 240' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='paper'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='4' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23paper)'/%3E%3C/svg%3E");
-  mix-blend-mode: multiply;
+  opacity: 0.032;
+  background-image: radial-gradient(rgba(30, 24, 18, 0.55) 0.55px, transparent 0.55px);
+  background-size: 6px 6px;
 }
 
 html.dark body::after {
-  opacity: 0.048;
-  mix-blend-mode: screen;
+  opacity: 0.028;
+  background-image: radial-gradient(rgba(255, 248, 236, 0.45) 0.55px, transparent 0.55px);
+}
+
+/* Pure hardware compositor fast-path while reading */
+body.reader-active::after {
+  display: none;
 }
 
 /* Editorial Literary Serif & Letterpress Typography */
@@ -317,59 +340,47 @@ html.dark .bezel-core {
   z-index: 1;
 }
 
-/* Naoshima Gallery Natural Window Sunlight & Architectural Slats */
-@keyframes windowLightDrift {
-  0%,
-  100% {
-    transform: translate3d(0px, 0px, 0) rotate(-18deg) scale(1);
-    opacity: 0.78;
-  }
-  50% {
-    transform: translate3d(16px, 8px, 0) rotate(-17.2deg) scale(1.025);
-    opacity: 0.94;
-  }
-}
-
+/* Naoshima Gallery Natural Window Sunlight & Architectural Slats (softened gradient, zero Gaussian blur pass) */
 .gallery-window-light {
   position: absolute;
-  inset: -24% -16%;
+  inset: -12% -10%;
   pointer-events: none;
   z-index: 1;
+  transform: rotate(-18deg);
+  opacity: 0.86;
   background:
     repeating-linear-gradient(
       90deg,
-      rgba(255, 250, 238, 0.56) 0px,
-      rgba(255, 250, 238, 0.42) 86px,
-      rgba(138, 121, 98, 0.065) 118px,
-      rgba(118, 102, 82, 0.09) 144px,
-      rgba(255, 250, 238, 0.08) 168px
+      rgba(255, 250, 238, 0.44) 0px,
+      rgba(255, 250, 238, 0.34) 64px,
+      rgba(255, 250, 238, 0.08) 98px,
+      rgba(138, 121, 98, 0.055) 124px,
+      rgba(118, 102, 82, 0.065) 144px,
+      rgba(255, 250, 238, 0.14) 172px
     );
-  filter: blur(22px);
   mask-image: radial-gradient(
     ellipse 64% 58% at 32% 24%,
-    rgba(0, 0, 0, 0.92) 0%,
+    rgba(0, 0, 0, 0.9) 0%,
     rgba(0, 0, 0, 0.42) 52%,
     transparent 84%
   );
   -webkit-mask-image: radial-gradient(
     ellipse 64% 58% at 32% 24%,
-    rgba(0, 0, 0, 0.92) 0%,
+    rgba(0, 0, 0, 0.9) 0%,
     rgba(0, 0, 0, 0.42) 52%,
     transparent 84%
   );
-  animation: windowLightDrift 18s ease-in-out infinite;
-  will-change: transform, opacity;
 }
 
 html.dark .gallery-window-light {
   background:
     repeating-linear-gradient(
       90deg,
-      rgba(232, 211, 178, 0.11) 0px,
-      rgba(232, 211, 178, 0.06) 86px,
-      rgba(0, 0, 0, 0.08) 118px,
-      rgba(0, 0, 0, 0.16) 148px,
-      rgba(232, 211, 178, 0.02) 172px
+      rgba(232, 211, 178, 0.095) 0px,
+      rgba(232, 211, 178, 0.05) 72px,
+      rgba(0, 0, 0, 0.06) 114px,
+      rgba(0, 0, 0, 0.13) 146px,
+      rgba(232, 211, 178, 0.03) 174px
     );
 }
 
@@ -550,6 +561,10 @@ html.dark .spotlight-card:hover {
   transform-style: preserve-3d;
   -webkit-transform-style: preserve-3d;
   transition: transform 0.62s cubic-bezier(0.22, 1.24, 0.36, 1);
+}
+
+.domino-scene:hover .domino-flipper,
+.domino-flipper.is-toppling {
   will-change: transform;
 }
 
@@ -701,50 +716,68 @@ html.dark .ceramic-glint {
   animation: readerJumpFlash 1.8s ease-out;
 }
 
+/* Pure GPU-compositor page-curl animation (transform + opacity only, zero box-shadow repaint) */
 @keyframes pageCurlNext {
   0% {
-    transform: perspective(1400px) rotateY(0deg);
-    opacity: 0.96;
-    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.14);
+    transform: perspective(1400px) rotateY(0deg) translateZ(0);
+    opacity: 0.92;
   }
   55% {
-    transform: perspective(1400px) rotateY(-82deg) scaleX(0.96);
-    opacity: 0.85;
-    box-shadow: -18px 0 42px rgba(0, 0, 0, 0.24);
+    transform: perspective(1400px) rotateY(-82deg) scaleX(0.96) translateZ(0);
+    opacity: 0.78;
   }
   100% {
-    transform: perspective(1400px) rotateY(-135deg);
+    transform: perspective(1400px) rotateY(-135deg) translateZ(0);
     opacity: 0;
-    box-shadow: -2px 0 12px rgba(0, 0, 0, 0.06);
   }
 }
 
 @keyframes pageCurlPrev {
   0% {
-    transform: perspective(1400px) rotateY(-120deg);
-    opacity: 0.2;
-    box-shadow: 12px 0 28px rgba(0, 0, 0, 0.14);
+    transform: perspective(1400px) rotateY(-120deg) translateZ(0);
+    opacity: 0.18;
   }
   50% {
-    transform: perspective(1400px) rotateY(-45deg) scaleX(0.98);
-    opacity: 0.92;
-    box-shadow: 18px 0 38px rgba(0, 0, 0, 0.22);
+    transform: perspective(1400px) rotateY(-45deg) scaleX(0.98) translateZ(0);
+    opacity: 0.88;
   }
   100% {
-    transform: perspective(1400px) rotateY(0deg);
+    transform: perspective(1400px) rotateY(0deg) translateZ(0);
     opacity: 0;
-    box-shadow: none;
   }
 }
 
 .page-curl-next {
   transform-origin: left center;
-  animation: pageCurlNext 0.42s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  will-change: transform, opacity;
+  box-shadow: -12px 0 28px rgba(0, 0, 0, 0.14);
+  animation: pageCurlNext 0.36s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
 }
 
 .page-curl-prev {
   transform-origin: left center;
-  animation: pageCurlPrev 0.42s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  will-change: transform, opacity;
+  box-shadow: 12px 0 28px rgba(0, 0, 0, 0.14);
+  animation: pageCurlPrev 0.36s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+}
+
+/* Off-screen paragraph culling in continuous scroll mode only (never paginated columns) */
+.reader-scroll-para {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 4.5em;
+}
+
+/* Cap heavy backdrop-blur overdraw on mobile touch GPUs */
+@media (pointer: coarse) {
+  .backdrop-blur-2xl,
+  .backdrop-blur-xl {
+    -webkit-backdrop-filter: blur(10px);
+    backdrop-filter: blur(10px);
+  }
 }
 
 /* Refined Aesop Nordic Cotton / Xuan Paper Themes & Tactile Book-Fold Gutter */
@@ -930,7 +963,6 @@ html.dark .canvas-media-comfort {
 .hl-mark {
   color: inherit;
   border-radius: 5px;
-  corner-shape: squircle;
   padding: 1px 3px;
   cursor: pointer;
   transition: opacity 0.15s ease;

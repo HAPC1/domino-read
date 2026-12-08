@@ -1,7 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, Copy, Download, Home, RotateCcw } from 'lucide-react';
 import { buildDiagnosticReport, recordDiagnostic } from '../services/storageGuard';
-import { downloadBackupFile, exportLocalBackup } from '../utils/backup';
 
 interface AppErrorBoundaryProps {
   scope: string;
@@ -47,6 +46,7 @@ export class AppErrorBoundary extends Component<
 
   private handleEmergencyBackup = async () => {
     try {
+      const { exportLocalBackup, downloadBackupFile } = await import('../utils/backup');
       const payload = await exportLocalBackup();
       downloadBackupFile(payload);
       this.setState({ feedback: '已导出本地完整 JSON 备份，数据安全无损' });
@@ -62,9 +62,16 @@ export class AppErrorBoundary extends Component<
 
   private handleCopyDiag = async () => {
     try {
-      const report = await buildDiagnosticReport();
-      await navigator.clipboard.writeText(report);
-      this.setState({ feedback: '已复制脱敏诊断报告到剪贴板' });
+      const [report, { copyTextSafely }] = await Promise.all([
+        buildDiagnosticReport(),
+        import('../utils/clipboard'),
+      ]);
+      const copied = await copyTextSafely(report);
+      this.setState({
+        feedback: copied
+          ? '已复制脱敏诊断报告到剪贴板'
+          : '复制失败，请尝试刷新后在设置页导出备份',
+      });
     } catch {
       this.setState({ feedback: '复制失败，请手动刷新页面' });
     }

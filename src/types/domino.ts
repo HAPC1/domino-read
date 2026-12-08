@@ -11,6 +11,13 @@ export interface BookChapter {
   charCount: number;
 }
 
+export interface CloudChapterManifestEntry {
+  id: string;
+  title: string;
+  emittedParagraphCount: number;
+  prependedTitle: boolean;
+}
+
 export interface BookChapterOutline {
   chapterId: string;
   chapterIndex: number;
@@ -51,9 +58,13 @@ export interface BookRecord {
   format: BookFormat;
   /** Deterministic content key (`sha256:<hex>`) for cloud book text sync */
   contentKey?: string;
+  /** Compact chapter boundaries/IDs preserved across devices when full chapters are stored in cloud content */
+  cloudChapterManifest?: CloudChapterManifestEntry[];
   fileBlob?: Blob;
   chapters: BookChapter[];
   coverDataUrl?: string;
+  /** Compact compressed cover thumbnail (<= 48 KB) preserved in cloud snapshots */
+  cloudCoverDataUrl?: string;
   totalChars: number;
   lastChapterIndex: number;
   /** Exact paginated spread/page index within lastChapterIndex */
@@ -168,6 +179,8 @@ export interface DominoTile {
   puzzleIds?: string[];
   readingWords?: number;
   readingSeconds?: number;
+  /** Seconds spent in auto-turn / auto-scroll mode (tracked separately for honest reading stats) */
+  autoReadSeconds?: number;
   dailyDigest?: string;
   isToppled?: boolean;
   customBgColor?: string;
@@ -186,6 +199,12 @@ export interface HighlightItem {
   chapterId?: string;
   color?: HighlightColor;
   text: string;
+  /** W3C Web Annotation TextQuoteSelector context (<= 32 chars before quote) for drift-free re-anchoring */
+  prefix?: string;
+  /** W3C Web Annotation TextQuoteSelector context (<= 32 chars after quote) for drift-free re-anchoring */
+  suffix?: string;
+  /** Optional paragraph index hint inside the chapter for fast disambiguation */
+  paragraphIndex?: number;
   note?: string;
   createdAt: number;
 }

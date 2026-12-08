@@ -80,8 +80,9 @@ function extractParagraphsFromTextItems(items: PdfTextItemLike[]): string[] {
 async function renderFirstPageCover(
   pdf: pdfjsLib.PDFDocumentProxy,
 ): Promise<string | undefined> {
+  let page: pdfjsLib.PDFPageProxy | null = null;
   try {
-    const page = await pdf.getPage(1);
+    page = await pdf.getPage(1);
     const baseViewport = page.getViewport({ scale: 1 });
     const targetWidth = 420;
     const scale = Math.min(2, targetWidth / Math.max(1, baseViewport.width));
@@ -105,6 +106,12 @@ async function renderFirstPageCover(
     return canvas.toDataURL('image/jpeg', 0.84);
   } catch {
     return undefined;
+  } finally {
+    try {
+      page?.cleanup();
+    } catch {
+      // ignore cleanup errors
+    }
   }
 }
 
@@ -160,17 +167,25 @@ export async function parsePdfFile(file: File): Promise<ParsedBookResult> {
     // fallback to page-group chapters below
   }
 
-  // Extract text per page
+  // Extract text per page (cleaning up each page immediately to prevent iOS Safari OOM)
   const pageParagraphs: string[][] = [];
   for (let p = 1; p <= pdf.numPages; p++) {
     const page = await pdf.getPage(p);
-    const tc = await page.getTextContent();
-    const paras = extractParagraphsFromTextItems(tc.items as PdfTextItemLike[]);
-    pageParagraphs.push(
-      paras.length > 0
-        ? paras
-        : [`（第 ${p} 页未检测到可选中文字层，可能为纯扫描图片页）`],
-    );
+    try {
+      const tc = await page.getTextContent();
+      const paras = extractParagraphsFromTextItems(tc.items as PdfTextItemLike[]);
+      pageParagraphs.push(
+        paras.length > 0
+          ? paras
+          : [`（第 ${p} 页未检测到可选中文字层，可能为纯扫描图片页）`],
+      );
+    } finally {
+      try {
+        page.cleanup();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   const chapters: BookChapter[] = [];
