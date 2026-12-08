@@ -1748,7 +1748,7 @@ export const InspirationCanvas = forwardRef<
       {/* Subtle Mode & Lens Status Indicator (Quiet Chrome: hidden while manipulating so backdrop-blur stops compositing) */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className={`fixed left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full border backdrop-blur-md text-[11px] font-medium flex items-center gap-2 shadow-sm pointer-events-none whitespace-nowrap transition-opacity duration-150 ${
+        className={`fixed left-1/2 -translate-x-1/2 z-20 px-3 sm:px-3.5 py-1.5 rounded-full border backdrop-blur-md text-[11px] font-medium flex items-center gap-2 shadow-sm pointer-events-none max-w-[calc(100vw-24px)] transition-opacity duration-150 ${
           isManipulating || Boolean(activeDraftStroke) ? 'opacity-0 invisible' : 'opacity-100'
         }`}
         style={{
@@ -1760,7 +1760,7 @@ export const InspirationCanvas = forwardRef<
         }}
       >
         <span
-          className="w-2 h-2 rounded-full"
+          className="w-2 h-2 rounded-full shrink-0"
           style={{
             backgroundColor:
               lens === 'thinking'
@@ -1772,7 +1772,7 @@ export const InspirationCanvas = forwardRef<
                     : 'var(--text-muted)',
           }}
         />
-        <span>
+        <span className="truncate hidden sm:inline">
           {lens === 'thinking'
             ? `思路模式 · ${editMode ? '编辑中（可连线/调位）' : '浏览中'} · ${edges.length} 条连线`
             : lens === 'annotate'
@@ -1780,6 +1780,15 @@ export const InspirationCanvas = forwardRef<
               : editMode
                 ? '画布编辑模式 · 选中卡片可拖拽、自由调整尺寸或固定位置'
                 : '画布浏览模式 · 拖拽平移，点击下方「编辑」自由排版'}
+        </span>
+        <span className="truncate sm:hidden">
+          {lens === 'thinking'
+            ? `思路模式 · ${edges.length} 连线`
+            : lens === 'annotate'
+              ? '批注手绘模式'
+              : editMode
+                ? '编辑中 · 拖拽排版'
+                : '画布浏览 · 双指缩放'}
         </span>
       </div>
 

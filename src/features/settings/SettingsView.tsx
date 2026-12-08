@@ -586,14 +586,58 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   }
 
   const needsBackupNudge = daysSinceBackup === null || daysSinceBackup >= 7;
+  const [mobileSection, setMobileSection] = useState<'cloud' | 'ai' | 'skills' | 'backup' | 'all'>('cloud');
+
+  const sectionVisibility = (key: 'cloud' | 'ai' | 'skills' | 'backup') =>
+    mobileSection === 'all' || mobileSection === key ? '' : 'hidden sm:block';
 
   return (
-    <section className="space-y-5 max-w-2xl">
+    <section className="space-y-4 sm:space-y-5 max-w-2xl">
       <div className="space-y-1">
         <h2 className="text-xl font-semibold tracking-tight">设置与本地备份</h2>
         <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
           纯本地运行，BYOK 模型密钥与备份数据完全归你掌控
         </p>
+      </div>
+
+      {/* Mobile Compact Section Tabs (eliminates endless phone scrolling; desktop shows all sections) */}
+      <div
+        className="sm:hidden flex items-center gap-1.5 p-1 rounded-2xl border overflow-x-auto no-scrollbar"
+        style={{
+          backgroundColor: 'var(--surface-2)',
+          borderColor: 'var(--border)',
+        }}
+      >
+        {(
+          [
+            { k: 'cloud', l: '云同步' },
+            { k: 'ai', l: 'AI 伴读' },
+            { k: 'backup', l: '备份管理' },
+            { k: 'skills', l: '快捷技能' },
+            { k: 'all', l: '全部' },
+          ] as const
+        ).map((tab) => {
+          const active = mobileSection === tab.k;
+          return (
+            <button
+              key={tab.k}
+              type="button"
+              onClick={() => setMobileSection(tab.k)}
+              className="flex-1 min-w-[62px] py-2 px-2.5 rounded-xl text-xs font-medium whitespace-nowrap transition"
+              style={
+                active
+                  ? {
+                      backgroundColor: 'var(--surface)',
+                      color: 'var(--text)',
+                      boxShadow: '0 2px 6px rgba(0,0,0,0.06)',
+                    }
+                  : { color: 'var(--text-muted)' }
+              }
+            >
+              {tab.l}
+            </button>
+          );
+        })}
       </div>
 
       {/* Local Data Status Pill Card (Hardcover × Tiimo) */}
@@ -660,7 +704,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       </div>
 
       {/* 3-Layer BYOK AI Architecture (Routing & Profiles -> Companion Guardrails -> Eval Lab) */}
-      <form onSubmit={handleSaveAI} className="panel rounded-[24px] p-5 sm:p-6 space-y-5">
+      <form onSubmit={handleSaveAI} className={`panel rounded-[24px] p-5 sm:p-6 space-y-5 ${sectionVisibility('ai')}`}>
         <div className="space-y-0.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold">AI 伴读引擎与 BYOK 路由</h3>
@@ -1118,7 +1162,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       </form>
 
       {/* Cloud Sync Section */}
-      <div className="panel rounded-[24px] p-5 sm:p-6 space-y-4">
+      <div className={`panel rounded-[24px] p-5 sm:p-6 space-y-4 ${sectionVisibility('cloud')}`}>
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="space-y-0.5">
             <div className="flex items-center gap-2">
@@ -1260,7 +1304,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       </div>
 
       {/* Reading Skills */}
-      <div className="panel rounded-2xl p-5 sm:p-6 space-y-4">
+      <div className={`panel rounded-2xl p-5 sm:p-6 space-y-4 ${sectionVisibility('skills')}`}>
         <div className="flex items-center justify-between gap-2">
           <div className="space-y-0.5">
             <h3 className="text-sm font-semibold">阅读快捷技能（Reading Skills）</h3>
@@ -1447,7 +1491,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       </div>
 
       {/* Backup & Data Management */}
-      <div className="panel rounded-2xl p-5 sm:p-6 space-y-4">
+      <div className={`panel rounded-2xl p-5 sm:p-6 space-y-4 ${sectionVisibility('backup')}`}>
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold">本地 JSON 备份包与数据管理</h3>

@@ -10,7 +10,9 @@ read.hapc.store /api/v1  ← Caddy reverse_proxy 127.0.0.1:18300
 """
 
 import asyncio
+import gzip
 import hashlib
+import io
 import logging
 import hmac
 import json
@@ -120,7 +122,7 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "HEAD", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "Content-Encoding"],
     expose_headers=["X-Sha256", "X-Size"],
     max_age=600,
 )
@@ -230,8 +232,38 @@ async def _read_limited(request: Request, limit: int) -> bytes:
 
 
 
+def _maybe_gunzip(raw: bytes, request: Request, max_out_bytes: int) -> bytes:
+    """支持客户端 Content-Encoding: gzip 上传，并严格限制解压后体积防止 zip-bomb OOM。"""
+    enc = (request.headers.get("content-encoding") or "").strip().lower()
+    if enc != "gzip":
+        return raw
+    if not raw:
+        return raw
+    out = bytearray()
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
+            while True:
+                chunk = gz.read(65536)
+                if not chunk:
+                    break
+                if len(out) + len(chunk) > max_out_bytes:
+                    raise ApiError(
+                        413,
+                        "PAYLOAD_TOO_LARGE",
+                        f"解压后体积超过上限 {max_out_bytes / 1048576:.1f}MB",
+                        {"limit_bytes": max_out_bytes},
+                    )
+                out.extend(chunk)
+    except ApiError:
+        raise
+    except Exception:
+        raise ApiError(400, "BAD_GZIP", "gzip 压缩体无效或已损坏")
+    return bytes(out)
+
+
 async def _json_body(request: Request, limit: int) -> dict:
     raw = await _read_limited(request, limit)
+    raw = _maybe_gunzip(raw, request, limit)
     if not raw:
         raise ApiError(400, "BAD_JSON", "请求体为空")
     try:
@@ -366,13 +398,23 @@ def cloud_snapshot(request: Request):
         summary = json.loads(row["summary_json"] or "{}")
     except Exception:
         raise ApiError(500, "CORRUPT_SNAPSHOT", "云端存档损坏")
-    return {
+    result = {
         "cloud_rev": row["cloud_rev"],
         "device_name": row["device_name"],
         "updated_at": row["updated_at"],
         "summary": summary,
         "payload": payload,
     }
+    accept_enc = (request.headers.get("accept-encoding") or "").lower()
+    if "gzip" in accept_enc:
+        raw_json = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(raw_json) > 4096:
+            return Response(
+                content=gzip.compress(raw_json, compresslevel=5),
+                media_type="application/json; charset=utf-8",
+                headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+            )
+    return result
 
 
 def _upload_snapshot(user_id: str, expected, force: bool, device: str,
@@ -546,6 +588,7 @@ async def content_put(book_id: str, request: Request, sha256: str | None = None)
 
     async with _HEAVY:
         raw = await _read_limited(request, MAX_CONTENT_BYTES)
+        raw = _maybe_gunzip(raw, request, MAX_CONTENT_BYTES)
 
     # 二进制文档直接挡掉：塞进 TEXT 列只会变成乱码。
     # 用黑名单而不是白名单 —— curl --data-binary 默认发 form-urlencoded，
