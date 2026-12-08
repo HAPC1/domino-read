@@ -30,7 +30,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 
-VERSION = "v1.1.3"
+VERSION = "v1.1.4"
 
 DB_PATH = os.environ.get("DOMINO_DB", "/var/lib/domino/domino.db")
 MAGPIE_BASE = os.environ.get("MAGPIE_BASE_URL", "http://127.0.0.1:3425/v1").rstrip("/")

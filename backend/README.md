@@ -66,6 +66,12 @@ Token 存的是 sha256 哈希；同一用户名下只保留最近 20 个有效�
 | PUT | `/books/{book_id}/content` | 上传 TXT 正文（UTF-8）。二进制文档（`application/epub+zip` / `pdf` / `zip` / `image/*` / `audio/*` / `video/*`）返回 415；`text/plain`、`application/x-www-form-urlencoded`（curl 默认）、`application/octet-stream` 均可 |
 | GET | `/books/{book_id}/content` | 按需拉正文，返回 `text/plain`，带 `X-Sha256` / `X-Size` |
 
+### 压缩上传（gzip）
+
+`POST /cloud/snapshot` 与 `PUT /books/{id}/content` 都接受 `Content-Encoding: gzip`（线上前端默认就这么发）。
+服务端流式解压并校验解压后体积：超上限返回 `413 PAYLOAD_TOO_LARGE`（防 zip-bomb），压缩体损坏返回 `400 BAD_GZIP`。
+CORS 的 `allow_headers` 因此包含 `Content-Encoding`。边界测试：`python3 backend/tests/test_gzip_upload.py`。
+
 ### 云存档语义（元气骑士式整体覆盖）
 
 ```jsonc
