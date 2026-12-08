@@ -694,10 +694,10 @@ export function Domino3DStage({
       0.02,
     );
     const bedMat = new THREE.MeshStandardMaterial({
-      color: darkMode ? 0x1e1b17 : 0xe4ddd0,
+      color: darkMode ? 0x1c1814 : 0xd2c7b6,
       bumpMap: stonewareBumpTex,
-      bumpScale: 0.012,
-      roughness: 0.9,
+      bumpScale: 0.014,
+      roughness: 0.92,
       metalness: 0.02,
     });
     const bedMesh = new THREE.Mesh(bedGeo, bedMat);

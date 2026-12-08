@@ -51,6 +51,7 @@ import {
 import { downloadMarkdownFile } from '../../utils/markdown';
 import { compressAndCropPlanImage } from '../../utils/puzzle';
 import { DominoCard } from './DominoCard';
+import { MobileDominoGallery } from './MobileDominoGallery';
 
 const Domino3DStage = lazy(() =>
   import('./Domino3DStage').then((m) => ({ default: m.Domino3DStage })),
@@ -76,6 +77,16 @@ export function DominoView() {
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [toppling, setToppling] = useState(false);
   const [stageMode, setStageMode] = useState<'3d' | '2d'>('3d');
+  const [isMobileViewport, setIsMobileViewport] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false,
+  );
+  const [mobileForce3D, setMobileForce3D] = useState(false);
+
+  useEffect(() => {
+    const onResize = () => setIsMobileViewport(window.innerWidth < 768);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
   const [toppleTrigger, setToppleTrigger] = useState(0);
   const [resetTrigger, setResetTrigger] = useState(0);
   const [hasToppled3D, setHasToppled3D] = useState(false);
@@ -590,6 +601,36 @@ export function DominoView() {
             <span>创建第一个多米诺计划</span>
           </button>
         </div>
+      ) : isMobileViewport && !mobileForce3D ? (
+        <MobileDominoGallery
+          plan={activePlan}
+          tiles={tiles}
+          darkMode={darkMode}
+          soundEnabled={soundEnabled}
+          completedCount={completedCount}
+          completionPct={completionPct}
+          totalPlanWords={totalPlanWords}
+          totalPlanPuzzles={totalPlanPuzzles}
+          allCompleted={allCompleted}
+          onToggleSound={() => setSoundEnabled((v) => !v)}
+          onOpenPlansDrawer={() => setShowPlansDrawer(true)}
+          onSwitchTo3D={() => {
+            setStageMode('3d');
+            setMobileForce3D(true);
+          }}
+          onOpenReplay={() => void openReplayModal()}
+          onOpenBooklet={() => void openBookletModal()}
+          onEditPlan={() => openEditModal(activePlan)}
+          onCreatePlan={() => setShowCreate(true)}
+          onSelectTile={(t) => void openTileDetail(t)}
+          onToppleRitual={() => {
+            setStageMode('3d');
+            setMobileForce3D(true);
+            window.setTimeout(() => {
+              void handleToppleRitual();
+            }, 320);
+          }}
+        />
       ) : stageMode === '3d' ? (
         <Suspense
           fallback={
@@ -653,8 +694,33 @@ export function DominoView() {
         </div>
       )}
 
+      {/* Mobile Back-to-Gallery pill when viewing 3D sandbox on phone */}
+      {activePlan && isMobileViewport && mobileForce3D && (
+        <div
+          className="fixed left-4 z-30"
+          style={{ top: 'max(var(--safe-top), 14px)' }}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              playDominoClack(1);
+              setMobileForce3D(false);
+            }}
+            className="px-3.5 py-2 rounded-full border backdrop-blur-xl text-xs font-medium inline-flex items-center gap-1.5 shadow-md active:scale-95 transition"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--surface) 88%, transparent)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text)',
+            }}
+          >
+            <Grid2x2 className="w-3.5 h-3.5" />
+            <span>返回骨牌殿堂</span>
+          </button>
+        </div>
+      )}
+
       {/* Single Unified Bottom-Centered Console above Dynamic Island Dock */}
-      {activePlan && (
+      {activePlan && (!isMobileViewport || mobileForce3D) && (
         <div
           className="pointer-events-none fixed inset-x-0 z-20 flex flex-col items-center gap-1.5 px-3 sm:px-4"
           style={{ bottom: 'calc(max(var(--safe-bottom), 14px) + 68px)' }}
