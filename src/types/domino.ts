@@ -9,6 +9,8 @@ export interface BookChapter {
   title: string;
   paragraphs: string[];
   charCount: number;
+  /** Local-only compressed inline EPUB illustrations keyed by token ID (e.g. `img_0`), omitted from 8 MB cloud snapshots */
+  images?: Record<string, string>;
 }
 
 export interface CloudChapterManifestEntry {

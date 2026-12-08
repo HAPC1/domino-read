@@ -125,6 +125,8 @@ export interface ConflictState {
  * Serializes a book's chapters into plain UTF-8 text suitable for cloud content upload,
  * while optionally returning a compact chapter manifest preserving original chapter IDs and boundaries.
  */
+const INLINE_IMG_MARKER_RE = /^\[\[IMG:([^\]|]+)(?:\|([^\]]*))?\]\]$/;
+
 export function buildBookTextAndManifest(
   book: Pick<BookRecord, 'chapters'>,
 ): { text: string; manifest: CloudChapterManifestEntry[] } {
@@ -135,7 +137,9 @@ export function buildBookTextAndManifest(
   const manifest: CloudChapterManifestEntry[] = [];
   for (const ch of book.chapters) {
     const paras = Array.isArray(ch.paragraphs)
-      ? ch.paragraphs.map((p) => p.trim()).filter(Boolean)
+      ? ch.paragraphs
+          .map((p) => p.trim())
+          .filter((p) => p.length > 0 && !INLINE_IMG_MARKER_RE.test(p))
       : [];
     if (paras.length === 0) continue;
     const title = ch.title?.trim() || '正文';
@@ -451,6 +455,9 @@ export async function buildPreparedCloudSnapshot(): Promise<{
         }
         // Text is stored separately in cloud book_contents; omit full chapter paragraphs in snapshot
         copy.chapters = [];
+      } else if (Array.isArray(copy.chapters) && copy.chapters.length > 0) {
+        // Strip local-only EPUB inline illustrations so they never bloat the 8 MB cloud snapshot
+        copy.chapters = (copy.chapters as BookChapter[]).map(({ images: _omit, ...rest }) => rest);
       }
       if (
         typeof copy.epilogueImageDataUrl === 'string' &&
