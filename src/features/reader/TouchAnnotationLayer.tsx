@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Eraser,
@@ -148,7 +148,7 @@ function findSentenceForStroke(
   };
 }
 
-export function TouchAnnotationLayer({
+export const TouchAnnotationLayer = memo(function TouchAnnotationLayer({
   active,
   pageKey,
   savedStrokes,
@@ -228,12 +228,33 @@ export function TouchAnnotationLayer({
     setRecognized(null);
   }, [pageKey]);
 
+  const canvasRectRef = useRef<DOMRect | null>(null);
+  const redrawRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (redrawRafRef.current !== null) {
+        window.cancelAnimationFrame(redrawRafRef.current);
+        redrawRafRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!active) {
+      activePointerIdRef.current = null;
+      drawingRef.current = null;
+      canvasRectRef.current = null;
+    }
+  }, [active]);
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!active || activePointerIdRef.current !== null) return;
     e.preventDefault();
     e.stopPropagation();
     activePointerIdRef.current = e.pointerId;
     const rect = e.currentTarget.getBoundingClientRect();
+    canvasRectRef.current = rect;
     const pt: InkStrokePoint = {
       nx: (e.clientX - rect.left) / Math.max(1, rect.width),
       ny: (e.clientY - rect.top) / Math.max(1, rect.height),
@@ -246,20 +267,29 @@ export function TouchAnnotationLayer({
       tool,
     };
     drawingRef.current = stroke;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Synthetic/cancelled pointer events may reject capture
+    }
     setRecognized(null);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!drawingRef.current || activePointerIdRef.current !== e.pointerId) return;
     e.preventDefault();
-    const rect = e.currentTarget.getBoundingClientRect();
+    const rect = canvasRectRef.current ?? e.currentTarget.getBoundingClientRect();
     drawingRef.current.points.push({
       nx: (e.clientX - rect.left) / Math.max(1, rect.width),
       ny: (e.clientY - rect.top) / Math.max(1, rect.height),
       pressure: e.pressure || 0.5,
     });
-    redraw(savedStrokes, drawingRef.current);
+    if (redrawRafRef.current === null) {
+      redrawRafRef.current = window.requestAnimationFrame(() => {
+        redrawRafRef.current = null;
+        redraw(savedStrokes, drawingRef.current);
+      });
+    }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -480,4 +510,4 @@ export function TouchAnnotationLayer({
       )}
     </>
   );
-}
+});

@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   ArrowUpRight,
@@ -54,12 +54,11 @@ import {
   generateBookSummaryFromPuzzles,
   summarizeDailyThought,
 } from '../../services/ai';
-import {
-  generateCanvasCollageSuggestions,
-  type AssetDropSuggestion,
-  type CanvasAdvisorResult,
-  type FrameClusterSuggestion,
-  type LinkSuggestion,
+import type {
+  AssetDropSuggestion,
+  CanvasAdvisorResult,
+  FrameClusterSuggestion,
+  LinkSuggestion,
 } from '../../services/canvasAdvisor';
 import { findRelatedCrossBookPuzzles } from '../../services/rag';
 import { playDominoClack, playPuzzleDropThud } from '../../services/sound';
@@ -76,6 +75,7 @@ import type {
   ReadingPlan,
   UserMemory,
 } from '../../types/domino';
+import { copyTextSafely } from '../../utils/clipboard';
 import { createId, formatDateTime, formatRelativeTime, formatTimeOnly } from '../../utils/date';
 import {
   allSnapshotsToMarkdown,
@@ -87,11 +87,14 @@ import {
   exportQuoteSharePoster,
 } from '../../utils/poster';
 import { getPuzzleArtifactStyle } from './canvasStyles';
-import {
-  AssetLibraryModal,
-  CanvasAdvisorDrawer,
-  type AssetPickerTab,
-} from './CanvasOverlays';
+import type { AssetPickerTab } from './CanvasOverlays';
+
+const AssetLibraryModal = lazy(() =>
+  import('./CanvasOverlays').then((m) => ({ default: m.AssetLibraryModal })),
+);
+const CanvasAdvisorDrawer = lazy(() =>
+  import('./CanvasOverlays').then((m) => ({ default: m.CanvasAdvisorDrawer })),
+);
 import {
   cloneCanvasSnapshot,
   createHistoryStack,
@@ -153,12 +156,29 @@ export function CardsView() {
     strokes: canvasStrokes,
   };
   const canvasHistoryRef = useRef(createHistoryStack<CanvasSnapshot>(40));
+  const canvasPersistQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const enqueueCanvasPersist = useCallback((task: () => Promise<void>) => {
+    canvasPersistQueueRef.current = canvasPersistQueueRef.current
+      .then(() => task())
+      .catch(() => {
+        // Keep queue alive if an individual write fails
+      });
+  }, []);
   const [canvasHistoryMeta, setCanvasHistoryMeta] = useState({
     canUndo: false,
     canRedo: false,
   });
   const [undoBannerText, setUndoBannerText] = useState<string | null>(null);
   const undoBannerTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (undoBannerTimerRef.current) {
+        window.clearTimeout(undoBannerTimerRef.current);
+        undoBannerTimerRef.current = null;
+      }
+    };
+  }, []);
   const [canvasLens, setCanvasLens] = useState<CanvasLens>('collage');
   const [canvasEditMode, setCanvasEditMode] = useState(false);
   const [filterBookId, setFilterBookId] = useState<string>('all');
@@ -208,10 +228,17 @@ export function CardsView() {
     setBooks(activeBooks);
     setPuzzles(puzzleList);
     setMemories(memList);
-    setDominoPlans(planList.filter((p) => !p.deletedAt));
-    setDominoTiles(tileList);
+    const activePlans = planList.filter((p) => !p.deletedAt);
+    const activePlanIds = new Set(activePlans.map((p) => p.id));
+    setDominoPlans(activePlans);
+    setDominoTiles(tileList.filter((t) => activePlanIds.has(t.planId)));
 
     const syncedCanvas = await syncPuzzlesToGlobalCanvas(puzzleList);
+    canvasStateRef.current = {
+      nodes: syncedCanvas.nodes,
+      edges: syncedCanvas.edges,
+      strokes: syncedCanvas.strokes,
+    };
     setCanvasNodes(syncedCanvas.nodes);
     setCanvasEdges(syncedCanvas.edges);
     setCanvasStrokes(syncedCanvas.strokes);
@@ -287,12 +314,13 @@ export function CardsView() {
     canvasHistoryRef.current = nextStack;
     syncHistoryMeta();
     setUndoBannerText(null);
+    canvasStateRef.current = restored.snapshot;
     setCanvasNodes(restored.snapshot.nodes);
     setCanvasEdges(restored.snapshot.edges);
     setCanvasStrokes(restored.snapshot.strokes);
-    void persistCanvasDiff(current, restored.snapshot);
+    enqueueCanvasPersist(() => persistCanvasDiff(current, restored.snapshot));
     showToast(`已撤销：${restored.label}`);
-  }, [persistCanvasDiff, showToast, syncHistoryMeta]);
+  }, [enqueueCanvasPersist, persistCanvasDiff, showToast, syncHistoryMeta]);
 
   const handleRedoCanvas = useCallback(() => {
     const current = cloneCanvasSnapshot(canvasStateRef.current);
@@ -301,33 +329,32 @@ export function CardsView() {
     canvasHistoryRef.current = nextStack;
     syncHistoryMeta();
     setUndoBannerText(null);
+    canvasStateRef.current = restored.snapshot;
     setCanvasNodes(restored.snapshot.nodes);
     setCanvasEdges(restored.snapshot.edges);
     setCanvasStrokes(restored.snapshot.strokes);
-    void persistCanvasDiff(current, restored.snapshot);
+    enqueueCanvasPersist(() => persistCanvasDiff(current, restored.snapshot));
     showToast(`已重做：${restored.label}`);
-  }, [persistCanvasDiff, showToast, syncHistoryMeta]);
+  }, [enqueueCanvasPersist, persistCanvasDiff, showToast, syncHistoryMeta]);
 
-  // Global Canvas Meta-Component CRUD Handlers (optimistic + Dexie IndexedDB + Undo stack)
+  // Global Canvas Meta-Component CRUD Handlers (synchronous ref + serialized Dexie queue + Undo stack)
   const handleUpsertCanvasNode = useCallback(
     (node: CanvasNodeRecord) => {
-      const exists = canvasStateRef.current.nodes.some((n) => n.id === node.id);
+      const prevNodes = canvasStateRef.current.nodes;
+      const idx = prevNodes.findIndex((n) => n.id === node.id);
+      const exists = idx >= 0;
       recordCanvasHistory(
         exists ? '修改卡片' : '新增卡片',
         exists ? `node:${node.id}` : undefined,
       );
-      setCanvasNodes((prev) => {
-        const idx = prev.findIndex((n) => n.id === node.id);
-        if (idx >= 0) {
-          const copy = [...prev];
-          copy[idx] = node;
-          return copy;
-        }
-        return [...prev, node];
-      });
-      void upsertCanvasNode(node);
+      const nextNodes = exists
+        ? prevNodes.map((n, i) => (i === idx ? node : n))
+        : [...prevNodes, node];
+      canvasStateRef.current = { ...canvasStateRef.current, nodes: nextNodes };
+      setCanvasNodes(nextNodes);
+      enqueueCanvasPersist(() => upsertCanvasNode(node));
     },
-    [recordCanvasHistory],
+    [enqueueCanvasPersist, recordCanvasHistory],
   );
 
   const handleBatchMoveCanvasNodes = useCallback(
@@ -336,97 +363,111 @@ export function CardsView() {
       recordCanvasHistory(updates.length > 1 ? '移动画框与卡片' : '移动卡片');
       const map = new Map(updates.map((u) => [u.id, u]));
       const now = Date.now();
-      setCanvasNodes((prev) =>
-        prev.map((n) => {
-          const u = map.get(n.id);
-          if (!u) return n;
-          const next = { ...n, x: u.x, y: u.y, updatedAt: now };
-          void upsertCanvasNode(next);
-          return next;
-        }),
-      );
+      const movedNodes: CanvasNodeRecord[] = [];
+      const nextNodes = canvasStateRef.current.nodes.map((n) => {
+        const u = map.get(n.id);
+        if (!u) return n;
+        const next = { ...n, x: u.x, y: u.y, updatedAt: now };
+        movedNodes.push(next);
+        return next;
+      });
+      canvasStateRef.current = { ...canvasStateRef.current, nodes: nextNodes };
+      setCanvasNodes(nextNodes);
+      if (movedNodes.length > 0) {
+        enqueueCanvasPersist(async () => {
+          await db.canvasNodes.bulkPut(movedNodes);
+        });
+      }
     },
-    [recordCanvasHistory],
+    [enqueueCanvasPersist, recordCanvasHistory],
   );
 
   const handleDeleteCanvasNode = useCallback(
     (nodeId: string) => {
       recordCanvasHistory('移除画布卡片');
-      setCanvasNodes((prev) => prev.filter((n) => n.id !== nodeId));
-      setCanvasEdges((prev) =>
-        prev.filter((e) => e.fromNodeId !== nodeId && e.toNodeId !== nodeId),
+      const nextNodes = canvasStateRef.current.nodes.filter((n) => n.id !== nodeId);
+      const nextEdges = canvasStateRef.current.edges.filter(
+        (e) => e.fromNodeId !== nodeId && e.toNodeId !== nodeId,
       );
-      void softDeleteCanvasNode(nodeId);
+      canvasStateRef.current = {
+        ...canvasStateRef.current,
+        nodes: nextNodes,
+        edges: nextEdges,
+      };
+      setCanvasNodes(nextNodes);
+      setCanvasEdges(nextEdges);
+      enqueueCanvasPersist(() => softDeleteCanvasNode(nodeId));
       showUndoBanner('已从画幕移除该元组件');
     },
-    [recordCanvasHistory, showUndoBanner],
+    [enqueueCanvasPersist, recordCanvasHistory, showUndoBanner],
   );
 
   const handleUpsertCanvasEdge = useCallback(
     (edge: CanvasEdgeRecord) => {
-      const exists = canvasStateRef.current.edges.some((e) => e.id === edge.id);
+      const prevEdges = canvasStateRef.current.edges;
+      const idx = prevEdges.findIndex((e) => e.id === edge.id);
+      const exists = idx >= 0;
       recordCanvasHistory(
         exists ? '编辑思路连线' : '新建思路连线',
         exists ? `edge:${edge.id}` : undefined,
       );
-      setCanvasEdges((prev) => {
-        const idx = prev.findIndex((e) => e.id === edge.id);
-        if (idx >= 0) {
-          const copy = [...prev];
-          copy[idx] = edge;
-          return copy;
-        }
-        return [...prev, edge];
-      });
-      void upsertCanvasEdge(edge);
+      const nextEdges = exists
+        ? prevEdges.map((e, i) => (i === idx ? edge : e))
+        : [...prevEdges, edge];
+      canvasStateRef.current = { ...canvasStateRef.current, edges: nextEdges };
+      setCanvasEdges(nextEdges);
+      enqueueCanvasPersist(() => upsertCanvasEdge(edge));
     },
-    [recordCanvasHistory],
+    [enqueueCanvasPersist, recordCanvasHistory],
   );
 
   const handleDeleteCanvasEdge = useCallback(
     (edgeId: string) => {
       recordCanvasHistory('删除思路连线');
-      setCanvasEdges((prev) => prev.filter((e) => e.id !== edgeId));
-      void softDeleteCanvasEdge(edgeId);
+      const nextEdges = canvasStateRef.current.edges.filter((e) => e.id !== edgeId);
+      canvasStateRef.current = { ...canvasStateRef.current, edges: nextEdges };
+      setCanvasEdges(nextEdges);
+      enqueueCanvasPersist(() => softDeleteCanvasEdge(edgeId));
       showUndoBanner('已删除思路连线');
     },
-    [recordCanvasHistory, showUndoBanner],
+    [enqueueCanvasPersist, recordCanvasHistory, showUndoBanner],
   );
 
   const handleUpsertCanvasStroke = useCallback(
     (stroke: CanvasStrokeRecord) => {
-      const exists = canvasStateRef.current.strokes.some((s) => s.id === stroke.id);
+      const prevStrokes = canvasStateRef.current.strokes;
+      const idx = prevStrokes.findIndex((s) => s.id === stroke.id);
+      const exists = idx >= 0;
       recordCanvasHistory(exists ? '调整手绘笔迹' : '手绘批注');
-      setCanvasStrokes((prev) => {
-        const idx = prev.findIndex((s) => s.id === stroke.id);
-        if (idx >= 0) {
-          const copy = [...prev];
-          copy[idx] = stroke;
-          return copy;
-        }
-        return [...prev, stroke];
-      });
-      void upsertCanvasStroke(stroke);
+      const nextStrokes = exists
+        ? prevStrokes.map((s, i) => (i === idx ? stroke : s))
+        : [...prevStrokes, stroke];
+      canvasStateRef.current = { ...canvasStateRef.current, strokes: nextStrokes };
+      setCanvasStrokes(nextStrokes);
+      enqueueCanvasPersist(() => upsertCanvasStroke(stroke));
     },
-    [recordCanvasHistory],
+    [enqueueCanvasPersist, recordCanvasHistory],
   );
 
   const handleDeleteCanvasStroke = useCallback(
     (strokeId: string) => {
       recordCanvasHistory('擦除手绘笔迹');
-      setCanvasStrokes((prev) => prev.filter((s) => s.id !== strokeId));
-      void softDeleteCanvasStroke(strokeId);
+      const nextStrokes = canvasStateRef.current.strokes.filter((s) => s.id !== strokeId);
+      canvasStateRef.current = { ...canvasStateRef.current, strokes: nextStrokes };
+      setCanvasStrokes(nextStrokes);
+      enqueueCanvasPersist(() => softDeleteCanvasStroke(strokeId));
     },
-    [recordCanvasHistory],
+    [enqueueCanvasPersist, recordCanvasHistory],
   );
 
   const handleClearAllCanvasStrokes = useCallback(() => {
     if (canvasStateRef.current.strokes.length === 0) return;
     recordCanvasHistory('清空全部手写批注');
+    canvasStateRef.current = { ...canvasStateRef.current, strokes: [] };
     setCanvasStrokes([]);
-    void clearAllCanvasStrokes();
+    enqueueCanvasPersist(() => clearAllCanvasStrokes());
     showUndoBanner('已清空画幕手写批注');
-  }, [recordCanvasHistory, showUndoBanner]);
+  }, [enqueueCanvasPersist, recordCanvasHistory, showUndoBanner]);
 
   const handleDropMetaAsset = useCallback(
     (payload: Partial<CanvasNodeRecord>, toastText: string) => {
@@ -497,6 +538,9 @@ export function CardsView() {
   const runCanvasAdvisor = useCallback(async () => {
     setAdvisorLoading(true);
     try {
+      const { generateCanvasCollageSuggestions } = await import(
+        '../../services/canvasAdvisor'
+      );
       const res = await generateCanvasCollageSuggestions({
         aiConfig,
         nodes: canvasNodes,
@@ -665,6 +709,10 @@ export function CardsView() {
   async function handleDeletePuzzle() {
     if (!selectedPuzzle) return;
     await deletePuzzleAndUnlinkDomino(selectedPuzzle.id);
+    // Reset canvas undo stack so Ctrl+Z cannot resurrect a card pointing to the deleted puzzle
+    canvasHistoryRef.current = createHistoryStack<CanvasSnapshot>(40);
+    syncHistoryMeta();
+    setUndoBannerText(null);
     setSelectedPuzzle(null);
     setEditingPuzzle(false);
     setConfirmDeletePuzzle(false);
@@ -970,18 +1018,24 @@ export function CardsView() {
     el.style.setProperty('--my', `${(e.clientY - rect.top).toFixed(1)}px`);
   }
 
+  const isCanvasActive =
+    viewMode === 'puzzles' && puzzleLayout === 'canvas' && !showBookSummaryPanel;
+  const handleEnterCanvasEditMode = useCallback(() => setCanvasEditMode(true), []);
+
   return (
     <section className="relative w-full h-dvh overflow-hidden">
-      {/* Subtle Ambient Morandi Light Field for Full-Viewport Exhibition Gallery */}
-      <div
-        className="pointer-events-none fixed -top-20 left-1/2 -translate-x-1/2 w-[620px] h-[320px] rounded-full blur-3xl ambient-aura -z-10"
-        style={{
-          background:
-            viewMode === 'puzzles'
-              ? 'radial-gradient(circle, var(--tint-lilac-soft) 0%, var(--tint-butter-soft) 52%, transparent 76%)'
-              : 'radial-gradient(circle, var(--tint-butter-soft) 0%, var(--tint-matcha-soft) 52%, transparent 76%)',
-        }}
-      />
+      {/* Subtle Ambient Morandi Light Field (only mounted in list views, pure gradient without blur-3xl) */}
+      {!isCanvasActive && (
+        <div
+          className="pointer-events-none fixed -top-20 left-1/2 -translate-x-1/2 w-[620px] h-[320px] rounded-full opacity-80 -z-10"
+          style={{
+            background:
+              viewMode === 'puzzles'
+                ? 'radial-gradient(circle, var(--tint-lilac-soft) 0%, var(--tint-butter-soft) 48%, transparent 74%)'
+                : 'radial-gradient(circle, var(--tint-butter-soft) 0%, var(--tint-matcha-soft) 48%, transparent 74%)',
+          }}
+        />
+      )}
 
       {/* Hidden Multi-Image Picker for Local Image Stickers (IndexedDB Canvas-compressed) */}
       <input
@@ -1028,7 +1082,7 @@ export function CardsView() {
           onOpenPuzzleDetail={openPuzzleDetail}
           onOpenBook={handleOpenBookFromCanvas}
           onContinueChat={handleContinueChatFromCanvas}
-          onEnterEditMode={() => setCanvasEditMode(true)}
+          onEnterEditMode={handleEnterCanvasEditMode}
           canUndo={canvasHistoryMeta.canUndo}
           canRedo={canvasHistoryMeta.canRedo}
           onUndo={handleUndoCanvas}
@@ -1738,10 +1792,10 @@ export function CardsView() {
       </div>
       )}
 
-      {/* Single Unified Bottom-Centered Gallery Console above Dynamic Island */}
+      {/* Single Unified Bottom-Centered Gallery Console cleanly clearing Dynamic Island */}
       <div
-        className="pointer-events-none fixed inset-x-0 z-20 flex flex-col items-center gap-1.5 px-3 sm:px-4"
-        style={{ bottom: 'calc(max(var(--safe-bottom), 14px) + 68px)' }}
+        className="pointer-events-none fixed inset-x-0 z-20 flex flex-col items-center gap-1.5 px-2.5 sm:px-4"
+        style={{ bottom: 'calc(max(var(--safe-bottom), 16px) + 68px)' }}
       >
         {/* Meta-Component Creator Popover (+ 元件) */}
         {viewMode === 'puzzles' && puzzleLayout === 'canvas' && activePopover === 'add' && (
@@ -1975,11 +2029,11 @@ export function CardsView() {
           </div>
         )}
 
-        {/* ONE Single Fused Centered Console Bar */}
+        {/* Responsive Console Bar: 2 tidy wrapped rows on narrow phones (zero clipping), single fused pill on tablet/desktop */}
         <div
-          className="pointer-events-auto flex items-center gap-1 p-1.5 rounded-full border backdrop-blur-2xl max-w-full overflow-x-auto no-scrollbar"
+          className="pointer-events-auto flex flex-wrap sm:flex-nowrap items-center justify-center gap-1 px-2 py-1.5 rounded-[22px] sm:rounded-full border backdrop-blur-xl max-w-[96vw] sm:max-w-full sm:overflow-x-auto no-scrollbar"
           style={{
-            backgroundColor: 'color-mix(in srgb, var(--surface) 86%, transparent)',
+            backgroundColor: 'color-mix(in srgb, var(--surface) 90%, transparent)',
             borderColor: 'var(--border-strong)',
             boxShadow: '0 10px 30px -10px rgba(24, 24, 27, 0.16)',
           }}
@@ -2066,7 +2120,7 @@ export function CardsView() {
           </div>
 
           <span
-            className="w-[1px] h-5 shrink-0 mx-0.5"
+            className="hidden sm:inline-block w-[1px] h-5 shrink-0 mx-0.5"
             style={{ backgroundColor: 'var(--border-strong)' }}
           />
 
@@ -2432,49 +2486,58 @@ export function CardsView() {
         </div>
       </div>
 
-      {/* Meta-Component Asset Library Picker Modal (Books / AI Chats / Dominoes / Quotes / Puzzles) */}
-      <AssetLibraryModal
-        open={assetPickerOpen}
-        initialTab={assetPickerTab}
-        books={books}
-        puzzles={puzzles}
-        tiles={dominoTiles}
-        plans={dominoPlans}
-        snapshots={cards}
-        canvasNodes={canvasNodes}
-        onClose={() => setAssetPickerOpen(false)}
-        onDropAsset={handleDropMetaAsset}
-        onFocusNode={(nodeId) => {
-          setPuzzleLayout('canvas');
-          window.setTimeout(() => canvasRef.current?.focusNode(nodeId), 60);
-        }}
-      />
+      {/* Meta-Component Asset Library Picker Modal (lazily mounted only when open — zero idle useMemo sorts) */}
+      {assetPickerOpen && (
+        <Suspense fallback={null}>
+          <AssetLibraryModal
+            open={assetPickerOpen}
+            initialTab={assetPickerTab}
+            books={books}
+            puzzles={puzzles}
+            tiles={dominoTiles}
+            plans={dominoPlans}
+            snapshots={cards}
+            canvasNodes={canvasNodes}
+            onClose={() => setAssetPickerOpen(false)}
+            onDropAsset={handleDropMetaAsset}
+            onFocusNode={(nodeId) => {
+              setPuzzleLayout('canvas');
+              window.setTimeout(() => canvasRef.current?.focusNode(nodeId), 60);
+            }}
+          />
+        </Suspense>
+      )}
 
-      {/* Optional Opt-In AI Collage & Frame Clustering Advisor Drawer */}
-      <CanvasAdvisorDrawer
-        open={advisorOpen && viewMode === 'puzzles' && puzzleLayout === 'canvas'}
-        loading={advisorLoading}
-        result={advisorResult}
-        adoptedIds={adoptedSuggestions}
-        dismissedIds={dismissedSuggestions}
-        onClose={() => setAdvisorOpen(false)}
-        onRefresh={() => void runCanvasAdvisor()}
-        onAdoptFrame={handleAdoptFrameSuggestion}
-        onAdoptLink={handleAdoptLinkSuggestion}
-        onAdoptAsset={handleAdoptAssetSuggestion}
-        onDismiss={(id) =>
-          setDismissedSuggestions((prev) => new Set(prev).add(id))
-        }
-      />
+      {/* Optional Opt-In AI Collage & Frame Clustering Advisor Drawer (lazily mounted only when open) */}
+      {advisorOpen && viewMode === 'puzzles' && puzzleLayout === 'canvas' && (
+        <Suspense fallback={null}>
+          <CanvasAdvisorDrawer
+            open={true}
+            loading={advisorLoading}
+            result={advisorResult}
+            adoptedIds={adoptedSuggestions}
+            dismissedIds={dismissedSuggestions}
+            onClose={() => setAdvisorOpen(false)}
+            onRefresh={() => void runCanvasAdvisor()}
+            onAdoptFrame={handleAdoptFrameSuggestion}
+            onAdoptLink={handleAdoptLinkSuggestion}
+            onAdoptAsset={handleAdoptAssetSuggestion}
+            onDismiss={(id) =>
+              setDismissedSuggestions((prev) => new Set(prev).add(id))
+            }
+          />
+        </Suspense>
+      )}
 
       {/* Daily Snapshot Detail Modal */}
       {selected && (
         <div
-          className="modal-backdrop-in fixed inset-0 z-40 bg-black/35 backdrop-blur-md flex items-end md:items-center justify-center p-0 md:p-4"
+          className="modal-backdrop-in fixed inset-0 z-[55] bg-black/35 backdrop-blur-md flex items-end md:items-center justify-center p-0 md:p-4"
           onClick={() => setSelected(null)}
         >
           <div
-            className="modal-sheet-in panel w-full md:max-w-xl max-h-[88vh] rounded-t-[28px] md:rounded-[28px] flex flex-col overflow-hidden"
+            className="modal-sheet-in panel w-full md:max-w-xl max-h-[88dvh] rounded-t-[28px] md:rounded-[28px] flex flex-col overflow-hidden"
+            style={{ paddingBottom: 'var(--safe-bottom)' }}
             onClick={(e) => e.stopPropagation()}
           >
             <div
@@ -2655,12 +2718,12 @@ export function CardsView() {
                       aiSummary: summary,
                       userReflection: reflection,
                     });
-                    try {
-                      await navigator.clipboard.writeText(md);
+                    const copied = await copyTextSafely(md);
+                    if (copied) {
                       showToast('已复制 Markdown 到剪贴板');
-                    } catch {
+                    } else {
                       downloadMarkdownFile(`card-${selected.dateKey}.md`, md);
-                      showToast('已下载单卡 Markdown');
+                      showToast('剪贴板受限，已改为直接下载单卡 Markdown');
                     }
                   }}
                   className="btn-ghost px-2.5 py-2 rounded-xl text-xs inline-flex items-center gap-1"
@@ -2726,12 +2789,13 @@ export function CardsView() {
       {/* Puzzle Detail Modal (Editable, Citation Jump-to-Source & Cross-Book Collisions) */}
       {selectedPuzzle && (
         <div
-          className="modal-backdrop-in fixed inset-0 z-40 bg-black/45 backdrop-blur-md flex items-end md:items-center justify-center p-0 md:p-4"
+          className="modal-backdrop-in fixed inset-0 z-[55] bg-black/45 backdrop-blur-md flex items-end md:items-center justify-center p-0 md:p-4"
           onClick={() => setSelectedPuzzle(null)}
         >
           <div
             key={selectedPuzzle.id}
-            className="modal-sheet-in panel w-full md:max-w-xl max-h-[88vh] rounded-t-[28px] md:rounded-[28px] flex flex-col overflow-hidden"
+            className="modal-sheet-in panel w-full md:max-w-xl max-h-[88dvh] rounded-t-[28px] md:rounded-[28px] flex flex-col overflow-hidden"
+            style={{ paddingBottom: 'var(--safe-bottom)' }}
             onClick={(e) => e.stopPropagation()}
           >
             <div

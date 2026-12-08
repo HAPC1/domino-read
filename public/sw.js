@@ -1,4 +1,4 @@
-const CACHE_NAME = 'domino-read-shell-v5';
+const CACHE_NAME = 'domino-read-shell-v8';
 const APP_SHELL = ['/', '/index.html', '/manifest.webmanifest', '/icon-v2.svg'];
 
 self.addEventListener('install', (event) => {
@@ -34,42 +34,75 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
 
-  // Network-first for HTML navigation & hashed JS/CSS chunks so updates never stall
-  if (req.mode === 'navigate' || url.pathname.startsWith('/assets/')) {
+  // Cache-first for Vite content-hashed immutable /assets/* chunks (<5ms repeat & lazy tab switches)
+  if (url.pathname.startsWith('/assets/')) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req)
+          .then((res) => {
+            if (res.ok) {
+              const copy = res.clone();
+              event.waitUntil(
+                caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)),
+              );
+            }
+            return res;
+          })
+          .catch(() => Response.error());
+      }),
+    );
+    return;
+  }
+
+  // Network-first for HTML navigation so fresh deploys take effect immediately
+  if (req.mode === 'navigate') {
     event.respondWith(
       fetch(req)
         .then((res) => {
           if (res.ok) {
             const copy = res.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+            const htmlCopy = res.clone();
+            event.waitUntil(
+              caches.open(CACHE_NAME).then((cache) =>
+                Promise.all([
+                  cache.put(req, copy),
+                  cache.put('/index.html', htmlCopy),
+                ]),
+              ),
+            );
           }
           return res;
         })
         .catch(async () => {
           const cached = await caches.match(req);
           if (cached) return cached;
-          if (req.mode === 'navigate') {
-            return (await caches.match('/index.html')) || Response.error();
-          }
-          return Response.error();
+          return (await caches.match('/index.html')) || Response.error();
         }),
     );
     return;
   }
 
+  // Stale-while-revalidate for icons, manifest & other same-origin static files
   event.respondWith(
     caches.match(req).then((cached) => {
       const networkFetch = fetch(req)
         .then((res) => {
           if (res.ok) {
             const copy = res.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+            event.waitUntil(
+              caches.open(CACHE_NAME).then((cache) => cache.put(req, copy)),
+            );
           }
           return res;
         })
-        .catch(() => cached);
+        .catch(() => cached || Response.error());
 
-      return cached || networkFetch;
+      if (cached) {
+        event.waitUntil(networkFetch.catch(() => undefined));
+        return cached;
+      }
+      return networkFetch;
     }),
   );
 });

@@ -59,6 +59,12 @@ export function AIEvalLabModal({
   const autoTriggeredRef = useRef(false);
 
   useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
     if (!open) {
       autoTriggeredRef.current = false;
       return;

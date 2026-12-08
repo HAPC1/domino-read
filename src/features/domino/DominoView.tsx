@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -49,14 +49,15 @@ import {
   formatDurationMinutes,
 } from '../../utils/date';
 import { downloadMarkdownFile } from '../../utils/markdown';
-import {
-  buildPlanBookletMarkdown,
-  exportPlanGraduationPoster,
-} from '../../utils/poster';
 import { compressAndCropPlanImage } from '../../utils/puzzle';
-import { Domino3DStage } from './Domino3DStage';
 import { DominoCard } from './DominoCard';
-import { DominoReplayModal } from './DominoReplayModal';
+
+const Domino3DStage = lazy(() =>
+  import('./Domino3DStage').then((m) => ({ default: m.Domino3DStage })),
+);
+const DominoReplayModal = lazy(() =>
+  import('./DominoReplayModal').then((m) => ({ default: m.DominoReplayModal })),
+);
 
 const PRESET_GRIDS = [
   { label: '7 天 (1×7)', days: 7, cols: 7 },
@@ -137,17 +138,28 @@ export function DominoView() {
       .equals(planId)
       .sortBy('tileIndex');
 
+    const now = Date.now();
+    const updates: Array<{ id: string; status: DominoTile['status'] }> = [];
     for (const t of planTiles) {
       if (
         t.dateKey < today &&
         (t.status === 'locked' || t.status === 'draft')
       ) {
-        await db.dominoTiles.update(t.id, { status: 'missed' });
+        updates.push({ id: t.id, status: 'missed' });
         t.status = 'missed';
+        t.updatedAt = now;
       } else if (t.dateKey === today && t.status === 'locked') {
-        await db.dominoTiles.update(t.id, { status: 'draft' });
+        updates.push({ id: t.id, status: 'draft' });
         t.status = 'draft';
+        t.updatedAt = now;
       }
+    }
+    if (updates.length > 0) {
+      await db.transaction('rw', db.dominoTiles, async () => {
+        for (const u of updates) {
+          await db.dominoTiles.update(u.id, { status: u.status, updatedAt: now });
+        }
+      });
     }
     return planTiles;
   }, []);
@@ -361,30 +373,57 @@ export function DominoView() {
     showToast('已设为无负罪感休息日');
   }
 
+  const makeupBusyRef = useRef(false);
+  const topplePlanIdRef = useRef<string | null>(null);
+
   async function handleMakeupTile(tile: DominoTile) {
-    if (!activePlan) return;
-    if (activePlan.makeupWordPool < activePlan.makeupWordThreshold) {
-      showToast(
-        `补签字数池还差 ${activePlan.makeupWordThreshold - activePlan.makeupWordPool} 字`,
+    if (!activePlan || makeupBusyRef.current) return;
+    makeupBusyRef.current = true;
+    const planId = activePlan.id;
+    try {
+      const outcome = await db.transaction(
+        'rw',
+        db.readingPlans,
+        db.dominoTiles,
+        async () => {
+          const freshPlan = await db.readingPlans.get(planId);
+          const freshTile = await db.dominoTiles.get(tile.id);
+          if (!freshPlan || !freshTile || freshTile.status !== 'missed') {
+            return { ok: false as const, reason: 'already_lit' as const };
+          }
+          const threshold = freshPlan.makeupWordThreshold || 2500;
+          const pool = freshPlan.makeupWordPool || 0;
+          if (pool < threshold) {
+            return { ok: false as const, reason: 'insufficient' as const, lacking: threshold - pool };
+          }
+          const now = Date.now();
+          await db.readingPlans.update(planId, {
+            makeupWordPool: pool - threshold,
+            updatedAt: now,
+          });
+          await db.dominoTiles.update(tile.id, {
+            status: 'lit',
+            isFlipped: true,
+            updatedAt: now,
+          });
+          return { ok: true as const, threshold };
+        },
       );
-      return;
+
+      if (!outcome.ok) {
+        if (outcome.reason === 'insufficient') {
+          showToast(`补签字数池还差 ${outcome.lacking} 字`);
+        }
+        return;
+      }
+
+      if (soundEnabled) playDominoClack(tile.tileIndex);
+      setSelectedTile(null);
+      await loadPlans(planId);
+      showToast(`消耗 ${outcome.threshold} 字完成补签点亮`);
+    } finally {
+      makeupBusyRef.current = false;
     }
-    const nextPool = activePlan.makeupWordPool - activePlan.makeupWordThreshold;
-    await db.transaction('rw', db.readingPlans, db.dominoTiles, async () => {
-      await db.readingPlans.update(activePlan.id, {
-        makeupWordPool: nextPool,
-        updatedAt: Date.now(),
-      });
-      await db.dominoTiles.update(tile.id, {
-        status: 'lit',
-        isFlipped: true,
-        updatedAt: Date.now(),
-      });
-    });
-    if (soundEnabled) playDominoClack(tile.tileIndex);
-    setSelectedTile(null);
-    await loadPlans(activePlan.id);
-    showToast(`消耗 ${activePlan.makeupWordThreshold} 字完成补签点亮`);
   }
 
   async function loadPlanContextMaps(planTiles: DominoTile[]) {
@@ -432,6 +471,7 @@ export function DominoView() {
 
     if (stageMode === '3d') {
       // Launch uninterrupted 3-stage Three.js cinematic camera + physical gravity cascade!
+      topplePlanIdRef.current = activePlan.id;
       setHasToppled3D(true);
       setToppleTrigger((n) => n + 1);
       return;
@@ -480,8 +520,9 @@ export function DominoView() {
 
   async function handle3DToppleComplete() {
     setToppling(false);
-    if (!activePlan) return;
-    const isFullCompletion = completedCount === tiles.length;
+    if (!activePlan || tiles.length === 0) return;
+    if (topplePlanIdRef.current && topplePlanIdRef.current !== activePlan.id) return;
+    const isFullCompletion = tiles.length > 0 && completedCount === tiles.length;
     if (isFullCompletion) {
       await db.transaction('rw', db.readingPlans, db.dominoTiles, async () => {
         for (const t of tiles) {
@@ -550,19 +591,37 @@ export function DominoView() {
           </button>
         </div>
       ) : stageMode === '3d' ? (
-        <Domino3DStage
-          plan={activePlan}
-          tiles={tiles}
-          darkMode={darkMode}
-          soundEnabled={soundEnabled}
-          toppleTrigger={toppleTrigger}
-          resetTrigger={resetTrigger}
-          cameraPresetRequest={cameraPresetReq}
-          onCameraModeChange={setCameraMode3D}
-          onHoverInfoChange={setHoverInfo3D}
-          onSelectTile={(t) => void openTileDetail(t)}
-          onToppleComplete={() => void handle3DToppleComplete()}
-        />
+        <Suspense
+          fallback={
+            <div className="w-full h-dvh flex items-center justify-center">
+              <div className="inline-flex items-center gap-2.5 px-4 py-2 rounded-full panel-subtle text-xs font-medium opacity-75">
+                <span
+                  className="w-2 h-2 rounded-full animate-pulse"
+                  style={{ backgroundColor: 'var(--accent)' }}
+                />
+                <span>正在布置 3D 多米诺展台…</span>
+              </div>
+            </div>
+          }
+        >
+          <Domino3DStage
+            plan={activePlan}
+            tiles={tiles}
+            darkMode={darkMode}
+            soundEnabled={soundEnabled}
+            toppleTrigger={toppleTrigger}
+            resetTrigger={resetTrigger}
+            cameraPresetRequest={cameraPresetReq}
+            onCameraModeChange={setCameraMode3D}
+            onHoverInfoChange={setHoverInfo3D}
+            onSelectTile={(t) => void openTileDetail(t)}
+            onToppleComplete={() => void handle3DToppleComplete()}
+            onWebGLUnavailable={() => {
+              setStageMode('2d');
+              showToast('当前设备 WebGL 受限，已自动切换至 2D 骨牌墙');
+            }}
+          />
+        </Suspense>
       ) : (
         /* Full-Viewport Scrollable 2D Ceramic Wall Fallback */
         <div className="w-full h-dvh overflow-y-auto px-4 sm:px-8 lg:px-12 pt-8 sm:pt-12 pb-52">
@@ -978,13 +1037,14 @@ export function DominoView() {
       {/* Create Plan Modal */}
       {showCreate && (
         <div
-          className="modal-backdrop-in fixed inset-0 z-40 bg-black/35 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="modal-backdrop-in fixed inset-0 z-[55] bg-black/35 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4"
           onClick={() => setShowCreate(false)}
         >
           <form
             onSubmit={handleCreatePlan}
             onClick={(e) => e.stopPropagation()}
-            className="modal-sheet-in panel w-full sm:max-w-md rounded-t-[28px] sm:rounded-[28px] p-5 sm:p-6 space-y-4 max-h-[88vh] overflow-y-auto"
+            className="modal-sheet-in panel w-full sm:max-w-md rounded-t-[28px] sm:rounded-[28px] p-5 sm:p-6 space-y-4 max-h-[88dvh] overflow-y-auto"
+            style={{ paddingBottom: 'max(var(--safe-bottom), 20px)' }}
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold">新建多米诺阅读计划</h3>
@@ -1163,13 +1223,14 @@ export function DominoView() {
       {/* Edit Plan Modal */}
       {showEditPlan && activePlan && (
         <div
-          className="modal-backdrop-in fixed inset-0 z-40 bg-black/35 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="modal-backdrop-in fixed inset-0 z-[55] bg-black/35 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4"
           onClick={() => setShowEditPlan(false)}
         >
           <form
             onSubmit={handleSavePlanEdit}
             onClick={(e) => e.stopPropagation()}
-            className="modal-sheet-in panel w-full sm:max-w-md rounded-t-[28px] sm:rounded-[28px] p-5 sm:p-6 space-y-4 max-h-[88vh] overflow-y-auto"
+            className="modal-sheet-in panel w-full sm:max-w-md rounded-t-[28px] sm:rounded-[28px] p-5 sm:p-6 space-y-4 max-h-[88dvh] overflow-y-auto"
+            style={{ paddingBottom: 'max(var(--safe-bottom), 20px)' }}
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold">编辑计划设置</h3>
@@ -1334,11 +1395,12 @@ export function DominoView() {
 
         return (
           <div
-            className="modal-backdrop-in fixed inset-0 z-40 bg-black/35 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4"
+            className="modal-backdrop-in fixed inset-0 z-[55] bg-black/35 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4"
             onClick={() => setSelectedTile(null)}
           >
             <div
-              className="modal-sheet-in panel w-full sm:max-w-md rounded-t-[28px] sm:rounded-[28px] p-5 sm:p-6 space-y-4 max-h-[86vh] overflow-y-auto"
+              className="modal-sheet-in panel w-full sm:max-w-md rounded-t-[28px] sm:rounded-[28px] p-5 sm:p-6 space-y-4 max-h-[86dvh] overflow-y-auto"
+              style={{ paddingBottom: 'max(var(--safe-bottom), 20px)' }}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-start justify-between gap-2">
@@ -1553,11 +1615,12 @@ export function DominoView() {
       {/* Timeline & Knowledge Booklet Modal */}
       {showBooklet && activePlan && (
         <div
-          className="modal-backdrop-in fixed inset-0 z-40 bg-black/35 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4"
+          className="modal-backdrop-in fixed inset-0 z-[55] bg-black/35 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4"
           onClick={() => setShowBooklet(false)}
         >
           <div
-            className="modal-sheet-in panel w-full sm:max-w-lg max-h-[86vh] rounded-t-[28px] sm:rounded-[28px] flex flex-col overflow-hidden"
+            className="modal-sheet-in panel w-full sm:max-w-lg max-h-[86dvh] rounded-t-[28px] sm:rounded-[28px] flex flex-col overflow-hidden"
+            style={{ paddingBottom: 'var(--safe-bottom)' }}
             onClick={(e) => e.stopPropagation()}
           >
             <div
@@ -1577,13 +1640,15 @@ export function DominoView() {
                 <button
                   type="button"
                   onClick={() => {
-                    exportPlanGraduationPoster({
-                      plan: activePlan,
-                      tiles,
-                      puzzlesById: planPuzzlesMap,
-                      snapshotsByDate: planSnapshotsMap,
+                    void import('../../utils/poster').then(({ exportPlanGraduationPoster }) => {
+                      exportPlanGraduationPoster({
+                        plan: activePlan,
+                        tiles,
+                        puzzlesById: planPuzzlesMap,
+                        snapshotsByDate: planSnapshotsMap,
+                      });
+                      showToast('已生成计划结业长图海报 PNG');
                     });
-                    showToast('已生成计划结业长图海报 PNG');
                   }}
                   className="btn-ghost px-2.5 py-1.5 rounded-xl text-xs inline-flex items-center gap-1"
                   title="导出计划结业长图海报 PNG"
@@ -1594,16 +1659,18 @@ export function DominoView() {
                 <button
                   type="button"
                   onClick={() => {
-                    const md = buildPlanBookletMarkdown(
-                      activePlan,
-                      tiles,
-                      planPuzzlesMap,
-                    );
-                    downloadMarkdownFile(
-                      `${activePlan.title}-booklet.md`,
-                      md,
-                    );
-                    showToast('已导出《阅读知识册》Markdown');
+                    void import('../../utils/poster').then(({ buildPlanBookletMarkdown }) => {
+                      const md = buildPlanBookletMarkdown(
+                        activePlan,
+                        tiles,
+                        planPuzzlesMap,
+                      );
+                      downloadMarkdownFile(
+                        `${activePlan.title}-booklet.md`,
+                        md,
+                      );
+                      showToast('已导出《阅读知识册》Markdown');
+                    });
                   }}
                   className="btn-primary px-3 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1"
                 >
@@ -1671,33 +1738,39 @@ export function DominoView() {
 
       {/* Domino Filmstrip Timeline Replay Modal */}
       {showReplay && activePlan && (
-        <DominoReplayModal
-          plan={activePlan}
-          tiles={tiles}
-          puzzlesById={planPuzzlesMap}
-          snapshotsByDate={planSnapshotsMap}
-          bookTitlesById={bookTitlesMap}
-          initialSoundEnabled={soundEnabled}
-          onClose={() => setShowReplay(false)}
-          onExportPoster={() => {
-            exportPlanGraduationPoster({
-              plan: activePlan,
-              tiles,
-              puzzlesById: planPuzzlesMap,
-              snapshotsByDate: planSnapshotsMap,
-            });
-            showToast('已生成并下载计划结业长图海报 PNG');
-          }}
-          onExportMarkdown={() => {
-            const md = buildPlanBookletMarkdown(
-              activePlan,
-              tiles,
-              planPuzzlesMap,
-            );
-            downloadMarkdownFile(`${activePlan.title}-booklet.md`, md);
-            showToast('已导出《阅读知识册》Markdown');
-          }}
-        />
+        <Suspense fallback={null}>
+          <DominoReplayModal
+            plan={activePlan}
+            tiles={tiles}
+            puzzlesById={planPuzzlesMap}
+            snapshotsByDate={planSnapshotsMap}
+            bookTitlesById={bookTitlesMap}
+            initialSoundEnabled={soundEnabled}
+            onClose={() => setShowReplay(false)}
+            onExportPoster={() => {
+              void import('../../utils/poster').then(({ exportPlanGraduationPoster }) => {
+                exportPlanGraduationPoster({
+                  plan: activePlan,
+                  tiles,
+                  puzzlesById: planPuzzlesMap,
+                  snapshotsByDate: planSnapshotsMap,
+                });
+                showToast('已生成并下载计划结业长图海报 PNG');
+              });
+            }}
+            onExportMarkdown={() => {
+              void import('../../utils/poster').then(({ buildPlanBookletMarkdown }) => {
+                const md = buildPlanBookletMarkdown(
+                  activePlan,
+                  tiles,
+                  planPuzzlesMap,
+                );
+                downloadMarkdownFile(`${activePlan.title}-booklet.md`, md);
+                showToast('已导出《阅读知识册》Markdown');
+              });
+            }}
+          />
+        </Suspense>
       )}
     </section>
   );

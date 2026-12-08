@@ -1,5 +1,6 @@
 import type { AIConfig } from '../types/domino';
 import { createId } from '../utils/date';
+import { redactSecrets } from '../utils/sanitize';
 import { requestChatCompletionStream, resolveTaskModel, type StreamMetrics } from './ai';
 import {
   aggregateEvalRun,
@@ -135,14 +136,12 @@ export async function runAIEvalSuite(
       if (signal?.aborted) {
         throw new Error('已取消评测');
       }
-      results.push(
-        scoreEvalCase(
-          c,
-          '',
-          capturedMetrics,
-          err instanceof Error ? err.message : '请求异常',
-        ),
-      );
+      const rawErr = err instanceof Error ? err.message : '请求异常';
+      const safeErr = redactSecrets(rawErr, [
+        config.apiKey,
+        ...(config.profiles?.map((p) => p.apiKey) ?? []),
+      ]);
+      results.push(scoreEvalCase(c, '', capturedMetrics, safeErr));
     }
   }
 

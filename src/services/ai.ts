@@ -1,11 +1,20 @@
+import pRetry, { AbortError } from 'p-retry';
+import type { z } from 'zod';
 import { cloud, CloudError } from '../lib/domino-cloud';
 import { useAppStore } from '../store/useAppStore';
 import type { AIConfig, ChatTurnSnapshot } from '../types/domino';
+import { redactSecrets, validateAIBaseUrl } from '../utils/sanitize';
 import {
   createThinkStreamSplitter,
   extractReasoningAndAnswer,
   parseStructuredJson,
 } from './aiPrompts';
+import {
+  ChapterOutlineSchema,
+  DailyDigestSchema,
+  DistilledPuzzleSchema,
+  UserPreferencesSchema,
+} from './aiSchemas';
 
 export interface DailyDigestResult {
   headline: string;
@@ -41,8 +50,36 @@ export interface CompletionExtraOptions {
   maxTokens?: number;
 }
 
-function formatHttpError(status: number, errText: string): string {
-  const snippet = errText.replace(/\s+/g, ' ').trim().slice(0, 140);
+function collectConfigSecrets(config: AIConfig): string[] {
+  const secrets: string[] = [];
+  if (config.apiKey?.trim()) secrets.push(config.apiKey.trim());
+  if (Array.isArray(config.profiles)) {
+    for (const p of config.profiles) {
+      if (p?.apiKey?.trim()) secrets.push(p.apiKey.trim());
+    }
+  }
+  return secrets;
+}
+
+function getValidatedEndpoint(config: AIConfig, suffix: string): string {
+  const currentOrigin =
+    typeof window !== 'undefined' ? window.location.origin : undefined;
+  const check = validateAIBaseUrl(config.baseUrl, currentOrigin);
+  if (!check.valid || !check.normalized) {
+    throw new Error(check.reason || '模型接口 Base URL 无效，请检查设置。');
+  }
+  return `${check.normalized}${suffix}`;
+}
+
+function formatHttpError(
+  status: number,
+  errText: string,
+  knownSecrets?: string[],
+): string {
+  const snippet = redactSecrets(errText, knownSecrets)
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 140);
   if (status === 401) {
     return `认证失败 (401)：请检查 API Key 是否正确或已过期。${snippet ? `(${snippet})` : ''}`;
   }
@@ -202,7 +239,7 @@ export async function requestChatCompletion(
     return null;
   }
 
-  const endpoint = `${config.baseUrl.replace(/\/$/, '')}/chat/completions`;
+  const endpoint = getValidatedEndpoint(config, '/chat/completions');
   const { signal, cleanup, isTimedOut, isUserAborted } = createCombinedSignal(
     externalSignal,
     timeoutMs,
@@ -238,7 +275,7 @@ export async function requestChatCompletion(
   try {
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      throw new Error(formatHttpError(res.status, errText));
+      throw new Error(formatHttpError(res.status, errText, collectConfigSecrets(config)));
     }
 
     const data = (await res.json()) as {
@@ -342,7 +379,7 @@ export async function requestChatCompletionStream(
     return null;
   }
 
-  const endpoint = `${config.baseUrl.replace(/\/$/, '')}/chat/completions`;
+  const endpoint = getValidatedEndpoint(config, '/chat/completions');
   const { signal, cleanup, isTimedOut, isUserAborted } = createCombinedSignal(
     options.signal,
     options.timeoutMs ?? 45000,
@@ -372,7 +409,7 @@ export async function requestChatCompletionStream(
   if (!res.ok) {
     cleanup();
     const errText = await res.text().catch(() => '');
-    throw new Error(formatHttpError(res.status, errText));
+    throw new Error(formatHttpError(res.status, errText, collectConfigSecrets(config)));
   }
 
   const contentType = res.headers.get('content-type') || '';
@@ -532,23 +569,55 @@ async function requestStructuredJsonWithRepair<T>(
   systemPrompt: string,
   userPrompt: string,
   schemaHint: string,
+  schema: z.ZodType<T>,
   timeoutMs = 30000,
   signal?: AbortSignal,
 ): Promise<{ parsed: T | null; raw: string | null }> {
   const extractionTemp = config.extractionTemperature ?? 0.2;
-  const raw = await requestChatCompletion(
-    config,
-    [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt },
-    ],
-    timeoutMs,
-    signal,
-    { useFastModel: true, temperature: extractionTemp },
-  );
+
+  const callWithRetry = () =>
+    pRetry(
+      async () => {
+        try {
+          return await requestChatCompletion(
+            config,
+            [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userPrompt },
+            ],
+            timeoutMs,
+            signal,
+            { useFastModel: true, temperature: extractionTemp },
+          );
+        } catch (err) {
+          if (
+            signal?.aborted ||
+            (err instanceof CloudError && (err.status === 401 || err.status === 403 || err.status === 400))
+          ) {
+            throw new AbortError(err instanceof Error ? err : new Error(String(err)));
+          }
+          throw err;
+        }
+      },
+      {
+        retries: 1,
+        minTimeout: 600,
+        maxTimeout: 1600,
+        signal,
+      },
+    );
+
+  const raw = await callWithRetry();
   if (!raw) return { parsed: null, raw: null };
 
-  const firstTry = parseStructuredJson<T>(raw);
+  const validateRaw = (text: string): T | null => {
+    const obj = parseStructuredJson<unknown>(text);
+    if (!obj) return null;
+    const checked = schema.safeParse(obj);
+    return checked.success ? checked.data : null;
+  };
+
+  const firstTry = validateRaw(raw);
   if (firstTry) return { parsed: firstTry, raw };
 
   // Lightweight 1-shot JSON repair pass before falling back to line-prefix parsing
@@ -571,7 +640,7 @@ async function requestStructuredJsonWithRepair<T>(
       { useFastModel: true, temperature: 0.1 },
     );
     if (repaired) {
-      const secondTry = parseStructuredJson<T>(repaired);
+      const secondTry = validateRaw(repaired);
       if (secondTry) return { parsed: secondTry, raw: repaired };
     }
   } catch {
@@ -607,15 +676,12 @@ export async function summarizeDailyThought(
       : '（无）',
   ].join('\n');
 
-  const { parsed, raw } = await requestStructuredJsonWithRepair<{
-    headline?: string;
-    points?: string[];
-    summary?: string;
-  }>(
+  const { parsed, raw } = await requestStructuredJsonWithRepair(
     config,
     '你是一位克制、敏锐的阅读复盘助手，严格输出合法 JSON，禁用空泛八股文。',
     prompt,
     '{"headline":"string","points":["string","string","string"]}',
+    DailyDigestSchema,
   );
 
   if (parsed?.headline) {
@@ -687,11 +753,12 @@ export async function distillPuzzleFromChat(
   let parsed: Partial<DistilledPuzzleResult> | null = null;
   let raw: string | null = null;
   try {
-    const res = await requestStructuredJsonWithRepair<Partial<DistilledPuzzleResult>>(
+    const res = await requestStructuredJsonWithRepair(
       config,
       '你是一位精准克制的阅读笔记提炼器，严格忠于对话内容，仅输出合法 JSON。',
       prompt,
       '{"topicTitle":"string","tags":["string"],"aiSummary":"string","insights":["string"]}',
+      DistilledPuzzleSchema,
     );
     parsed = res.parsed;
     raw = res.raw;
@@ -835,13 +902,12 @@ export async function distillUserPreferences(
   let parsed: { items?: Array<{ category?: string; content?: string }> } | null = null;
   let raw: string | null = null;
   try {
-    const res = await requestStructuredJsonWithRepair<{
-      items?: Array<{ category?: string; content?: string }>;
-    }>(
+    const res = await requestStructuredJsonWithRepair(
       config,
       '你是一位精准提炼用户阅读偏好的助手，只输出简短客观的合法 JSON。',
       prompt,
       '{"items":[{"category":"preference"|"insight","content":"string"}]}',
+      UserPreferencesSchema,
     );
     parsed = res.parsed;
     raw = res.raw;
@@ -851,6 +917,10 @@ export async function distillUserPreferences(
 
   if (parsed && Array.isArray(parsed.items)) {
     const valid = parsed.items
+      .filter(
+        (item): item is { category?: string; content?: string } =>
+          Boolean(item && typeof item === 'object'),
+      )
       .map((item) => ({
         category: (item.category === 'preference' ? 'preference' : 'insight') as
           | 'preference'
@@ -893,7 +963,12 @@ export async function requestEmbeddings(
     return null;
   }
 
-  const endpoint = `${config.baseUrl.replace(/\/$/, '')}/embeddings`;
+  let endpoint: string;
+  try {
+    endpoint = getValidatedEndpoint(config, '/embeddings');
+  } catch {
+    return null;
+  }
   const { signal, cleanup } = createCombinedSignal(undefined, timeoutMs);
 
   try {
@@ -973,14 +1048,12 @@ export async function generateChapterOutline(
     excerpt,
   ].join('\n');
 
-  const { parsed, raw } = await requestStructuredJsonWithRepair<{
-    summary?: string;
-    keyPoints?: string[];
-  }>(
+  const { parsed, raw } = await requestStructuredJsonWithRepair(
     config,
     '你是一位擅长提炼书籍目录结构的阅读助手，严格忠于原文并仅输出合法 JSON。',
     prompt,
     '{"summary":"string","keyPoints":["string","string","string"]}',
+    ChapterOutlineSchema,
     35000,
     signal,
   );

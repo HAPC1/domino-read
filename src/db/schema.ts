@@ -80,3 +80,66 @@ export class DominoReadDB extends Dexie {
 }
 
 export const db = new DominoReadDB();
+
+let suppressDirtyDepth = 0;
+let dirtyQueued = false;
+const mutationListeners = new Set<() => void>();
+
+function notifyLocalMutation(): void {
+  if (suppressDirtyDepth > 0 || dirtyQueued) return;
+  dirtyQueued = true;
+  queueMicrotask(() => {
+    dirtyQueued = false;
+    for (const listener of mutationListeners) {
+      try {
+        listener();
+      } catch {
+        // ignore listener errors
+      }
+    }
+  });
+}
+
+/**
+ * Executes a DB operation (e.g. initial seed, cloud pull, clear-all) without marking
+ * local state as dirty (`cloudPending`).
+ */
+export async function runWithoutDirtyTracking<T>(fn: () => Promise<T>): Promise<T> {
+  suppressDirtyDepth += 1;
+  try {
+    return await fn();
+  } finally {
+    suppressDirtyDepth = Math.max(0, suppressDirtyDepth - 1);
+  }
+}
+
+export function subscribeLocalMutations(listener: () => void): () => void {
+  mutationListeners.add(listener);
+  return () => {
+    mutationListeners.delete(listener);
+  };
+}
+
+const SYNCED_TABLES = [
+  db.books,
+  db.readingPlans,
+  db.dominoTiles,
+  db.dailyThoughtSnapshots,
+  db.puzzles,
+  db.userMemories,
+  db.canvasNodes,
+  db.canvasEdges,
+  db.canvasStrokes,
+] as const;
+
+for (const table of SYNCED_TABLES) {
+  table.hook('creating', () => {
+    notifyLocalMutation();
+  });
+  table.hook('updating', () => {
+    notifyLocalMutation();
+  });
+  table.hook('deleting', () => {
+    notifyLocalMutation();
+  });
+}

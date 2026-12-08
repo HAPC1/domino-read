@@ -10,6 +10,7 @@ import {
   Sparkles,
   Square,
 } from 'lucide-react';
+import { useVirtualKeyboardOpen } from '../../hooks/useVirtualKeyboardOpen';
 import { useVoiceInput } from '../../hooks/useVoiceInput';
 import {
   PuzzleDropSealOverlay,
@@ -47,6 +48,7 @@ interface PaperBookAIViewProps {
  */
 export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
   const { aiConfig, readingSkills, setTab, showToast } = useAppStore();
+  const keyboardOpen = useVirtualKeyboardOpen();
   const [bookTitle, setBookTitle] = useState('');
   const [recentBooks, setRecentBooks] = useState<BookRecord[]>([]);
   const [chatHistory, setChatHistory] = useState<ChatTurnSnapshot[]>([]);
@@ -282,7 +284,15 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
   }
 
   return (
-    <section className="max-w-3xl mx-auto flex flex-col h-[calc(100dvh-110px)] space-y-4">
+    <section
+      className="w-full h-dvh max-w-3xl mx-auto flex flex-col px-3 sm:px-6 gap-3 overflow-hidden"
+      style={{
+        paddingTop: 'max(var(--safe-top), 14px)',
+        paddingBottom: keyboardOpen
+          ? 'max(var(--safe-bottom), 10px)'
+          : 'calc(max(var(--safe-bottom), 16px) + 72px)',
+      }}
+    >
       <PuzzleDropSealOverlay
         ceremony={sealedCeremony}
         onDone={() => setSealedCeremony(null)}

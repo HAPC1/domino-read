@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
   ArrowUpRight,
   BookOpen,
@@ -90,7 +90,7 @@ export const STICKER_FRAMES: Array<{ id: StickerFrameStyle; label: string }> = [
   { id: 'rounded', label: '圆角' },
 ];
 
-export function CanvasNodeCard({
+export const CanvasNodeCard = memo(function CanvasNodeCard({
   node,
   puzzle,
   book,
@@ -169,7 +169,9 @@ export function CanvasNodeCard({
                 : node.type === 'frame'
                   ? 'lilac'
                   : 'butter';
-    const t = CARD_TONES[toneKey];
+    const t = Object.prototype.hasOwnProperty.call(CARD_TONES, toneKey)
+      ? CARD_TONES[toneKey]
+      : CARD_TONES.butter;
     bg = darkMode ? t.bgDark : t.bgLight;
     border = darkMode ? t.borderDark : t.borderLight;
     ink = darkMode ? t.inkDark : t.inkLight;
@@ -354,6 +356,7 @@ export function CanvasNodeCard({
           width: node.width || 210,
           zIndex: isDragging ? 90 : isSelected ? 65 : Math.max(12, node.zIndex || 15),
           pointerEvents: lens === 'annotate' ? 'none' : 'auto',
+          contain: 'layout style',
         }}
       >
         {isLocked && (
@@ -364,7 +367,7 @@ export function CanvasNodeCard({
               e.stopPropagation();
               onUpdateNode(node.id, { locked: false });
             }}
-            className="hit-expand-abs absolute top-1.5 right-1.5 z-30 w-6 h-6 rounded-full flex items-center justify-center shadow-sm backdrop-blur-md transition hover:scale-110 cursor-pointer"
+            className="hit-expand-abs absolute top-1.5 right-1.5 z-30 w-6 h-6 rounded-full flex items-center justify-center shadow-sm transition hover:scale-110 cursor-pointer"
             style={{
               backgroundColor: 'var(--semantic-lock)',
               color: '#fff',
@@ -375,15 +378,14 @@ export function CanvasNodeCard({
           </button>
         )}
 
-        {/* Washi Tape strip for 'tape' frame */}
+        {/* Washi Tape strip for 'tape' frame (no world-space backdrop-filter) */}
         {frameStyle === 'tape' && (
           <div
             className="pointer-events-none absolute -top-2.5 left-1/2 -translate-x-1/2 w-16 h-5 rounded-xs z-20 -rotate-2"
             style={{
               backgroundColor: darkMode
-                ? 'rgba(230, 201, 130, 0.34)'
-                : 'rgba(224, 198, 140, 0.62)',
-              backdropFilter: 'blur(2px)',
+                ? 'rgba(230, 201, 130, 0.36)'
+                : 'rgba(224, 198, 140, 0.68)',
               boxShadow: '0 1px 3px rgba(0,0,0,0.08)',
             }}
           />
@@ -524,9 +526,8 @@ export function CanvasNodeCard({
         transformOrigin: 'top left',
         transform: `translate3d(${node.x}px, ${node.y}px, 0) rotate(${isDragging ? 0 : rot}deg) scale(${scaleFactor})`,
         opacity: isDimmed ? 0.34 : 1,
-        transition: isDragging
-          ? 'box-shadow 0.16s ease'
-          : 'opacity 0.22s ease, box-shadow 0.2s ease',
+        transition: isDragging ? 'none' : 'opacity 0.2s ease',
+        contain: 'layout style',
         width: baseW,
         height: hasExplicitHeight ? baseH : undefined,
         backgroundColor: bg,
@@ -1179,4 +1180,4 @@ export function CanvasNodeCard({
       )}
     </div>
   );
-}
+});

@@ -18,6 +18,7 @@ interface Domino3DStageProps {
   onHoverInfoChange?: (info: string | null) => void;
   onSelectTile: (tile: DominoTile) => void;
   onToppleComplete?: () => void;
+  onWebGLUnavailable?: () => void;
 }
 
 // Aesop Nordic Terracotta, Eucalyptus Ceramic, Walnut & Matte Stoneware Palette
@@ -492,8 +493,11 @@ export function Domino3DStage({
   onHoverInfoChange,
   onSelectTile,
   onToppleComplete,
+  onWebGLUnavailable,
 }: Domino3DStageProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const onWebGLUnavailableRef = useRef(onWebGLUnavailable);
+  onWebGLUnavailableRef.current = onWebGLUnavailable;
 
   const soundEnabledRef = useRef(soundEnabled);
   soundEnabledRef.current = soundEnabled;
@@ -558,12 +562,26 @@ export function Domino3DStage({
     let viewH = container.clientHeight || 420;
     const camera = new THREE.PerspectiveCamera(FOV_DEG, viewW / viewH, 0.1, 140);
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: false,
-      powerPreference: 'high-performance',
-    });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const isTouchOrCompact =
+      window.innerWidth < 900 ||
+      (typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: coarse)').matches);
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !isTouchOrCompact,
+        alpha: false,
+        powerPreference: 'default',
+        preserveDrawingBuffer: true,
+      });
+    } catch {
+      onWebGLUnavailableRef.current?.();
+      return;
+    }
+    renderer.setPixelRatio(
+      Math.min(window.devicePixelRatio || 1, isTouchOrCompact ? 1.5 : 2),
+    );
     renderer.setSize(viewW, viewH);
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -571,6 +589,12 @@ export function Domino3DStage({
     renderer.toneMappingExposure = darkMode ? 1.02 : 0.96;
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      onWebGLUnavailableRef.current?.();
+    };
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost, false);
 
     // Controlled Studio PMREM Environment (silky edge sheen without white blowout)
     const pmrem = new THREE.PMREMGenerator(renderer);
@@ -598,7 +622,7 @@ export function Domino3DStage({
     );
     keyLight.position.set(-7.5, 16, 9.5);
     keyLight.castShadow = true;
-    const shadowRes = window.innerWidth < 768 ? 1024 : 2048;
+    const shadowRes = isTouchOrCompact ? 1024 : 2048;
     keyLight.shadow.mapSize.set(shadowRes, shadowRes);
     keyLight.shadow.camera.near = 2;
     keyLight.shadow.camera.far = 48;
@@ -810,8 +834,11 @@ export function Domino3DStage({
       });
 
       const frontTex = drawLaserEtchedFront(tile, plan.dailyWordThreshold, darkMode);
-      const backTex = drawBackArtworkPlate(tile, rows, cols, null);
-      createdTextures.push(frontTex, backTex);
+      const backTex = plan.coverImageDataUrl
+        ? null
+        : drawBackArtworkPlate(tile, rows, cols, null);
+      createdTextures.push(frontTex);
+      if (backTex) createdTextures.push(backTex);
 
       const frontMat = new THREE.MeshStandardMaterial({
         map: frontTex,
@@ -822,6 +849,7 @@ export function Domino3DStage({
       });
 
       const backMat = new THREE.MeshStandardMaterial({
+        color: plan.coverImageDataUrl ? new THREE.Color(palette.backBg) : 0xffffff,
         map: backTex,
         bumpMap: stonewareBumpTex,
         bumpScale: 0.007,
@@ -861,7 +889,7 @@ export function Domino3DStage({
       pivot.rotation.x = initAngle;
 
       scene.add(pivot);
-      pickableMeshes.push(bodyMesh, frontPlate, backPlate);
+      pickableMeshes.push(bodyMesh);
 
       items.push({
         tile,
@@ -885,11 +913,17 @@ export function Domino3DStage({
       img.onload = () => {
         if (disposed) return;
         for (const item of items) {
+          const prevTex = item.backMat.map;
           const updatedTex = drawBackArtworkPlate(item.tile, rows, cols, img);
           createdTextures.push(updatedTex);
+          item.backMat.color.setHex(0xffffff);
           item.backMat.map = updatedTex;
           item.backMat.needsUpdate = true;
+          if (prevTex && prevTex !== updatedTex) {
+            prevTex.dispose();
+          }
         }
+        wakeLoop();
       };
       img.src = plan.coverImageDataUrl;
     }
@@ -969,6 +1003,7 @@ export function Domino3DStage({
           0.62,
         );
         waveEndTime = lastStart + 0.58;
+        wakeLoop();
       },
       startReset: () => {
         animMode = 'resetting';
@@ -987,6 +1022,7 @@ export function Domino3DStage({
           item.fallStartTime = ((maxIdx - item.index) / maxIdx) * 0.45;
           item.clacked = false;
         }
+        wakeLoop();
       },
       setPreset: (preset) => {
         animMode = 'idle';
@@ -1007,6 +1043,7 @@ export function Domino3DStage({
           camGoal.targetY = 0.32;
           camGoal.targetZ = deckCenterZ;
         }
+        wakeLoop();
       },
     };
 
@@ -1048,6 +1085,7 @@ export function Domino3DStage({
         } else {
           onHoverInfoChangeRef.current?.(null);
         }
+        wakeLoop();
       }
     }
 
@@ -1073,6 +1111,7 @@ export function Domino3DStage({
         hoveredIdx = -1;
         domEl.style.cursor = 'default';
         onHoverInfoChangeRef.current?.(null);
+        wakeLoop();
       }
     }
 
@@ -1091,15 +1130,27 @@ export function Domino3DStage({
       overheadRadius = computeFitRadius(viewW, viewH, 'overhead');
       if (animMode === 'idle') {
         camGoal.radius = activePreset === 'overhead' ? overheadRadius : isoRadius;
+        camState.radius = camGoal.radius;
       }
+      renderer.render(scene, camera);
+      wakeLoop();
     });
     ro.observe(container);
 
     let rafId = 0;
     let prevTs = performance.now();
 
-    function animate(nowTs: number) {
+    function wakeLoop() {
+      if (disposed || document.hidden || rafId !== 0) return;
+      prevTs = performance.now();
       rafId = window.requestAnimationFrame(animate);
+    }
+
+    function animate(nowTs: number) {
+      rafId = 0;
+      if (disposed || document.hidden) {
+        return;
+      }
       const dt = Math.min(0.05, (nowTs - prevTs) / 1000);
       prevTs = nowTs;
 
@@ -1199,20 +1250,52 @@ export function Domino3DStage({
       }
 
       // Crisp hardware hover elevation
+      let maxHoverDelta = 0;
       for (const item of items) {
         const goalLift = animMode === 'idle' && item.index === hoveredIdx ? 0.13 : 0;
-        item.hoverLift += (goalLift - item.hoverLift) * Math.min(1, dt * 16);
+        const diff = goalLift - item.hoverLift;
+        if (Math.abs(diff) > maxHoverDelta) maxHoverDelta = Math.abs(diff);
+        item.hoverLift += diff * Math.min(1, dt * 16);
         item.pivot.position.y = item.baseY + item.hoverLift;
       }
 
       // Silky critically-damped camera interpolation
       const damp = Math.min(1, dt * (animMode === 'toppling' ? 4.4 : 7.8));
-      camState.azimuth += (camGoal.azimuth - camState.azimuth) * damp;
-      camState.polar += (camGoal.polar - camState.polar) * damp;
-      camState.radius += (camGoal.radius - camState.radius) * damp;
-      camState.targetX += (camGoal.targetX - camState.targetX) * damp;
-      camState.targetY += (camGoal.targetY - camState.targetY) * damp;
-      camState.targetZ += (camGoal.targetZ - camState.targetZ) * damp;
+      const dAz = camGoal.azimuth - camState.azimuth;
+      const dPo = camGoal.polar - camState.polar;
+      const dRa = camGoal.radius - camState.radius;
+      const dTx = camGoal.targetX - camState.targetX;
+      const dTy = camGoal.targetY - camState.targetY;
+      const dTz = camGoal.targetZ - camState.targetZ;
+      const maxCamDelta = Math.max(
+        Math.abs(dAz),
+        Math.abs(dPo),
+        Math.abs(dRa),
+        Math.abs(dTx),
+        Math.abs(dTy),
+        Math.abs(dTz),
+      );
+      camState.azimuth += dAz * damp;
+      camState.polar += dPo * damp;
+      camState.radius += dRa * damp;
+      camState.targetX += dTx * damp;
+      camState.targetY += dTy * damp;
+      camState.targetZ += dTz * damp;
+
+      const settled =
+        animMode === 'idle' && maxHoverDelta < 0.0006 && maxCamDelta < 0.0006;
+      if (settled) {
+        camState.azimuth = camGoal.azimuth;
+        camState.polar = camGoal.polar;
+        camState.radius = camGoal.radius;
+        camState.targetX = camGoal.targetX;
+        camState.targetY = camGoal.targetY;
+        camState.targetZ = camGoal.targetZ;
+        for (const item of items) {
+          item.hoverLift = item.index === hoveredIdx ? 0.13 : 0;
+          item.pivot.position.y = item.baseY + item.hoverLift;
+        }
+      }
 
       const sinP = Math.sin(camState.polar);
       camera.position.set(
@@ -1223,13 +1306,27 @@ export function Domino3DStage({
       camera.lookAt(camState.targetX, camState.targetY, camState.targetZ);
 
       renderer.render(scene, camera);
+
+      // On-demand rendering: sleep at 0fps when camera & hover animations have settled!
+      if (!settled && !disposed && !document.hidden) {
+        rafId = window.requestAnimationFrame(animate);
+      }
     }
 
-    rafId = window.requestAnimationFrame(animate);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        wakeLoop();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    wakeLoop();
 
     return () => {
       disposed = true;
       window.cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       ro.disconnect();
       domEl.removeEventListener('pointerdown', onPointerDown);
       domEl.removeEventListener('pointermove', onPointerMove);

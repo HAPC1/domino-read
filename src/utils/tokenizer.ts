@@ -51,13 +51,90 @@ const STOP_WORDS = new Set([
   '啊',
 ]);
 
+type SegmenterLike = {
+  segment(input: string): Iterable<{ segment: string; isWordLike?: boolean }>;
+};
+
+let cachedZhSegmenter: SegmenterLike | null | undefined;
+
+function getZhWordSegmenter(): SegmenterLike | null {
+  if (cachedZhSegmenter !== undefined) return cachedZhSegmenter;
+  try {
+    const IntlWithSeg = Intl as unknown as {
+      Segmenter?: new (
+        locales?: string | string[],
+        options?: { granularity?: 'grapheme' | 'word' | 'sentence' },
+      ) => SegmenterLike;
+    };
+    if (typeof IntlWithSeg.Segmenter === 'function') {
+      cachedZhSegmenter = new IntlWithSeg.Segmenter('zh-CN', {
+        granularity: 'word',
+      });
+    } else {
+      cachedZhSegmenter = null;
+    }
+  } catch {
+    cachedZhSegmenter = null;
+  }
+  return cachedZhSegmenter;
+}
+
 export function tokenizeText(text: string): string[] {
   const normalized = text.toLowerCase().trim();
   if (!normalized) return [];
 
   const tokens: string[] = [];
 
-  // Latin & numeric words
+  // Native Intl.Segmenter('zh-CN', { granularity: 'word' }) — zero-dependency Baseline word segmentation
+  // accurately extracts multi-character Chinese words & proper nouns (e.g. 罗辑、面壁者、黑暗森林).
+  const segmenter = getZhWordSegmenter();
+  if (segmenter) {
+    let prevSingleCjk = '';
+    for (const part of segmenter.segment(normalized)) {
+      if (!part.isWordLike) {
+        prevSingleCjk = '';
+        continue;
+      }
+      const word = part.segment.trim();
+      if (!word) {
+        prevSingleCjk = '';
+        continue;
+      }
+
+      if (/^[a-z0-9]+$/.test(word)) {
+        prevSingleCjk = '';
+        if (word.length >= 2 && !STOP_WORDS.has(word)) tokens.push(word);
+        continue;
+      }
+
+      if (/[\u4e00-\u9fff]/.test(word)) {
+        // Combine adjacent single-char CJK segments (e.g. fictional names like 罗+辑 -> 罗辑)
+        if (word.length === 1) {
+          if (prevSingleCjk) {
+            const pair = prevSingleCjk + word;
+            if (!STOP_WORDS.has(pair)) tokens.push(pair);
+          }
+          if (!STOP_WORDS.has(word)) tokens.push(word);
+          prevSingleCjk = word;
+        } else {
+          prevSingleCjk = '';
+          if (!STOP_WORDS.has(word)) tokens.push(word);
+          // For 3+ char proper nouns / compound phrases, also emit bigrams so partial queries still match
+          if (word.length >= 3) {
+            for (let i = 0; i < word.length - 1; i++) {
+              const bi = word.slice(i, i + 2);
+              if (!STOP_WORDS.has(bi)) tokens.push(bi);
+            }
+          }
+        }
+      } else {
+        prevSingleCjk = '';
+      }
+    }
+    if (tokens.length > 0) return tokens;
+  }
+
+  // Fallback for legacy environments without Intl.Segmenter: Latin words + CJK unigrams/bigrams
   const latinMatches = normalized.match(/[a-z0-9]{2,}/g);
   if (latinMatches) {
     for (const w of latinMatches) {
@@ -65,7 +142,6 @@ export function tokenizeText(text: string): string[] {
     }
   }
 
-  // CJK unigrams + bigrams for accurate Chinese phrase matching without heavy dictionaries
   const cjkSegments = normalized.match(/[\u4e00-\u9fff]+/g);
   if (cjkSegments) {
     for (const seg of cjkSegments) {
