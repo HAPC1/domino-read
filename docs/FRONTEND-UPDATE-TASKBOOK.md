@@ -89,7 +89,7 @@ sudo rsync -a --delete dist/ /var/www/domino-read/dist/
 # 已安装过旧版 PWA 的设备打开后，可在 设置 -> 强制刷新缓存 让 v5 SW 立即接管
 ```
 
-测试账号：`yubai` / 邀请码 `<邀请码>`（公共 AI 压测请用 `qa2` / `<邀请码>`）。
+测试账号：用户名与邀请码由交接人单独提供（公共 AI 压测另用压测号，邀请码同样私下给）。
 
 ### 真机 / 线上验收 Checklist（部署后逐条实测）
 
@@ -97,7 +97,7 @@ sudo rsync -a --delete dist/ /var/www/domino-read/dist/
 - [x] `npm run typecheck` 与 `npm run build` 通过；`dist/sw.js` `CACHE_NAME = 'domino-read-shell-v5'` 且放行 `/api/`
 - [ ] **离线与未登录回归**：未登录能导入书、阅读、使用 BYOK AI，不发任何 `/api/` 请求
 - [ ] **SW 缓存隔离**：DevTools → Application → Cache Storage 刷新后无 `/api/` 条目
-- [ ] **登录与首传**：设置页登录 `yubai` 显示 `云端 rev 0`；点击「立即同步」后升至 `rev 1` 且展示本机设备名
+- [ ] **登录与首传**：设置页登录测试账号显示 `云端 rev 0`；点击「立即同步」后升至 `rev 1` 且展示本机设备名
 - [ ] **冲突二选一**：浏览器 + 无痕窗口先后上传 → 第二台弹 `CloudConflictModal`（五项指标对齐）；验证「取消」保留数据与红点、「云端覆盖本地」写库后刷新、「本地覆盖云端」强制升级 rev
 - [ ] **GBK TXT 转码与正文拉取**：导入 GBK TXT 提示 `已从 gb18030 转为 UTF-8`，另一台设备打开自动按 `contentKey` 拉取并正常阅读
 - [ ] **EPUB 与 15 MB 保护**：导入普通 EPUB 抽文本同步成功；>15 MB 书籍提示仅同步元数据、新设备打开提示重新导入不崩溃

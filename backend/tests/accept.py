@@ -8,8 +8,10 @@ import sys
 
 import os
 BASE = os.environ.get("DOMINO_BASE", "http://127.0.0.1:18300/api/v1")
-USER = os.environ.get("DOMINO_USER", "yubai")
+USER = os.environ.get("DOMINO_USER", "")
 INVITE = sys.argv[1] if len(sys.argv) > 1 else ""
+if not USER:
+    sys.exit("请用 DOMINO_USER=<用户名> 指定测试账号（真实用户名不写死在仓库里）")
 ok = fail = 0
 
 

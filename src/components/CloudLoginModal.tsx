@@ -214,7 +214,7 @@ export function CloudLoginModal({
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="例如：yubai"
+                placeholder="例如：your-name"
                 autoComplete="username"
                 className="w-full rounded-xl px-3.5 py-2.5 text-sm outline-none font-mono"
                 style={{
@@ -230,7 +230,7 @@ export function CloudLoginModal({
                 type="password"
                 value={inviteCode}
                 onChange={(e) => setInviteCode(e.target.value)}
-                placeholder="例如：<邀请码>"
+                placeholder="例如：1a2b-3c4d-5e6f-7890"
                 autoComplete="current-password"
                 className="w-full rounded-xl px-3.5 py-2.5 text-sm outline-none font-mono"
                 style={{

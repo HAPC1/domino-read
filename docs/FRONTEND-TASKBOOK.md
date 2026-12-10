@@ -52,7 +52,7 @@ DominoRead（`read.hapc.store`）是一个装到桌面用的 PWA，"清透阅读
 - `https://read.hapc.store/api/v1` → Caddy `handle /api/*` → `127.0.0.1:18300`（FastAPI 单 worker + SQLite WAL，`MemoryMax=180M`）；
 - TLS 在 Cloudflare 终结，`cloudflared` 回源到 `127.0.0.1:80`；`/api` 与静态站**同源**，所以前端不需要配跨域；
 - 已通过验收：接口 28/28、客户端 SDK 全量 25/25、v1.1.1 专项 14/14、v1.1.2 专项 9/9；
-- 账号是邀请制，没有注册接口（`yubai` / `<邀请码>`，当前 rev 0）。
+- 账号是邀请制，没有注册接口（测试账号与邀请码由交接人单独提供，不写进仓库）。
 
 ### 角色分工与本次范围
 
@@ -82,7 +82,7 @@ DominoRead（`read.hapc.store`）是一个装到桌面用的 PWA，"清透阅读
 | `FRONTEND-INTEGRATION.md` | 逐段说明，本任务书是它的执行版 |
 
 后端已上线：`https://read.hapc.store/api/v1`，health 返回 `{"status":"ok","db":"wal","version":"v1.1.2"}`。
-测试账号：`yubai` / 邀请码 `<邀请码>`（当前 rev 0，干净起点）。
+测试账号：用户名与邀请码由交接人单独提供（不要写进仓库/任务书）。
 
 ---
 

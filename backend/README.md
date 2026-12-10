@@ -46,8 +46,8 @@
 ```bash
 curl -X POST https://read.hapc.store/api/v1/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"username":"yubai","invite_code":"<邀请码>","device_name":"iPad"}'
-# → {"token":"...","user_id":"...","username":"yubai"}
+  -d '{"username":"<用户名>","invite_code":"<邀请码>","device_name":"iPad"}'
+# → {"token":"...","user_id":"...","username":"<用户名>"}
 ```
 
 Token 存的是 sha256 哈希；同一用户名下只保留最近 20 个有效登录态，旧的自动吊销。
@@ -124,15 +124,15 @@ CORS 的 `allow_headers` 因此包含 `Content-Encoding`。边界测试：`pytho
 
 ## 运维
 
-压测专用账号：`qa2`（invite `<邀请码>`），只用来打限流/额度，别绑真实数据。
+压测专用账号由运维用 `make-test-users --prefix qa` 现建：**邀请码只走私下渠道，绝不写进仓库、任务书或文档。**
 
 ```bash
 # 批量建测试号（一次最多 10 个，已存在的自动跳过）
 sudo -u domino env DOMINO_DB=/var/lib/domino/domino.db /opt/domino/venv/bin/python /opt/domino/manage.py make-test-users --count 5 [--prefix test]
 
 sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py list-users
-sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py rotate-invite yubai
-sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py revoke-tokens yubai
+sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py rotate-invite <用户名>
+sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py revoke-tokens <用户名>
 sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py stats
 systemctl show domino-api -p MemoryCurrent -p MemoryMax
 journalctl -u domino-api -n 50 --no-pager

@@ -1220,7 +1220,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                 <input
                   value={cloudUser}
                   onChange={(e) => setCloudUser(e.target.value)}
-                  placeholder="例如 yubai"
+                  placeholder="例如 your-name"
                   autoComplete="username"
                   className="input-field w-full px-3 py-2 rounded-xl text-xs"
                 />

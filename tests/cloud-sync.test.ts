@@ -82,7 +82,7 @@ describe('DominoCloud SDK & Sync Contract', () => {
         const u = String(url);
         if (u.endsWith('/auth/login')) {
           return new Response(
-            JSON.stringify({ token: 'tok_abc', username: 'yubai', user_id: 'u1' }),
+            JSON.stringify({ token: 'tok_abc', username: 'tester', user_id: 'u1' }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           );
         }
@@ -118,7 +118,7 @@ describe('DominoCloud SDK & Sync Contract', () => {
       }) as typeof fetch;
 
       const c = new DominoCloud('/api/v1');
-      await c.login('yubai', 'invite-123');
+      await c.login('tester', 'invite-123');
       assert.equal(c.loggedIn, true);
       assert.equal(c.syncedRev, 0);
 

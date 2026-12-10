@@ -42,8 +42,8 @@ sudo chown root:domino /etc/domino/env && sudo chmod 640 /etc/domino/env
 
 # 5) 建库 + 首个账号
 sudo -u domino env DOMINO_DB=/var/lib/domino/domino.db /opt/domino/venv/bin/python /opt/domino/manage.py init
-sudo -u domino env DOMINO_DB=/var/lib/domino/domino.db /opt/domino/venv/bin/python /opt/domino/manage.py add-user yubai
-#   → 记下输出的 invite_code
+sudo -u domino env DOMINO_DB=/var/lib/domino/domino.db /opt/domino/venv/bin/python /opt/domino/manage.py add-user <用户名>
+#   → 记下输出的 invite_code（只私下保存，不要提交进仓库）
 
 # 6) 服务
 sudo cp deploy/domino-api.service /etc/systemd/system/
@@ -66,7 +66,7 @@ sudo systemctl reload caddy-direct                # 不要 restart
 
 ```bash
 DOMINO_BASE=http://127.0.0.1:18300/api/v1 \
-DOMINO_USER=yubai python3 tests/accept.py <invite_code>
+DOMINO_USER=<用户名> python3 tests/accept.py <invite_code>
 # 期望结果：PASS 28 / FAIL 0
 ```
 
