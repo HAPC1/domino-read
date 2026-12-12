@@ -237,4 +237,52 @@ describe('DominoCloud SDK & Sync Contract', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('posts password credential and exposes top-level extra on 429 (v1.5.0 contract)', async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      let loginBody: Record<string, unknown> | null = null;
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        if (u.endsWith('/auth/login')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          loginBody = body;
+          if (body.password === 'rate-limited') {
+            return new Response(
+              JSON.stringify({
+                error: { code: 'AUTH_RATE_LIMITED', message: '尝试过于频繁' },
+                retry_after_sec: 42,
+              }),
+              { status: 429, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return new Response(
+            JSON.stringify({ token: 'tok', username: body.username, user_id: 'u1' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      const c = new DominoCloud('/api/v1');
+      await c.login('  Alice  ', 'secret123');
+      assert.ok(loginBody);
+      const sent = loginBody as Record<string, unknown>;
+      assert.equal(sent.password, 'secret123');
+      assert.equal(sent.invite_code, undefined);
+      assert.equal(sent.username, 'alice');
+
+      await assert.rejects(
+        () => c.login('alice', 'rate-limited'),
+        (err: unknown) => {
+          assert.ok(err instanceof CloudError);
+          assert.equal(err.status, 429);
+          assert.equal(err.extra?.retry_after_sec, 42);
+          return true;
+        },
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DominoRead v1.1 接口验收（直连 127.0.0.1:18300，不经过 Caddy）"""
+"""DominoRead v1.5.0 接口验收（直连 127.0.0.1:18300，不经过 Caddy）"""
 import json
 import urllib.request
 import urllib.error
@@ -9,7 +9,7 @@ import sys
 import os
 BASE = os.environ.get("DOMINO_BASE", "http://127.0.0.1:18300/api/v1")
 USER = os.environ.get("DOMINO_USER", "")
-INVITE = sys.argv[1] if len(sys.argv) > 1 else ""
+CREDENTIAL = sys.argv[1] if len(sys.argv) > 1 else ""
 if not USER:
     sys.exit("请用 DOMINO_USER=<用户名> 指定测试账号（真实用户名不写死在仓库里）")
 ok = fail = 0
@@ -50,19 +50,19 @@ def check(name, cond, detail=""):
 print("== 1. health（免鉴权）==")
 s, b, _ = call("GET", "/health")
 j = json.loads(b)
-check("200 + wal + v1.1.x", s == 200 and j["db"] == "wal" and j["version"].startswith("v1.1"), f"{s} {b[:120]}")
+check("200 + wal + v1.5.0", s == 200 and j["db"] == "wal" and j["version"] == "v1.5.0", f"{s} {b[:120]}")
 
 print("== 2. 鉴权边界 ==")
 s, b, _ = call("GET", "/cloud/status")
 check("无 token → 401", s == 401, f"{s}")
 s, b, _ = call("GET", "/cloud/status", token="garbage-token")
 check("坏 token → 401", s == 401, f"{s}")
-s, b, _ = call("POST", "/auth/login", {"username": USER, "invite_code": "wrong-code"})
-check("错邀请码 → 401", s == 401, f"{s} {b[:80]}")
+s, b, _ = call("POST", "/auth/login", {"username": USER, "password": "wrong-credential"})
+check("错凭据 → 401", s == 401, f"{s} {b[:80]}")
 
 print("== 3. 登录 ==")
 s, b, _ = call("POST", "/auth/login",
-               {"username": USER, "invite_code": INVITE, "device_name": "accept-test"})
+               {"username": USER, "password": CREDENTIAL, "device_name": "accept-test"})
 j = json.loads(b)
 TOKEN = j.get("token", "")
 check("200 + 拿到 token", s == 200 and len(TOKEN) > 20, f"{s} {b[:100]}")

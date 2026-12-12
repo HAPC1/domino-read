@@ -17,7 +17,7 @@
 - 仓库内的前端仍是 1.1.x 的登录界面（用户名 + 密码/邀请码），**未暴露注册入口**；账号由运维 CLI 或 `POST /auth/register` 创建。
 - gzip 上传、快照乐观锁、AI 网关等协议不变，1.1.4 的客户端可以直接接这个后端。
 
-## v1.2.0 变更（开放注册 + 配额 + gzip 上传）
+## v1.2.0 变更（开放注册 + 配额）
 
 接口形状向后兼容：老前端只传 `invite_code` 仍能登录，老账号数据不动。
 
@@ -35,7 +35,7 @@
 3. **每用户正文存储配额**：`MAX_USER_CONTENT_BYTES=200MB`（线上值），超限 `413 USER_QUOTA_EXCEEDED`（带 `limit_bytes` / `used_bytes`）。
    - 覆盖同一本书只按增量计（`used - old_size + size`），替换一本 8MB 的书不该再扣 8MB
    - 已用量在 `BEGIN IMMEDIATE` 内计算，两个并发上传不会双双「还够」而超发
-4. **支持 gzip 请求体**：`Content-Encoding: gzip` 的正文上传与 JSON 请求体都会先解压，**解压后按各自上限判定**（正文 15MB / 快照 8MB+256KB+64KB），防 zip-bomb：超限 `413 PAYLOAD_TOO_LARGE`（带 `limit_bytes`），坏包 `400 BAD_GZIP`。
+4. **gzip 请求体（1.1.4 起已支持，本版未改）**：`Content-Encoding: gzip` 的正文上传与 JSON 请求体都会先解压，**解压后按各自上限判定**（正文 15MB / 快照 8MB+256KB+64KB），防 zip-bomb：超限 `413 PAYLOAD_TOO_LARGE`（带 `limit_bytes`），坏包 `400 BAD_GZIP`。
 5. **快照乐观锁校验收紧**：`force` 必须是 JSON 布尔（字符串 `"false"` 直接 400）；`expected_cloud_rev` 必须是真整数，`true` / `1.7` / `"1"` 一律 400 —— `int()` 会把它们静默转成合法版本号，等于绕过乐观锁。
 6. `manage.py` 新增两个运维命令：`set-password`（重置密码并吊销该用户全部登录态）、`delete-user --yes`（彻底删除用户及其快照/正文/token，用来清误注册账号腾名额）。
 7. 正文接口的 Content-Type 黑名单补上 `application/x-zip-compressed`、`application/msword`。
@@ -108,7 +108,7 @@ Token 存的是 sha256 哈希；同一用户名下只保留最近 20 个有效�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v1.2.0"}` |
+| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v1.5.0"}` |
 | GET | `/auth/config` | 免鉴权，注册开关与用户名/密码长度约束 |
 | POST | `/auth/register` | 开放注册，直接返回 token（受 `MAX_USERS` 与 IP 限速约束） |
 | POST | `/auth/login` | 换 token（`password` 或 `invite_code`） |
@@ -184,7 +184,7 @@ Token 存的是 sha256 哈希；同一用户名下只保留最近 20 个有效�
 sudo -u domino env DOMINO_DB=/var/lib/domino/domino.db /opt/domino/venv/bin/python /opt/domino/manage.py make-test-users --count 5 [--prefix test]
 
 sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py list-users
-sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py add-user <name>          # 邀请制老账号
+sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py add-user <name>          # 默认密码账号（交互输入密码）；--invite 建老式账号
 sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py set-password <name>      # 重置密码并吊销全部登录态
 sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py delete-user <name> --yes # 彻底删号（快照+正文+token）
 sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py rotate-invite <name>

@@ -1,34 +1,64 @@
-# 加进 /etc/caddy/Caddyfile 的片段（v1.1.1）
+# 加进 /etc/caddy/Caddyfile 的片段（v1.5.0）
 #
-# 关键：API 的 handle 必须排在静态 handle 之前。
-# Caddy 的 try_files 属于 rewrite 阶段、先于 handle 执行；
-# 若把静态规则留在块级，/api/* 会被改写成 /index.html，返回 200 + HTML（静默失败）。
+# 关键 1：API 的 handle 必须排在静态 handle 之前。
+#   Caddy 的 try_files 属于 rewrite 阶段、先于 handle 执行；
+#   若把静态规则留在块级，/api/* 会被改写成 /index.html，返回 200 + HTML（静默失败）。
+# 关键 2：/assets/* 必须单独一个 handle，缺失的哈希分包要 404 而不是回退 index.html。
+#   否则浏览器会把「一年 immutable 的 HTML」当 JS 缓存，刷新都救不回来。
+# 关键 3：站点必须走 HTTPS。WebCrypto(crypto.subtle) 是 [SecureContext] 接口，
+#   http 页面下不存在，客户端算正文内容键会 TypeError，同步永远报「网络异常」。
 
 http://read.hapc.store {
 	encode gzip zstd
+
+	# ---- 强制 HTTPS（/api/* 不 301，避免 POST 被降级成 GET）----
+	@plain_http {
+		header_regexp Cf-Visitor `"scheme":"http"`
+		not path /api/*
+		not query stay=http
+	}
+	redir @plain_http https://{host}{uri} 301
 
 	# ---- 云存档 API ----
 	handle /api/* {
 		reverse_proxy 127.0.0.1:18300 {
 			flush_interval -1
+			# cloudflared -> Caddy 的直连对端是 127.0.0.1。不配 trusted_proxies，
+			# 没有 CF-Connecting-IP 时所有人会共用一个登录限速桶（10 次/分钟）。
+			trusted_proxies 127.0.0.1 ::1
 		}
 	}
 
-	# ---- 静态 PWA ----
+	# ---- Vite 内容哈希分包：独立 handle，缺失即 404 ----
+	handle /assets/* {
+		root * /var/www/domino-read/current
+
+		header X-Content-Type-Options "nosniff"
+		header Referrer-Policy         "no-referrer-when-downgrade"
+
+		@found file
+		header @found Cache-Control "public, max-age=31536000, immutable"
+		@missing not file
+		header @missing Cache-Control "no-store"
+
+		file_server
+	}
+
+	# ---- 静态 PWA（root 是 releases/current 软链，发布用 deploy.sh 原子切换）----
 	handle {
-		root * /var/www/domino-read/dist
+		root * /var/www/domino-read/current
 
 		header {
 			X-Content-Type-Options "nosniff"
 			Referrer-Policy        "no-referrer-when-downgrade"
 		}
 
-		# Vite 内容哈希分包：一年 immutable
-		@assets path /assets/*
-		header @assets Cache-Control "public, max-age=31536000, immutable"
-
-		# 入口 / SW / 清单：禁止缓存，保证发版后平板立刻更新
-		@nocache path / /index.html /sw.js /manifest.webmanifest
+		# 图标给长缓存；其余一切（含 try_files 回退出来的 index.html）一律不许缓存。
+		# 两个 matcher 互斥 —— Caddy 会把同一阶段的 header 指令合并执行，
+		# 「无条件 no-store + 图标覆盖」会因为无条件那条最后生效而失效（实测过）。
+		@static path /icon.svg /icon-v2.svg
+		header @static Cache-Control "public, max-age=2592000"
+		@nocache not path /icon.svg /icon-v2.svg
 		header @nocache Cache-Control "no-cache, no-store, must-revalidate"
 
 		@manifest path /manifest.webmanifest

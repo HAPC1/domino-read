@@ -42,8 +42,9 @@ sudo chown root:domino /etc/domino/env && sudo chmod 640 /etc/domino/env
 
 # 5) 建库 + 首个账号
 sudo -u domino env DOMINO_DB=/var/lib/domino/domino.db /opt/domino/venv/bin/python /opt/domino/manage.py init
+# 默认建密码账号：按提示输入两遍密码（不回显）；
+# 要建老式邀请码账号（兼容旧前端）则加 --invite <邀请码>。
 sudo -u domino env DOMINO_DB=/var/lib/domino/domino.db /opt/domino/venv/bin/python /opt/domino/manage.py add-user <用户名>
-#   → 记下输出的 invite_code（只私下保存，不要提交进仓库）
 
 # 6) 服务
 sudo cp deploy/domino-api.service /etc/systemd/system/
@@ -66,7 +67,7 @@ sudo systemctl reload caddy-direct                # 不要 restart
 
 ```bash
 DOMINO_BASE=http://127.0.0.1:18300/api/v1 \
-DOMINO_USER=<用户名> python3 tests/accept.py <invite_code>
+DOMINO_USER=<用户名> python3 tests/accept.py <密码或邀请码>
 # 期望结果：PASS 28 / FAIL 0
 ```
 
@@ -78,8 +79,10 @@ DOMINO_USER=<用户名> python3 tests/accept.py <invite_code>
 ```bash
 M="sudo -u domino env DOMINO_DB=/var/lib/domino/domino.db /opt/domino/venv/bin/python /opt/domino/manage.py"
 $M list-users
-$M add-user alice
-$M make-test-users --count 5 --prefix test   # 一次最多 10 个，已存在的跳过
+$M add-user alice                            # 默认密码账号（交互输入密码）；--invite <码> 建老式账号
+$M set-password alice                        # 重置密码并吊销该用户全部登录态
+$M delete-user alice --yes                   # 彻底删号（快照+正文+token）
+$M make-test-users --count 5 --prefix test   # 一次最多 10 个，已存在的跳过；密码只在创建时打印一次
 $M rotate-invite alice
 $M revoke-tokens alice
 $M stats
