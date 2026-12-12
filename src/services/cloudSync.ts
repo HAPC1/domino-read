@@ -993,7 +993,20 @@ export function formatCloudTimestamp(unixSeconds: number | null | undefined): st
 
 export function formatCloudErrorMessage(err: unknown): string {
   if (err instanceof CloudError) {
+    if (err.code === 'USER_QUOTA_EXCEEDED') {
+      const used = Number(err.extra?.used_bytes ?? 0);
+      const limit = Number(err.extra?.limit_bytes ?? 0);
+      const mb = (n: number) => `${(n / 1024 / 1024).toFixed(0)} MB`;
+      return limit > 0
+        ? `云端正文空间已满（已用 ${mb(used)} / 上限 ${mb(limit)}），请删除不用的书或改用本地备份`
+        : '云端正文空间已满，请删除不用的书或改用本地备份';
+    }
     if (err.status === 413) return err.message || '存档超过服务端大小限制，请先精简数据';
+    if (err.status === 429) {
+      const sec = Number(err.extra?.retry_after_sec ?? 60);
+      const wait = Number.isFinite(sec) && sec > 0 ? Math.round(sec) : 60;
+      return `尝试过于频繁，请 ${wait} 秒后再试`;
+    }
     if (err.status === 401) return '登录已失效，请重新登录';
     return err.message || '云同步请求失败';
   }

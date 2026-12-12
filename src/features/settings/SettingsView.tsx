@@ -349,7 +349,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   async function handleCloudLogin(e: React.FormEvent) {
     e.preventDefault();
     if (!cloudUser.trim() || !cloudInvite.trim()) {
-      showToast('请输入用户名和邀请码');
+      showToast('请输入用户名和密码（老账号可输入原邀请码）');
       return;
     }
     setCloudBusy(true);
@@ -367,7 +367,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       }
     } catch (err) {
       if (err instanceof CloudError && err.status === 401) {
-        showToast(err.message || '用户名或邀请码无效');
+        showToast(err.message || '用户名或密码不正确');
       } else {
         showToast(formatCloudErrorMessage(err));
       }
@@ -460,7 +460,9 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
         setCloudHasConflict(true);
         setConflictState({ local: localSummary, remote: err.cloud });
       } else if (err instanceof CloudError && err.status === 413) {
-        showToast(err.message || '存档超过服务端 8MB 上限');
+        showToast(formatCloudErrorMessage(err));
+      } else if (err instanceof CloudError && err.status === 429) {
+        showToast(formatCloudErrorMessage(err));
       } else if (err instanceof CloudError && err.status === 401) {
         showToast('登录已失效，请重新登录');
         cloud.logout();
@@ -1227,13 +1229,13 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
               </div>
               <div className="space-y-1.5">
                 <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-                  邀请码
+                  密码 / 邀请码
                 </label>
                 <input
                   type="password"
                   value={cloudInvite}
                   onChange={(e) => setCloudInvite(e.target.value)}
-                  placeholder="请输入邀请码"
+                  placeholder="新账号输密码，老账号输原邀请码"
                   autoComplete="current-password"
                   className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
                 />

@@ -1,5 +1,7 @@
 # DominoRead（domino-read）产品与技术规格书（v0.2）
 
+> **版本状态**：本规格书为 v0.2 的产品设想；仓库实际交付版本为 `v1.5.0`（见 `README.md`）。
+
 仓库地址：[HAPC1/domino-read](https://github.com/HAPC1/domino-read)
 
 ## 1. 产品定位与核心心智模型

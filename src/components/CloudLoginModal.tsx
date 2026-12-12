@@ -32,23 +32,23 @@ export function CloudLoginModal({
 
   const [username, setUsername] = useState('');
   const [signedInUser, setSignedInUser] = useState<string | null>(null);
-  const [inviteCode, setInviteCode] = useState('');
+  const [credential, setCredential] = useState('');
   const [busy, setBusy] = useState(false);
 
   if (!open) return null;
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!username.trim() || !inviteCode.trim()) {
-      showToast('请输入用户名和邀请码');
+    if (!username.trim() || !credential.trim()) {
+      showToast('请输入用户名和密码（老账号可输入原邀请码）');
       return;
     }
     setBusy(true);
     try {
-      const loginRes = await cloud.login(username, inviteCode);
+      const loginRes = await cloud.login(username, credential);
       setSignedInUser(loginRes.username);
       setCloudLoggedIn(true);
-      setInviteCode('');
+      setCredential('');
       try {
         const meta = await cloud.status();
         setCloudMeta(meta);
@@ -59,7 +59,7 @@ export function CloudLoginModal({
       }
     } catch (err) {
       if (err instanceof CloudError && err.status === 401) {
-        showToast(err.message || '用户名或邀请码无效');
+        showToast(err.message || '用户名或密码不正确');
       } else {
         showToast(formatCloudErrorMessage(err));
       }
@@ -225,12 +225,12 @@ export function CloudLoginModal({
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium block">邀请码</label>
+              <label className="text-xs font-medium block">密码 / 邀请码</label>
               <input
                 type="password"
-                value={inviteCode}
-                onChange={(e) => setInviteCode(e.target.value)}
-                placeholder="例如：1a2b-3c4d-5e6f-7890"
+                value={credential}
+                onChange={(e) => setCredential(e.target.value)}
+                placeholder="请输入密码（老账号可输入原邀请码）"
                 autoComplete="current-password"
                 className="w-full rounded-xl px-3.5 py-2.5 text-sm outline-none font-mono"
                 style={{
@@ -238,6 +238,9 @@ export function CloudLoginModal({
                   border: '1px solid var(--line-subtle)',
                 }}
               />
+              <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                新账号请用密码登录；老的邀请制账号直接输入原邀请码即可，登录成功后会自动升级为密码。
+              </p>
             </div>
 
             <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>

@@ -123,11 +123,19 @@ export class CloudError extends Error {
   status: number;
   code: string;
   cloud?: CloudMeta; // 409 时带回的云端现状，直接喂给对比弹窗
-  constructor(status: number, code: string, message: string, cloud?: CloudMeta) {
+  extra?: Record<string, unknown>; // 429 的 retry_after_sec、413 的 limit_bytes/used_bytes 等
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    cloud?: CloudMeta,
+    extra?: Record<string, unknown>,
+  ) {
     super(message);
     this.status = status;
     this.code = code;
     this.cloud = cloud;
+    this.extra = extra;
   }
 }
 
@@ -161,10 +169,22 @@ export async function sha256Hex(data: string | Uint8Array): Promise<string> {
   return sha256HexFallback(buf);
 }
 
-async function readError(res: Response): Promise<{ code: string; message: string; cloud?: CloudMeta }> {
+async function readError(
+  res: Response,
+): Promise<{ code: string; message: string; cloud?: CloudMeta; extra?: Record<string, unknown> }> {
   try {
     const j = await res.json();
-    return { code: j?.error?.code ?? "UNKNOWN", message: j?.error?.message ?? res.statusText, cloud: j?.cloud };
+    if (j && typeof j === "object") {
+      const { error, cloud, ...extra } = j as Record<string, unknown>;
+      const e = (error ?? {}) as { code?: unknown; message?: unknown };
+      return {
+        code: typeof e.code === "string" && e.code ? e.code : "UNKNOWN",
+        message: typeof e.message === "string" && e.message ? e.message : res.statusText,
+        cloud: cloud as CloudMeta | undefined,
+        extra,
+      };
+    }
+    return { code: "UNKNOWN", message: res.statusText };
   } catch {
     return { code: "UNKNOWN", message: res.statusText };
   }
@@ -241,18 +261,20 @@ export class DominoCloud {
     if (!res.ok) {
       const e = await readError(res);
       if (res.status === 401) this.clearToken();
-      throw new CloudError(res.status, e.code, e.message, e.cloud);
+      throw new CloudError(res.status, e.code, e.message, e.cloud, e.extra);
     }
     return expectJson ? res.json() : res;
   }
 
   // ---------------- 账号 ----------------
 
-  async login(username: string, inviteCode: string): Promise<{ username: string; user_id: string }> {
+  async login(username: string, credential: string): Promise<{ username: string; user_id: string }> {
     const j = await this.call("/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: username.trim().toLowerCase(), invite_code: inviteCode.trim(), device_name: deviceName() }),
+      // v1.2.0 起服务端「密码优先、邀请码兜底」：同一个字段对两种账号都成立，
+      // 老账号把原邀请码当密码输即可，验过后服务端会自动升级成密码哈希。
+      body: JSON.stringify({ username: username.trim().toLowerCase(), password: credential.trim(), device_name: deviceName() }),
     });
     this.token = j.token;
     safeStorageSet(TOKEN_KEY, j.token);

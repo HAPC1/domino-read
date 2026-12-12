@@ -1,11 +1,19 @@
-"""SQLite 表结构（app.py 与 manage.py 共用，避免两处各写一份）"""
+"""SQLite 表结构（app.py 与 manage.py 共用，避免两处各写一份）
+
+users 表有两套凭据，目的是**不破坏已有账号**：
+  - invite_code  : 旧邀请制凭据（明文，仅老账号还在用）
+  - password_hash: 新开放注册凭据（PBKDF2-HMAC-SHA256 加盐，格式见 app.hash_password）
+新注册的账号 invite_code 为空串且永远不会匹配；老账号 password_hash 为 NULL，
+首次用「邀请码」登录成功后会被升级成密码哈希，之后就按普通密码账号处理。
+"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
-    id          TEXT PRIMARY KEY,
-    username    TEXT UNIQUE NOT NULL,
-    invite_code TEXT NOT NULL,
-    created_at  INTEGER NOT NULL
+    id            TEXT PRIMARY KEY,
+    username      TEXT UNIQUE NOT NULL,
+    invite_code   TEXT NOT NULL DEFAULT '',
+    password_hash TEXT,
+    created_at    INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS api_tokens (
@@ -38,3 +46,10 @@ CREATE TABLE IF NOT EXISTS book_contents (
 );
 CREATE INDEX IF NOT EXISTS idx_content_sha ON book_contents(user_id, sha256);
 """
+
+# 线上库是用旧版 SCHEMA（users 表没有 password_hash 列）建的。CREATE TABLE IF NOT EXISTS
+# 不会给已存在的表补列，所以必须单独 ALTER。重复执行会抛 sqlite3.OperationalError
+# ("duplicate column name")，调用方捕获后忽略即可。
+MIGRATIONS = (
+    "ALTER TABLE users ADD COLUMN password_hash TEXT",
+)

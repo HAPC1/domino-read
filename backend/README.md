@@ -1,17 +1,44 @@
-# DominoRead 云存档 API v1.1.2
-
-> **这块东西是什么**：一个**可选的**多设备同步服务（FastAPI + SQLite），部署在 `read.hapc.store/api/v1`。
-> 应用在**未登录时 100% 纯本地运行**，IndexedDB 仍是唯一真相；登录只是额外多一条"整体快照 + 正文分表"的备份与跨设备通道。
-> 因此它不违反 `AGENTS.md` 的本地优先红线：后端不是必需依赖，关掉它应用照常工作。
-> 契约冻结在本文件，部署步骤见 `INSTALL.md`，接口验收脚本见 `tests/accept.py`。
+# DominoRead 云存档 API v1.5.0
 
 入口：`https://read.hapc.store/api/v1`（Caddy 反代 `127.0.0.1:18300`，cloudflared 回源到 `:80`）
 
 - 服务：`systemctl {status,restart} domino-api`，代码 `/opt/domino/app.py`，数据 `/var/lib/domino/domino.db`（SQLite WAL）
+- 表结构：`schema.py`（`app.py` 与 `manage.py` 共用，含 `MIGRATIONS`）
 - 配置：`/etc/domino/env`（`chmod 640 root:domino`），公共测试 AI 的 Key 只在这里，**永不下发前端**
-- 内存硬限：`MemoryMax=180M`；大请求体串行化 + `--limit-concurrency 8`，实测 6 路并发 7MB 上传峰值 98MB
+- 内存硬限：`MemoryMax=180M`；大请求体串行化 + `--limit-concurrency 8`，实测 6 路并发 7MB 上传峰值 98MB，空载 RSS ≈ 10MB
 - 所有 API 响应带 `Cache-Control: no-store`（浏览器/Cloudflare/SW 都不该缓存；但 **Cache API 不认这个头**，前端 SW 仍必须显式放行 `/api/`）
 - 备份：`domino-backup.timer` 每天 03:30，`/var/backups/domino/`，保留 7 份
+
+## v1.5.0 变更（仓库整合版）
+
+本版把 1.1.4 的前端与 1.2.0 的后端合成一个可交付整体，版本号统一为 `v1.5.0`：
+
+- 后端能力与 v1.2.0 相同：开放注册 API、密码/邀请码双凭据登录、按 IP 限速、每用户 200MB 正文配额。
+- 仓库内的前端仍是 1.1.x 的登录界面（用户名 + 密码/邀请码），**未暴露注册入口**；账号由运维 CLI 或 `POST /auth/register` 创建。
+- gzip 上传、快照乐观锁、AI 网关等协议不变，1.1.4 的客户端可以直接接这个后端。
+
+## v1.2.0 变更（开放注册 + 配额 + gzip 上传）
+
+接口形状向后兼容：老前端只传 `invite_code` 仍能登录，老账号数据不动。
+
+1. **开放注册**：新增 `POST /auth/register`、`GET /auth/config`。
+   - 用户名 3–24 位，`^[a-z0-9][a-z0-9_.-]*$`，服务端统一转小写；密码 8–128 位
+   - 密码用 PBKDF2-HMAC-SHA256（24 万轮，随机盐），**哈希在取号之前算**，且放线程池（否则单 worker 上所有 SSE 流被卡 ~0.1s）
+   - 全局用户数上限 `MAX_USERS=50`（线上值），满了返回 `403 REGISTER_FULL`（带 `max_users`）；重名 `409 USERNAME_TAKEN`
+   - 「查总数 → 插入」在 `BEGIN IMMEDIATE` 内完成，并发注册不会超发名额
+   - 按 IP 限速 3 次/分钟（登录 10 次/分钟），超限 `429 AUTH_RATE_LIMITED`
+2. **登录改为「密码优先，邀请码兜底」**：`POST /auth/login` 同时接受 `password` 和 `invite_code` 字段。
+   - 有 `password_hash` 的账号按密码验；老账号（`password_hash` 为 NULL）按明文邀请码验，**验成功后顺势升级成密码哈希** —— 老用户照旧输邀请码就能登录，但库里从此不再存明文凭据
+   - 用户名不存在时也做一次等量哈希校验，防用户名枚举
+   - 邀请码比较用 bytes（`hmac.compare_digest` 对非 ASCII 串会抛 `TypeError`）；中文/乱码凭据返回 401 而不是 500
+   - 每个用户名下只保留最近 `MAX_TOKENS_PER_USER=20` 个有效登录态，旧的自动吊销
+3. **每用户正文存储配额**：`MAX_USER_CONTENT_BYTES=200MB`（线上值），超限 `413 USER_QUOTA_EXCEEDED`（带 `limit_bytes` / `used_bytes`）。
+   - 覆盖同一本书只按增量计（`used - old_size + size`），替换一本 8MB 的书不该再扣 8MB
+   - 已用量在 `BEGIN IMMEDIATE` 内计算，两个并发上传不会双双「还够」而超发
+4. **支持 gzip 请求体**：`Content-Encoding: gzip` 的正文上传与 JSON 请求体都会先解压，**解压后按各自上限判定**（正文 15MB / 快照 8MB+256KB+64KB），防 zip-bomb：超限 `413 PAYLOAD_TOO_LARGE`（带 `limit_bytes`），坏包 `400 BAD_GZIP`。
+5. **快照乐观锁校验收紧**：`force` 必须是 JSON 布尔（字符串 `"false"` 直接 400）；`expected_cloud_rev` 必须是真整数，`true` / `1.7` / `"1"` 一律 400 —— `int()` 会把它们静默转成合法版本号，等于绕过乐观锁。
+6. `manage.py` 新增两个运维命令：`set-password`（重置密码并吊销该用户全部登录态）、`delete-user --yes`（彻底删除用户及其快照/正文/token，用来清误注册账号腾名额）。
+7. 正文接口的 Content-Type 黑名单补上 `application/x-zip-compressed`、`application/msword`。
 
 ## v1.1.2 变更（2026-12-04，方案方全量审计后修复）
 
@@ -40,15 +67,40 @@
 
 ## 认证
 
-`POST /auth/login` 拿长期 Bearer token，之后所有接口带 `Authorization: Bearer <token>`。
-没有注册接口，账号由运维 CLI 建：`sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py add-user <name>`
+### 注册（v1.2.0 起开放）
+
+```bash
+curl -X POST https://read.hapc.store/api/v1/auth/register \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"alice","password":"********","device_name":"iPad"}'
+# → {"token":"...","user_id":"...","username":"alice"}
+```
+
+- 用户名：3–24 位，小写字母/数字/`_` `.` `-`，必须以字母或数字开头，服务端转小写
+- 密码：8–128 位；`400 BAD_USERNAME` / `400 BAD_PASSWORD` 为格式错误
+- 全局上限 50 人（`MAX_USERS`）：`403 REGISTER_FULL`；重名 `409 USERNAME_TAKEN`
+- 按 IP 限速 3 次/分钟：`429 AUTH_RATE_LIMITED`（body 带 `retry_after_sec`，响应头带 `Retry-After`）
+
+登录页用 `GET /auth/config`（免鉴权）判断是否还能注册：
+
+```json
+{"register_enabled": true, "max_users": 50, "username_min": 3, "username_max": 24,
+ "password_min": 8, "password_max": 128}
+```
+
+### 登录
 
 ```bash
 curl -X POST https://read.hapc.store/api/v1/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"username":"<用户名>","invite_code":"<邀请码>","device_name":"iPad"}'
-# → {"token":"...","user_id":"...","username":"<用户名>"}
+  -d '{"username":"alice","password":"********","device_name":"iPad"}'
+# → {"token":"...","user_id":"...","username":"alice"}
 ```
+
+- 字段二选一：`password`（新账号）或 `invite_code`（老前端/老账号），两者都按「凭据」处理
+- 老账号用邀请码登录成功后会**自动升级为密码哈希**，之后照常输入原邀请码即可（等同密码）
+- 登录按 IP 限速 10 次/分钟；凭据错误统一 `401 INVALID_CREDENTIALS`（不区分用户名是否存在）
+- 没有凭据的账号仍可由运维 CLI 建：`sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py add-user <name>`
 
 Token 存的是 sha256 哈希；同一用户名下只保留最近 20 个有效登录态，旧的自动吊销。
 
@@ -56,21 +108,17 @@ Token 存的是 sha256 哈希；同一用户名下只保留最近 20 个有效�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v1.1"}` |
-| POST | `/auth/login` | 换 token |
+| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v1.2.0"}` |
+| GET | `/auth/config` | 免鉴权，注册开关与用户名/密码长度约束 |
+| POST | `/auth/register` | 开放注册，直接返回 token（受 `MAX_USERS` 与 IP 限速约束） |
+| POST | `/auth/login` | 换 token（`password` 或 `invite_code`） |
 | POST | `/ai/chat` | 公共测试 AI（服务端 Key），透传 SSE |
 | GET | `/cloud/status` | 极轻量：`cloud_rev` / `device_name` / `updated_at` / `summary` |
 | GET | `/cloud/snapshot` | 完整 `payload` + `cloud_rev`；没有则 404 `NO_SNAPSHOT` |
-| POST | `/cloud/snapshot` | 上传存档，带 `expected_cloud_rev` 做乐观锁 |
+| POST | `/cloud/snapshot` | 上传存档，带 `expected_cloud_rev` 做乐观锁；支持 gzip 体 |
 | HEAD | `/books/{book_id}/content?sha256=...` | 秒传校验：200 已存在 / 404 需上传 |
 | PUT | `/books/{book_id}/content` | 上传 TXT 正文（UTF-8）。二进制文档（`application/epub+zip` / `pdf` / `zip` / `image/*` / `audio/*` / `video/*`）返回 415；`text/plain`、`application/x-www-form-urlencoded`（curl 默认）、`application/octet-stream` 均可 |
 | GET | `/books/{book_id}/content` | 按需拉正文，返回 `text/plain`，带 `X-Sha256` / `X-Size` |
-
-### 压缩上传（gzip）
-
-`POST /cloud/snapshot` 与 `PUT /books/{id}/content` 都接受 `Content-Encoding: gzip`（线上前端默认就这么发）。
-服务端流式解压并校验解压后体积：超上限返回 `413 PAYLOAD_TOO_LARGE`（防 zip-bomb），压缩体损坏返回 `400 BAD_GZIP`。
-CORS 的 `allow_headers` 因此包含 `Content-Encoding`。边界测试：`python3 backend/tests/test_gzip_upload.py`。
 
 ### 云存档语义（元气骑士式整体覆盖）
 
@@ -92,7 +140,8 @@ CORS 的 `allow_headers` 因此包含 `Content-Encoding`。边界测试：`pytho
    "cloud":{"cloud_rev":7,"device_name":"iPhone","updated_at":1766000000,"summary":{...}}}
   ```
   用户选「云端覆盖本地」→ 直接 GET snapshot；选「本地覆盖云端」→ 重发同请求但 `force:true`
-- 正文**不在** payload 里，单独走 `book_contents` 表（上限 15MB/本）
+- `expected_cloud_rev` 必须是真整数：`true`、`1.7`、`"1"` 都返回 400（否则等于绕过乐观锁）
+- 正文**不在** payload 里，单独走 `book_contents` 表（上限 15MB/本，每人合计 200MB）
 - **content key 约定**：多设备必须能算出同一个键，否则秒传永远打不中。推荐 `book_id` 传 `sha256:<正文hex>`，任何设备算出来都一样（服务端对 `{book_id}` 不做语义校验，冒号安全）
 
 ### 前端对接要点
@@ -100,42 +149,60 @@ CORS 的 `allow_headers` 因此包含 `Content-Encoding`。边界测试：`pytho
 1. SSE 只回 `delta.content` 和 `finish_reason`，`reasoning_content` / `id` / `model` / `system_fingerprint` 全部剥掉；以 `data: [DONE]` 结束。
 2. 公共测试 AI 限流：**按 user 计**（不是按 token，同一账号换设备共享额度）40 次/天、6 次/分钟。
    - 超每日 → 429 `AI_DAILY_LIMIT`；超每分钟 → 429 `AI_RATE_LIMIT`
-   - **失败不扣次数**：上游故障（`AI_UPSTREAM`）和"只出推理、正文 0 字"（`AI_TRUNCATED`）会把额度退还
+   - **失败不扣次数**：上游故障（`AI_UPSTREAM`）和"只出推理、正文 0 字"（`AI_TRUNCATED` / `AI_EMPTY`）会把额度退还
    - 参数校验（坏 role / 空 messages / 超长提示词）在扣额度之前，不消耗次数
    - 计数在进程内存里，**重启/发版会清零**（只有 root 能重启，实际风险低）；要跨重启持久化就改成 SQLite 每日表
 3. 上传正文前先 `HEAD .../content?sha256=<本地摘要>`，200 就跳过上传。
-4. 单本正文 >15MB 会被 413 拒绝；快照 >8MB、summary >256KB 同理（payload 只存元数据，TXT 走独立表）。
+4. 单本正文 >15MB 会被 413 拒绝；快照 >8MB、summary >256KB 同理（payload 只存元数据，TXT 走独立表）。每人正文总量 >200MB → `413 USER_QUOTA_EXCEEDED`，前端应提示删除云端不用的书。
 5. 正文**必须是 UTF-8**：GBK 等编码会在上传时被 400 `INVALID_ENCODING` 挡下（以前用 `errors="replace"` 会静默改坏内容，且下载后 sha256 对不上）。
-6. 本地联调跨域：默认放行 `localhost:5173 / localhost:4173 / 127.0.0.1:5173`，可用 `/etc/domino/env` 的 `ALLOWED_ORIGINS`（逗号分隔）改。
-5. 静态站行为不变：SPA 回退、`/assets/*` 一年 immutable、`/`、`/sw.js`、`/manifest.webmanifest` 不缓存。
+6. 大请求体可以 `Content-Encoding: gzip` 压缩上传，服务端按**解压后**体积判定上限；坏包返回 400 `BAD_GZIP`。
+7. 本地联调跨域：默认放行 `localhost:5173 / localhost:4173 / 127.0.0.1:5173`，可用 `/etc/domino/env` 的 `ALLOWED_ORIGINS`（逗号分隔）改。
+8. 静态站行为不变：SPA 回退、`/assets/*` 一年 immutable、`/`、`/sw.js`、`/manifest.webmanifest` 不缓存。
 
 ## 错误码
 
-`AUTH_REQUIRED` `AUTH_INVALID` `INVALID_CREDENTIALS` `BAD_JSON` `BAD_REQUEST`
-`PAYLOAD_TOO_LARGE` `PROMPT_TOO_LARGE` `SHA_MISMATCH` `EMPTY_CONTENT`
+`AUTH_REQUIRED` `AUTH_INVALID` `AUTH_RATE_LIMITED` `INVALID_CREDENTIALS`
+`BAD_USERNAME` `BAD_PASSWORD` `USERNAME_TAKEN` `REGISTER_FULL`
+`BAD_JSON` `BAD_GZIP` `BAD_REQUEST`
+`PAYLOAD_TOO_LARGE` `PROMPT_TOO_LARGE` `USER_QUOTA_EXCEEDED` `SHA_MISMATCH` `EMPTY_CONTENT`
 `INVALID_ENCODING` `UNSUPPORTED_MEDIA_TYPE` `MISSING_EXPECTED_REV`
 `CONFLICT_REV` `NO_SNAPSHOT` `NO_CONTENT` `CORRUPT_SNAPSHOT`
 `AI_UPSTREAM` `AI_EMPTY` `AI_TRUNCATED` `AI_RATE_LIMIT` `AI_DAILY_LIMIT` `AI_NOT_CONFIGURED` `INTERNAL`
 
 - `AI_EMPTY`：上游正常结束但没有任何正文（全被推理占用），**已退还额度**，可直接重试。
 - `AI_TRUNCATED`：`max_tokens` 被推理吃光，服务端会自动放大一次预算重试；仍为空才报这个。
+- `USER_QUOTA_EXCEEDED`：该用户云端正文总量超 200MB，带 `limit_bytes` / `used_bytes`；删书后自动释放。
 
 上游异常一律返回通用码，不含堆栈、内网地址、上游模型名。
 
 ## 运维
 
-压测专用账号由运维用 `make-test-users --prefix qa` 现建：**邀请码只走私下渠道，绝不写进仓库、任务书或文档。**
+压测专用账号由运维用 `make-test-users --prefix qa` 现建：**密码/邀请码只走私下渠道，绝不写进仓库、任务书或文档。**
 
 ```bash
 # 批量建测试号（一次最多 10 个，已存在的自动跳过）
 sudo -u domino env DOMINO_DB=/var/lib/domino/domino.db /opt/domino/venv/bin/python /opt/domino/manage.py make-test-users --count 5 [--prefix test]
 
 sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py list-users
-sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py rotate-invite <用户名>
-sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py revoke-tokens <用户名>
+sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py add-user <name>          # 邀请制老账号
+sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py set-password <name>      # 重置密码并吊销全部登录态
+sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py delete-user <name> --yes # 彻底删号（快照+正文+token）
+sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py rotate-invite <name>
+sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py revoke-tokens <name>
 sudo -u domino /opt/domino/venv/bin/python /opt/domino/manage.py stats
 systemctl show domino-api -p MemoryCurrent -p MemoryMax
 journalctl -u domino-api -n 50 --no-pager
 ```
+
+### 线上参数（`/etc/domino/env`，2026-12-11 核对）
+
+| 变量 | 线上值 | 含义 |
+|---|---|---|
+| `MAX_USERS` | 50 | 全局账号上限，满则关闭注册 |
+| `MAX_CONTENT_BYTES` | 15728640（15MB） | 单本正文上限 |
+| `MAX_SNAPSHOT_BYTES` | 8388608（8MB） | 快照 payload 上限 |
+| `MAX_USER_CONTENT_BYTES` | 209715200（200MB） | 每用户正文总量上限 |
+| `AI_DAILY_LIMIT` | 40 | 公共测试 AI 每日次数 |
+| `AI_BURST_PER_MIN` | 6 | 公共测试 AI 每分钟次数 |
 
 Caddy 侧注意：`/api/*` 的 `handle` 必须写在静态 `handle` 之前——Caddy 的 `try_files` 属于 rewrite 阶段，会先于 `handle` 执行，否则 `/api/*` 会被改写成 `/index.html`。

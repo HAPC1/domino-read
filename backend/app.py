@@ -1,5 +1,5 @@
 """
-DominoRead 云存档 API  v1.1
+DominoRead 云存档 API  v1.5
 read.hapc.store /api/v1  ← Caddy reverse_proxy 127.0.0.1:18300
 
 设计约束：
@@ -12,11 +12,12 @@ read.hapc.store /api/v1  ← Caddy reverse_proxy 127.0.0.1:18300
 import asyncio
 import gzip
 import hashlib
+import hmac
 import io
 import logging
-import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -30,7 +31,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 
-VERSION = "v1.1.4"
+VERSION = "v1.5.0"
 
 DB_PATH = os.environ.get("DOMINO_DB", "/var/lib/domino/domino.db")
 MAGPIE_BASE = os.environ.get("MAGPIE_BASE_URL", "http://127.0.0.1:3425/v1").rstrip("/")
@@ -51,7 +52,27 @@ AI_BURST_PER_MIN = int(os.environ.get("AI_BURST_PER_MIN", "6"))
 AI_MAX_TOKENS_CAP = int(os.environ.get("AI_MAX_TOKENS_CAP", "4096"))
 MAX_TOKENS_PER_USER = int(os.environ.get("MAX_TOKENS_PER_USER", "20"))
 
-from schema import SCHEMA
+# ---- 存储配额 ----
+# 开放注册后不能只限人数：每人可存无限本书、每本 15MB，50 人就能把磁盘打满。
+# 每个用户所有正文的总字节数上限（快照另有 8MB/人的硬上限，不往这里算）。
+MAX_USER_CONTENT_BYTES = int(os.environ.get("MAX_USER_CONTENT_BYTES", str(200 * 1024 * 1024)))
+
+# ---- 开放注册 ----
+# 全局用户数上限：这个服务是单 worker + 180M 内存的小机器，每个用户能存 8MB 快照
+# 和不限本数的正文。链接一旦外泄，没有上限就等于把磁盘交给陌生人。
+MAX_USERS = int(os.environ.get("MAX_USERS", "50"))
+USERNAME_MIN, USERNAME_MAX = 3, 24
+PASSWORD_MIN, PASSWORD_MAX = 8, 128
+# 防剪枝式用户名枚举 + 爆破：按 IP 限速。单 worker 进程内字典即可，重启清零可接受。
+AUTH_WINDOW_SEC = 60
+AUTH_LOGIN_MAX_PER_WINDOW = 10
+AUTH_REGISTER_MAX_PER_WINDOW = 3
+AUTH_BUCKETS_MAX = 10_000
+
+PBKDF2_ITERATIONS = 240_000
+_USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{%d,%d}$" % (USERNAME_MIN - 1, USERNAME_MAX - 1))
+
+from schema import MIGRATIONS, SCHEMA
 
 
 # ---------------------------------------------------------------- 基础设施
@@ -70,8 +91,98 @@ def init_db() -> None:
     conn = db()
     try:
         conn.executescript(SCHEMA)
+        # 老库补列。重复执行拋 "duplicate column name"，说明已迁移过，忽略。
+        for stmt in MIGRATIONS:
+            try:
+                conn.execute(stmt)
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc).lower():
+                    raise
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------- 密码与登录限速
+
+
+def hash_password(password: str, salt: bytes | None = None) -> str:
+    """PBKDF2-HMAC-SHA256。存储格式: pbkdf2_sha256$<iter>$<salt_hex>$<hash_hex>。
+    用标准库而不是第三方密码库：服务器上不方便装包，且迭代次数写进串里，
+    以后调高强度不需要迁移旧哈希。"""
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str | None) -> bool:
+    if not stored:
+        # 故意做一次等量计算，避免「账号不存在」比「密码错误」快很多而被计时区分
+        hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), b"\x00" * 16, PBKDF2_ITERATIONS)
+        return False
+    try:
+        algo, iter_s, salt_hex, hash_hex = stored.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        iterations = int(iter_s)
+        expected = bytes.fromhex(hash_hex)
+        actual = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), iterations
+        )
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(actual, expected)
+
+
+_auth_rate_lock = threading.Lock()
+_auth_rate: dict[str, list[float]] = {}
+
+
+def _client_ip(request: Request) -> str:
+    """取限速用的客户端 IP。
+
+    实际链路：浏览器 → Cloudflare → cloudflared → Caddy(:80) → 127.0.0.1:18300。
+
+    1) CF-Connecting-IP：Cloudflare 边缘写入，且会覆盖客户端传来的同名头，不可伪造。
+       只要流量走了 CF，这是最准的。
+    2) 退回 X-Forwarded-For 最右一跳。Caddy 是追加语义，最左边由客户端自填不可信；
+       最右是 Caddy 看到的直连对端。注意：Caddyfile 没配 trusted_proxies 时，
+       经 cloudflared 进来的请求最右会是隧道地址（全员相同）——这是部署层要修的，
+       见 deploy/Caddyfile 的 trusted_proxies 说明。配好后最右一跳 = 真实客户端。
+    """
+    cf = request.headers.get("cf-connecting-ip", "").strip()
+    if cf:
+        return cf[:64]
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd:
+        return fwd.split(",")[-1].strip()[:64] or "?"
+    return (request.client.host if request.client else "?")[:64]
+
+
+def auth_rate_limit(request: Request, kind: str, limit: int) -> None:
+    """滑动窗口限速。超限返回 429 + Retry-After，不透露是登录还是注册被限。"""
+    key = f"{kind}|{_client_ip(request)}"
+    now = time.monotonic()
+    with _auth_rate_lock:
+        bucket = _auth_rate.get(key)
+        if bucket is None:
+            if len(_auth_rate) >= AUTH_BUCKETS_MAX:
+                # 桶满了：整体清扫过期项，防内存被伪造 IP 撑爆
+                for k in [k for k, v in _auth_rate.items() if v[-1] < now - AUTH_WINDOW_SEC]:
+                    _auth_rate.pop(k, None)
+            bucket = []
+            _auth_rate[key] = bucket
+        bucket[:] = [ts for ts in bucket if ts > now - AUTH_WINDOW_SEC]
+        if len(bucket) >= limit:
+            retry = int(bucket[0] + AUTH_WINDOW_SEC - now) + 1
+            raise ApiError(429, "AUTH_RATE_LIMITED", "尝试过于频繁，请稍后再试",
+                           {"retry_after_sec": max(1, retry)})
+        bucket.append(now)
+
+
+def _retry_after_headers(exc: "ApiError") -> dict[str, str]:
+    """限速 429 时带上 Retry-After。ApiError 定义在下方，这里用字符串注解避免前向引用报错。"""
+    sec = exc.extra.get("retry_after_sec")
+    return {"Retry-After": str(sec)} if isinstance(sec, int) else {}
 
 
 class ApiError(Exception):
@@ -122,8 +233,7 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "HEAD", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Content-Encoding"],
-    expose_headers=["X-Sha256", "X-Size"],
+    allow_headers=["Authorization", "Content-Type", "Content-Encoding"],    expose_headers=["X-Sha256", "X-Size"],
     max_age=600,
 )
 
@@ -149,7 +259,7 @@ async def _client_closed(_: Request, exc: ClientClosedRequest):
 async def _api_error_handler(_: Request, exc: ApiError):
     body = {"error": {"code": exc.code, "message": exc.message}}
     body.update(exc.extra)
-    return JSONResponse(body, status_code=exc.status)
+    return JSONResponse(body, status_code=exc.status, headers=_retry_after_headers(exc))
 
 
 @app.exception_handler(Exception)
@@ -294,53 +404,160 @@ def health():
 
 # ---------------------------------------------------------------- 认证接口
 
-@app.post("/api/v1/auth/login")
-async def login(request: Request):
+
+def _issue_token(conn: sqlite3.Connection, user_id: str, device: str) -> str:
+    """签发登录态并只保留最近 N 个有效的。调用方负责事务。"""
+    token = secrets.token_urlsafe(32)
+    now = int(time.time())
+    conn.execute(
+        "INSERT INTO api_tokens (id, user_id, token_hash, device_name, created_at)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (secrets.token_hex(8), user_id, _token_hash(token), device, now),
+    )
+    conn.execute(
+        "UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL"
+        " AND id NOT IN (SELECT id FROM api_tokens WHERE user_id = ? AND revoked_at IS NULL"
+        " ORDER BY created_at DESC, rowid DESC LIMIT ?)",
+        (now, user_id, user_id, MAX_TOKENS_PER_USER),
+    )
+    return token
+
+
+@app.post("/api/v1/auth/register")
+async def register(request: Request):
+    """开放注册。有全局用户数上限（默认 50），按 IP 限速更严（每分钟 3 次）。"""
+    auth_rate_limit(request, "register", AUTH_REGISTER_MAX_PER_WINDOW)
     body = await _json_body(request, 8 * 1024)
     username = str(body.get("username") or "").strip().lower()
-    invite = str(body.get("invite_code") or "").strip()
+    password = str(body.get("password") or "")
     device = str(body.get("device_name") or "unknown").strip()[:64] or "unknown"
 
-    if not username or not invite:
-        raise ApiError(400, "BAD_REQUEST", "需要 username 与 invite_code")
+    if not _USERNAME_RE.match(username):
+        raise ApiError(400, "BAD_USERNAME",
+                       f"用户名需 {USERNAME_MIN}-{USERNAME_MAX} 位，仅限小写字母、数字、_ . -，且以字母或数字开头")
+    if not (PASSWORD_MIN <= len(password) <= PASSWORD_MAX):
+        raise ApiError(400, "BAD_PASSWORD",
+                       f"密码长度需 {PASSWORD_MIN}-{PASSWORD_MAX} 位")
 
-    return await run_in_threadpool(_login_db, username, invite, device)
+    # 哈希要算 ~0.1s（PBKDF2 24 万轮），放线程池，否则会卡住事件循环上的所有 SSE 流
+    pw_hash = await run_in_threadpool(hash_password, password)
+    return await run_in_threadpool(_register_db, username, pw_hash, device)
 
 
-def _login_db(username: str, invite: str, device: str) -> dict:
-    """同步实现：由 run_in_threadpool 调用，避免阻塞事件循环。"""
+def _register_db(username: str, pw_hash: str, device: str) -> dict:
     conn = db()
     try:
-        user = conn.execute(
-            "SELECT id, invite_code FROM users WHERE username = ?", (username,)
-        ).fetchone()
-        # 用 bytes 比较：compare_digest 对非 ASCII 字符串会抛 TypeError，
-        # 客户端传中文/乱码邀请码时应是 401 而不是 500（已实测触发过）
-        if user is None or not hmac.compare_digest(
-            str(user["invite_code"]).encode("utf-8"), invite.encode("utf-8")
-        ):
-            raise ApiError(401, "INVALID_CREDENTIALS", "用户名或邀请码不正确")
-
-        token = secrets.token_urlsafe(32)
-        now = int(time.time())
         conn.execute("BEGIN IMMEDIATE")
+        # BEGIN IMMEDIATE 已拿到写锁，这里的 COUNT 和 INSERT 之间不会被别人插队，
+        # 所以「检查上限 → 插入」不会竞态超发。
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        if total >= MAX_USERS:
+            conn.execute("ROLLBACK")
+            raise ApiError(403, "REGISTER_FULL", "注册名额已满", {"max_users": MAX_USERS})
+        user_id = secrets.token_hex(8)
         conn.execute(
-            "INSERT INTO api_tokens (id, user_id, token_hash, device_name, created_at)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (secrets.token_hex(8), user["id"], _token_hash(token), device, now),
+            "INSERT INTO users (id, username, invite_code, password_hash, created_at)"
+            " VALUES (?, ?, '', ?, ?)",
+            (user_id, username, pw_hash, int(time.time())),
         )
-        # 只保留最近 N 个有效登录态，旧的自动吊销
-        conn.execute(
-            "UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL"
-            " AND id NOT IN (SELECT id FROM api_tokens WHERE user_id = ? AND revoked_at IS NULL"
-            " ORDER BY created_at DESC, rowid DESC LIMIT ?)",
-            (now, user["id"], user["id"], MAX_TOKENS_PER_USER),
-        )
+        token = _issue_token(conn, user_id, device)
         conn.execute("COMMIT")
     except ApiError:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+    except sqlite3.IntegrityError:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        # 不透露「用户名是否存在」以外的信息；注册场景下重名必须如实告知，否则用户没法换
+        raise ApiError(409, "USERNAME_TAKEN", "该用户名已被使用")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+    return {"token": token, "user_id": user_id, "username": username}
+
+
+@app.get("/api/v1/auth/config")
+def auth_config():
+    """登录页用：告诉前端能不能注册、还剩多少名额。不暴露总数等无关信息。"""
+    conn = db()
+    try:
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    finally:
+        conn.close()
+    return {"register_enabled": total < MAX_USERS, "max_users": MAX_USERS,
+            "username_min": USERNAME_MIN, "username_max": USERNAME_MAX,
+            "password_min": PASSWORD_MIN, "password_max": PASSWORD_MAX}
+
+
+@app.post("/api/v1/auth/login")
+async def login(request: Request):
+    auth_rate_limit(request, "login", AUTH_LOGIN_MAX_PER_WINDOW)
+    body = await _json_body(request, 8 * 1024)
+    username = str(body.get("username") or "").strip().lower()
+    # 新前端传 password；老前端/老账号传 invite_code。两者都当「凭据」收下，
+    # 由 _login_db 决定用哪种方式校验，这样旧版 PWA 不会被这次升级打断。
+    credential = str(body.get("password") or body.get("invite_code") or "").strip()
+    device = str(body.get("device_name") or "unknown").strip()[:64] or "unknown"
+
+    if not username or not credential:
+        raise ApiError(400, "BAD_REQUEST", "需要 username 与 password")
+
+    return await run_in_threadpool(_login_db, username, credential, device)
+
+
+def _login_db(username: str, credential: str, device: str) -> dict:
+    """同步实现：由 run_in_threadpool 调用，避免阻塞事件循环。
+
+    校验顺序：先按密码哈希验；老账号（password_hash 为 NULL）再按明文邀请码验，
+    验成功后**顺势把邀请码升级成密码哈希** —— 老用户下次照原样输邀请码仍能登录，
+    但库里从此不再存明文。
+    """
+    conn = db()
+    try:
+        user = conn.execute(
+            "SELECT id, username, invite_code, password_hash FROM users WHERE username = ?",
+            (username,),
+        ).fetchone()
+
+        matched = False
+        upgrade_hash: str | None = None
+        if user is not None:
+            if user["password_hash"]:
+                matched = verify_password(credential, user["password_hash"])
+            else:
+                # 老账号：用 bytes 比较，compare_digest 对非 ASCII 字符串会抛 TypeError
+                # （客户端传中文/乱码邀请码时应是 401 而不是 500，线上实测触发过）
+                matched = hmac.compare_digest(
+                    str(user["invite_code"]).encode("utf-8"), credential.encode("utf-8")
+                )
+                if matched:
+                    upgrade_hash = hash_password(credential)
+        else:
+            verify_password(credential, None)  # 等量耗时，防用户名枚举
+
+        if not matched:
+            raise ApiError(401, "INVALID_CREDENTIALS", "用户名或密码不正确")
+
+        conn.execute("BEGIN IMMEDIATE")
+        if upgrade_hash:
+            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?",
+                         (upgrade_hash, user["id"]))
+        token = _issue_token(conn, user["id"], device)
+        conn.execute("COMMIT")
+    except ApiError:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    except sqlite3.IntegrityError:
+        # 校验通过到写入之间，账号可能刚被 delete-user 删掉：api_tokens 的外键会失败。
+        # 这对用户来说就是「凭据不再有效」，应回 401 而不是 500。
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise ApiError(401, "INVALID_CREDENTIALS", "用户名或密码不正确")
     except Exception:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
@@ -348,7 +565,7 @@ def _login_db(username: str, invite: str, device: str) -> dict:
     finally:
         conn.close()
 
-    return {"token": token, "user_id": user["id"], "username": username}
+    return {"token": token, "user_id": user["id"], "username": user["username"]}
 
 
 # ---------------------------------------------------------------- 云存档
@@ -525,11 +742,9 @@ async def cloud_snapshot_upload(request: Request):
                 raise ApiError(400, "MISSING_EXPECTED_REV",
                                "必须携带 expected_cloud_rev（首次上传传 0）")
         else:
-            if isinstance(expected, bool):
-                raise ApiError(400, "BAD_REQUEST", "expected_cloud_rev 必须是整数")
-            try:
-                expected = int(expected)
-            except (TypeError, ValueError):
+            # 只接受真正的整数。int() 会把 1.7 截成 1、把 "1" 转成 1，
+            # 等于让调用方用非整数值静默绕过乐观锁。
+            if isinstance(expected, bool) or not isinstance(expected, int):
                 raise ApiError(400, "BAD_REQUEST", "expected_cloud_rev 必须是整数")
             if expected < 0:
                 raise ApiError(400, "BAD_REQUEST", "expected_cloud_rev 不能为负")
@@ -546,6 +761,29 @@ async def cloud_snapshot_upload(request: Request):
 def _content_put(user_id: str, book_id: str, digest: str, text: str, size: int) -> None:
     conn = db()
     try:
+        # BEGIN IMMEDIATE 拿到写锁后再算已用量：否则两个并发上传都看到「还够」，双双写入而超发。
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT size_bytes FROM book_contents WHERE user_id = ? AND book_id = ?",
+            (user_id, book_id),
+        ).fetchone()
+        old_size = row["size_bytes"] if row else 0
+        used = conn.execute(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM book_contents WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()[0]
+        # 覆盖同一本书只算增量：替换一本已占 8MB 的书不该再被扣一次 8MB
+        if used - old_size + size > MAX_USER_CONTENT_BYTES:
+            conn.execute("ROLLBACK")
+            raise ApiError(
+                413,
+                "USER_QUOTA_EXCEEDED",
+                "你的云端正文空间已满，请删除不用的书或改用本地备份",
+                {
+                    "limit_bytes": MAX_USER_CONTENT_BYTES,
+                    "used_bytes": used - old_size,
+                },
+            )
         conn.execute(
             "INSERT INTO book_contents"
             " (user_id, book_id, sha256, content, size_bytes, updated_at)"
@@ -557,6 +795,15 @@ def _content_put(user_id: str, book_id: str, digest: str, text: str, size: int) 
             "   updated_at = excluded.updated_at",
             (user_id, book_id, digest, text, size, int(time.time())),
         )
+        conn.execute("COMMIT")
+    except ApiError:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     finally:
         conn.close()
 

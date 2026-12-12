@@ -1,5 +1,7 @@
 # DominoRead（domino-read）项目背景与交接任务书（v0.2）
 
+> **版本状态**：本仓库当前为 `v1.5.0`（1.1.4 前端 + 1.2.0 后端整合版，见 `README.md`）。以下为项目最初的任务书，保留作背景参考；实际交付以 README 与 `backend/README.md` 为准。
+
 - **GitHub 仓库**：[HAPC1/domino-read](https://github.com/HAPC1/domino-read)（Public）
 - **关联参考项目**：[codedogQBY/ReadAny](https://github.com/codedogQBY/ReadAny)（仅作早期灵感调研，代码零复用）
 - **当前状态**：已完成架构升级定稿（`SPEC.md` v0.2）与暗黑模式核心阅读 UI 原型；代码包 `domino-read-starter.zip` 已同步最新文档与基础阅读代码，待推送建 PR 并按新架构落地 P0。

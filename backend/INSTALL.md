@@ -1,15 +1,15 @@
-# DominoRead 后端 v1.1.2 · 安装与还原
+# DominoRead 后端 v1.5.0 · 安装与还原
 
 线上实例：`https://read.hapc.store/api/v1`（单 worker FastAPI + SQLite WAL，`MemoryMax=180M`）
 
 打包内容：
 
 ```
-app.py             FastAPI 应用（9 个接口 + no-store 中间件 + SSE 代理）
+app.py             FastAPI 应用（11 个接口 + no-store 中间件 + SSE 代理）
 schema.py          SQLite 表结构（app.py / manage.py 共用）
 manage.py          运维 CLI：建号 / 批量建测试号 / 轮换邀请码 / 吊销 token / 统计
 backup.py          SQLite 热备份（保留 7 份）
-README.md          冻结的接口契约（v1.1.1）
+README.md          冻结的接口契约（v1.5.0）
 deploy/            systemd unit ×3、env.example、Caddyfile 片段
 tests/accept.py    接口验收脚本（28 项）
 ```
@@ -49,7 +49,7 @@ sudo -u domino env DOMINO_DB=/var/lib/domino/domino.db /opt/domino/venv/bin/pyth
 sudo cp deploy/domino-api.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now domino-api
-curl -s http://127.0.0.1:18300/api/v1/health      # {"status":"ok","db":"wal","version":"v1.1.2"}
+curl -s http://127.0.0.1:18300/api/v1/health      # {"status":"ok","db":"wal","version":"v1.5.0"}
 
 # 7) 备份定时器
 sudo cp deploy/domino-backup.service deploy/domino-backup.timer /etc/systemd/system/

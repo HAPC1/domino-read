@@ -6,3 +6,5 @@ dist-ssr/
 .env
 .env.*
 !.env.example
+# 本地审计/压测副本，含真实账号与邀请码，绝不入库
+audit/
