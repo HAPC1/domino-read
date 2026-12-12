@@ -119,6 +119,16 @@ export type CloudMeta = {
 
 export type CloudSnapshot = CloudMeta & { payload: unknown };
 
+/** GET /auth/config 的返回（注册开关与长度约束） */
+export interface AuthConfig {
+  register_enabled?: boolean;
+  max_users?: number;
+  username_min?: number;
+  username_max?: number;
+  password_min?: number;
+  password_max?: number;
+}
+
 export class CloudError extends Error {
   status: number;
   code: string;
@@ -260,13 +270,29 @@ export class DominoCloud {
     const res = await fetch(this.base + path, { ...init, headers: this.auth(init.headers as Record<string, string>) });
     if (!res.ok) {
       const e = await readError(res);
-      if (res.status === 401) this.clearToken();
+      // 登录/注册的 401 是「凭据不对」，不是「登录态过期」，不能顺手清掉已有 token
+      const isAuthEndpoint = path === "/auth/login" || path === "/auth/register";
+      if (res.status === 401 && !isAuthEndpoint) this.clearToken();
       throw new CloudError(res.status, e.code, e.message, e.cloud, e.extra);
     }
     return expectJson ? res.json() : res;
   }
 
   // ---------------- 账号 ----------------
+
+  /** 注册开关与用户名/密码长度约束（免鉴权） */
+  async authConfig(): Promise<AuthConfig> {
+    const res = await fetch(this.base + "/auth/config");
+    if (!res.ok) throw new CloudError(res.status, "UNKNOWN", res.statusText);
+    return res.json();
+  }
+
+  private adoptSession(j: { token: string; username: string; user_id: string }): { username: string; user_id: string } {
+    this.token = j.token;
+    safeStorageSet(TOKEN_KEY, j.token);
+    this.setSyncedRev(0); // 新登录：本地还没对齐任何云端版本
+    return { username: j.username, user_id: j.user_id };
+  }
 
   async login(username: string, credential: string): Promise<{ username: string; user_id: string }> {
     const j = await this.call("/auth/login", {
@@ -276,10 +302,16 @@ export class DominoCloud {
       // 老账号把原邀请码当密码输即可，验过后服务端会自动升级成密码哈希。
       body: JSON.stringify({ username: username.trim().toLowerCase(), password: credential.trim(), device_name: deviceName() }),
     });
-    this.token = j.token;
-    safeStorageSet(TOKEN_KEY, j.token);
-    this.setSyncedRev(0); // 新登录：本地还没对齐任何云端版本
-    return { username: j.username, user_id: j.user_id };
+    return this.adoptSession(j);
+  }
+
+  async register(username: string, password: string): Promise<{ username: string; user_id: string }> {
+    const j = await this.call("/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: username.trim().toLowerCase(), password, device_name: deviceName() }),
+    });
+    return this.adoptSession(j);
   }
 
   logout(): void {

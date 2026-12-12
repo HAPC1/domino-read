@@ -19,6 +19,7 @@ import {
   Highlighter,
   Link2,
   MessageSquarePlus,
+  Minimize2,
   Minus,
   Pencil,
   PenTool,
@@ -29,6 +30,7 @@ import {
   RefreshCw,
   RotateCcw,
   RotateCw,
+  Smartphone,
   Sparkles,
   Trash2,
   Undo2,
@@ -76,6 +78,12 @@ import {
   isStrokeVisibleInViewport,
   type SmartAlignmentGuide,
 } from './canvasStyles';
+
+// Screen Orientation API 的 lock/unlock 在 Safari 上缺实现，TS 的 DOM 类型也没有
+type LockableScreenOrientation = ScreenOrientation & {
+  lock?: (orientation: 'landscape' | 'portrait') => Promise<void>;
+  unlock?: () => void;
+};
 
 export type CanvasLens = 'collage' | 'annotate' | 'thinking';
 
@@ -178,6 +186,25 @@ export const InspirationCanvas = forwardRef<
 ) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [viewSize, setViewSize] = useState({ w: 1200, h: 780 });
+
+  // Phone-landscape canvas mode: rotate the whole stage 90° instead of relying on
+  // screen.orientation.lock (iOS Safari rejects it). Pointer math is remapped below.
+  const [landscape, setLandscape] = useState(false);
+  const [windowSize, setWindowSize] = useState(() => ({
+    w: typeof window !== 'undefined' ? window.innerWidth : 390,
+    h: typeof window !== 'undefined' ? window.innerHeight : 844,
+  }));
+  const [isPhonePortrait, setIsPhonePortrait] = useState(
+    () =>
+      typeof window !== 'undefined' &&
+      window.innerWidth < 768 &&
+      window.innerHeight > window.innerWidth,
+  );
+  const landscapeActive = landscape && isPhonePortrait;
+  const landscapeRef = useRef(landscapeActive);
+  landscapeRef.current = landscapeActive;
+  const windowSizeRef = useRef(windowSize);
+  windowSizeRef.current = windowSize;
 
   // Camera state: world (0,0) initially maps to viewport upper-center
   const [cam, setCam] = useState({ panX: 600, panY: 360, zoom: 1 });
@@ -301,7 +328,8 @@ export const InspirationCanvas = forwardRef<
     if (!el) return;
     const update = () => {
       const w = Math.max(320, el.clientWidth);
-      const h = Math.max(460, el.clientHeight);
+      // 横屏模式下容器高度 = 竖屏宽度（约 390），不能按竖屏的 460 下限夹
+      const h = Math.max(landscapeRef.current ? 260 : 460, el.clientHeight);
       setViewSize({ w, h });
     };
     update();
@@ -310,16 +338,71 @@ export const InspirationCanvas = forwardRef<
     return () => ro.disconnect();
   }, []);
 
-  const clientToWorld = useCallback((clientX: number, clientY: number) => {
-    const rect = viewportRef.current?.getBoundingClientRect();
-    const lx = clientX - (rect?.left ?? 0);
-    const ly = clientY - (rect?.top ?? 0);
-    const { panX, panY, zoom } = camRef.current;
-    return {
-      x: (lx - panX) / zoom,
-      y: (ly - panY) / zoom,
+  // Track window size / phone-portrait for the canvas landscape mode
+  useEffect(() => {
+    const update = () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      setWindowSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+      setIsPhonePortrait(w < 768 && h > w);
+    };
+    update();
+    window.addEventListener('resize', update);
+    window.addEventListener('orientationchange', update);
+    return () => {
+      window.removeEventListener('resize', update);
+      window.removeEventListener('orientationchange', update);
     };
   }, []);
+
+  // Never leave the browser orientation locked after leaving the canvas
+  useEffect(
+    () => () => {
+      try {
+        (screen.orientation as LockableScreenOrientation | undefined)?.unlock?.();
+      } catch {
+        // iOS Safari may not implement it; the CSS rotation is the real mechanism
+      }
+    },
+    [],
+  );
+
+  // Screen <-> canvas-local coordinates. In landscape the stage is rendered with
+  // translate3d(viewportW, 0, 0) rotate(90deg), so local x = screen y and
+  // local y = viewportW - screen x.
+  const clientToLocal = useCallback((clientX: number, clientY: number) => {
+    if (landscapeRef.current) {
+      return { lx: clientY, ly: windowSizeRef.current.w - clientX };
+    }
+    const rect = viewportRef.current?.getBoundingClientRect();
+    return { lx: clientX - (rect?.left ?? 0), ly: clientY - (rect?.top ?? 0) };
+  }, []);
+
+  const localToClient = useCallback((lx: number, ly: number) => {
+    if (landscapeRef.current) {
+      return { x: windowSizeRef.current.w - ly, y: lx };
+    }
+    const rect = viewportRef.current?.getBoundingClientRect();
+    return { x: (rect?.left ?? 0) + lx, y: (rect?.top ?? 0) + ly };
+  }, []);
+
+  // Pointer deltas in a rotated stage: dx/屏幕 → dy/画布，dy/屏幕 → -dx/画布
+  const toLocalDelta = useCallback(
+    (dx: number, dy: number) => (landscapeRef.current ? { dx: dy, dy: -dx } : { dx, dy }),
+    [],
+  );
+
+  const clientToWorld = useCallback(
+    (clientX: number, clientY: number) => {
+      const { lx, ly } = clientToLocal(clientX, clientY);
+      const { panX, panY, zoom } = camRef.current;
+      return {
+        x: (lx - panX) / zoom,
+        y: (ly - panY) / zoom,
+      };
+    },
+    [clientToLocal],
+  );
 
   const fitAll = useCallback(() => {
     const targetNodes = effectiveNodes.filter(
@@ -357,6 +440,27 @@ export const InspirationCanvas = forwardRef<
       zoom,
     });
   }, [effectiveNodes, lens, viewSize.w, viewSize.h]);
+
+  // Phone landscape: rotate the stage 90° and (best-effort) lock orientation.
+  // iOS Safari rejects lock(); the CSS rotation is what actually makes it work.
+  const toggleLandscape = useCallback(() => {
+    const next = !landscape;
+    try {
+      const orientation = screen.orientation as LockableScreenOrientation | undefined;
+      if (next) {
+        void orientation?.lock?.('landscape')?.catch(() => {});
+      } else {
+        orientation?.unlock?.();
+      }
+    } catch {
+      // ignore: lock is a progressive enhancement
+    }
+    setLandscape(next);
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => fitAll());
+    });
+    onToast(next ? '已开启横屏大画布浏览' : '已退出横屏');
+  }, [landscape, fitAll, onToast]);
 
   // Initial auto-fit once nodes load
   useEffect(() => {
@@ -810,9 +914,7 @@ export const InspirationCanvas = forwardRef<
       const normalizedDeltaY = e.deltaY * scaleUnit;
       const zoomSpeed = e.ctrlKey ? 0.0065 : 0.0014;
 
-      const rect = el.getBoundingClientRect();
-      const mx = e.clientX - rect.left;
-      const my = e.clientY - rect.top;
+      const { lx: mx, ly: my } = clientToLocal(e.clientX, e.clientY);
 
       setCam((prev) => {
         const factor = Math.exp(-normalizedDeltaY * zoomSpeed);
@@ -830,7 +932,7 @@ export const InspirationCanvas = forwardRef<
     return () => {
       el.removeEventListener('wheel', handleNativeWheel);
     };
-  }, []);
+  }, [clientToLocal]);
 
   const handleCanvasPointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1023,11 +1125,14 @@ export const InspirationCanvas = forwardRef<
       if (!editMode || node.locked) return;
       e.stopPropagation();
       safeCapturePointer(viewportRef.current, e.pointerId);
-      const rect = viewportRef.current?.getBoundingClientRect();
       const sz = estimateNodeSize(node);
       const { panX, panY, zoom } = camRef.current;
-      const centerClientX = (rect?.left ?? 0) + panX + (node.x + sz.w / 2) * zoom;
-      const centerClientY = (rect?.top ?? 0) + panY + (node.y + sz.h / 2) * zoom;
+      const center = localToClient(
+        panX + (node.x + sz.w / 2) * zoom,
+        panY + (node.y + sz.h / 2) * zoom,
+      );
+      const centerClientX = center.x;
+      const centerClientY = center.y;
       const startAngle = Math.atan2(
         e.clientY - centerClientY,
         e.clientX - centerClientX,
@@ -1041,7 +1146,7 @@ export const InspirationCanvas = forwardRef<
         origRot: node.rotation ?? 0,
       };
     },
-    [editMode],
+    [editMode, localToClient],
   );
 
   const handleStartPortLink = useCallback(
@@ -1090,9 +1195,7 @@ export const InspirationCanvas = forwardRef<
           const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
           const midX = (pts[0].x + pts[1].x) / 2;
           const midY = (pts[0].y + pts[1].y) / 2;
-          const rect = viewportRef.current?.getBoundingClientRect();
-          const lx = midX - (rect?.left ?? 0);
-          const ly = midY - (rect?.top ?? 0);
+          const { lx, ly } = clientToLocal(midX, midY);
           const ps = pinchStartRef.current;
           const nextZoom = Math.min(2.0, Math.max(0.35, ps.zoom * (dist / ps.dist)));
           setCam({
@@ -1120,8 +1223,10 @@ export const InspirationCanvas = forwardRef<
       if (act.kind === 'none') return;
 
       if (act.kind === 'pan') {
-        const dx = e.clientX - act.startClientX;
-        const dy = e.clientY - act.startClientY;
+        const { dx, dy } = toLocalDelta(
+          e.clientX - act.startClientX,
+          e.clientY - act.startClientY,
+        );
         setCam((prev) => ({
           ...prev,
           panX: act.origPanX + dx,
@@ -1131,8 +1236,10 @@ export const InspirationCanvas = forwardRef<
       }
 
       if (act.kind === 'pan_or_tap') {
-        const dx = e.clientX - act.startClientX;
-        const dy = e.clientY - act.startClientY;
+        const { dx, dy } = toLocalDelta(
+          e.clientX - act.startClientX,
+          e.clientY - act.startClientY,
+        );
         if (!act.panned && Math.hypot(dx, dy) > 6) {
           act.panned = true;
         }
@@ -1147,8 +1254,10 @@ export const InspirationCanvas = forwardRef<
       }
 
       if (act.kind === 'drag_node') {
-        const dx = (e.clientX - act.startClientX) / camRef.current.zoom;
-        const dy = (e.clientY - act.startClientY) / camRef.current.zoom;
+        const { dx, dy } = toLocalDelta(
+          (e.clientX - act.startClientX) / camRef.current.zoom,
+          (e.clientY - act.startClientY) / camRef.current.zoom,
+        );
         if (!act.moved && Math.hypot(dx, dy) > 4) {
           act.moved = true;
           setIsManipulating(true);
@@ -1200,8 +1309,12 @@ export const InspirationCanvas = forwardRef<
       if (act.kind === 'resize_node') {
         setIsManipulating(true);
         const factor = camRef.current.zoom * (act.nodeType === 'frame' ? 1 : act.scale);
-        const rawDx = (e.clientX - act.startClientX) / factor;
-        const rawDy = (e.clientY - act.startClientY) / factor;
+        const rawDelta = toLocalDelta(
+          (e.clientX - act.startClientX) / factor,
+          (e.clientY - act.startClientY) / factor,
+        );
+        const rawDx = rawDelta.dx;
+        const rawDy = rawDelta.dy;
         const targetNode = effectiveNodes.find((n) => n.id === act.nodeId);
         const rad = (((targetNode?.rotation ?? 0) * Math.PI) / 180);
         const cos = Math.cos(rad);
@@ -1245,8 +1358,10 @@ export const InspirationCanvas = forwardRef<
       }
 
       if (act.kind === 'drag_stroke') {
-        const dx = (e.clientX - act.startClientX) / camRef.current.zoom;
-        const dy = (e.clientY - act.startClientY) / camRef.current.zoom;
+        const { dx, dy } = toLocalDelta(
+          (e.clientX - act.startClientX) / camRef.current.zoom,
+          (e.clientY - act.startClientY) / camRef.current.zoom,
+        );
         if (!act.moved && Math.hypot(dx, dy) > 4) act.moved = true;
         if (act.moved) {
           setLiveStrokeDelta({ id: act.strokeId, dx, dy });
@@ -1283,7 +1398,7 @@ export const InspirationCanvas = forwardRef<
         }
       }
     },
-    [linkingWire, clientToWorld, effectiveNodes, strokes, onDeleteStroke],
+    [linkingWire, clientToWorld, clientToLocal, toLocalDelta, effectiveNodes, strokes, onDeleteStroke],
   );
 
   const handleViewportPointerUp = useCallback(
@@ -1331,8 +1446,10 @@ export const InspirationCanvas = forwardRef<
         setDraggingNodeId(null);
         if (act.moved) {
           const ov = liveNodeOverridesRef.current[act.nodeId];
-          const fallbackDx = (e.clientX - act.startClientX) / camRef.current.zoom;
-          const fallbackDy = (e.clientY - act.startClientY) / camRef.current.zoom;
+          const { dx: fallbackDx, dy: fallbackDy } = toLocalDelta(
+            (e.clientX - act.startClientX) / camRef.current.zoom,
+            (e.clientY - act.startClientY) / camRef.current.zoom,
+          );
           const finalX = ov?.x ?? Math.round(act.origX + fallbackDx);
           const finalY = ov?.y ?? Math.round(act.origY + fallbackDy);
           const deltaX = finalX - act.origX;
@@ -1471,6 +1588,7 @@ export const InspirationCanvas = forwardRef<
       edges,
       getNodeBookId,
       getNodeDisplayName,
+      toLocalDelta,
     ],
   );
 
@@ -1710,8 +1828,20 @@ export const InspirationCanvas = forwardRef<
           void importStickerFiles(e.dataTransfer.files, wPt);
         }
       }}
-      className="relative w-full h-dvh overflow-hidden select-none touch-none"
+      className={`${
+        landscapeActive
+          ? 'fixed top-0 left-0 z-50 overflow-hidden select-none touch-none'
+          : 'relative w-full h-dvh overflow-hidden select-none touch-none'
+      }`}
       style={{
+        ...(landscapeActive
+          ? {
+              width: `${windowSize.h}px`,
+              height: `${windowSize.w}px`,
+              transform: `translate3d(${windowSize.w}px, 0, 0) rotate(90deg)`,
+              transformOrigin: 'top left',
+            }
+          : {}),
         cursor:
           lens === 'annotate'
             ? inkMode === 'eraser'
@@ -3093,6 +3223,25 @@ export const InspirationCanvas = forwardRef<
         >
           <Compass className="w-3.5 h-3.5" />
         </button>
+        {isPhonePortrait && (
+          <button
+            type="button"
+            onClick={toggleLandscape}
+            className="hit-expand h-7 px-2 rounded-full hover:bg-[var(--surface-2)] inline-flex items-center justify-center gap-1"
+            title={landscapeActive ? '退出横屏' : '横屏浏览'}
+            aria-label={landscapeActive ? '退出横屏' : '横屏浏览'}
+            style={
+              landscapeActive ? { backgroundColor: 'var(--text)', color: 'var(--surface)' } : undefined
+            }
+          >
+            {landscapeActive ? (
+              <Minimize2 className="w-3.5 h-3.5" />
+            ) : (
+              <Smartphone className="w-3.5 h-3.5" />
+            )}
+            <span className="text-[10px]">{landscapeActive ? '退出' : '横屏'}</span>
+          </button>
+        )}
       </div>
 
       {/* Empty Canvas Gentle Invitation */}

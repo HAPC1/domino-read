@@ -8,11 +8,11 @@ Local-first PWA e-book reader (EPUB / TXT) with a BYOK AI thinking partner, immu
 
 ## v1.5.0 — 仓库整合版
 
-This release merges the shipped 1.1.4 frontend with the 1.2.0 cloud backend into one coherent, buildable tree. Versions are unified at `v1.5.0` (`package.json` + backend `VERSION`).
+This release merges the shipped 1.1.4 reader with the 1.2.0 account UI and cloud backend into one coherent, buildable tree. Versions are unified at `v1.5.0` (`package.json` + backend `VERSION`).
 
-- **Frontend**: 1.1.x UI. Cloud login takes `username` + `password` (legacy invite-code accounts keep working — the server upgrades them to a password hash on first login). **No sign-up UI is exposed in this build.**
+- **Frontend**: 1.1.4 base plus the 1.2.0 account UI — login / register tabs, password login (legacy invite-code accounts keep working and are upgraded on first login), `/auth/config`-driven limits, and a 429 retry countdown. The inspiration canvas also has a **phone landscape mode** (rotates the stage 90° and best-effort locks orientation).
 - **Backend**: 1.2.0 capabilities — password / invite-code login, `POST /auth/register`, per-IP rate limits, 200 MB per-user content quota, gzip request bodies.
-- **Account provisioning**: `POST /auth/register` (API), or `backend/manage.py add-user` / `set-password` (CLI).
+- **Account provisioning**: sign up in-app, or `POST /auth/register` / `backend/manage.py add-user` / `set-password`.
 - **Compatibility**: the cloud-save protocol (snapshot + `cloud_rev` optimistic lock, `book_id = sha256:<hex>`) and the BYOK AI path are unchanged from 1.1.4.
 
 See [`backend/README.md`](./backend/README.md) for the API contract and [`backend/INSTALL.md`](./backend/INSTALL.md) for deployment.
