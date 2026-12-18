@@ -43,8 +43,6 @@ export function CloudLoginModal({
     showToast,
   } = useAppStore();
 
-  const [username, setUsername] = useState('hapc');
-  const [signedInUser, setSignedInUser] = useState<string | null>(null);
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -58,11 +56,6 @@ export function CloudLoginModal({
     if (busy || countdown > 0) return;
     setError(null);
 
-    if (!username.trim()) {
-      setError('请输入用户名');
-      return;
-    }
-
     const passwordError = validatePasswordRequired(password);
     if (passwordError) {
       setError(passwordError);
@@ -71,18 +64,18 @@ export function CloudLoginModal({
 
     setBusy(true);
     try {
-      const res = await cloud.login(username, password);
-      setSignedInUser(res.username);
+      await cloud.login('hapc', password);
       setCloudLoggedIn(true);
       setPassword('');
       try {
         const meta = await cloud.status();
         setCloudMeta(meta);
         setCloudHasConflict(meta.cloud_rev !== cloud.syncedRev);
-        showToast(`登录成功 · 云端 rev ${meta.cloud_rev}`);
+        showToast(`已解锁云端同步 · rev ${meta.cloud_rev}`);
       } catch {
-        showToast('登录成功，云端状态将在恢复网络后自动刷新');
+        showToast('已解锁，恢复网络后将自动同步');
       }
+      onClose();
     } catch (err) {
       const message = mapAuthError(err);
       setError(message);
@@ -99,9 +92,8 @@ export function CloudLoginModal({
 
   function handleLogout() {
     cloud.logout();
-    setSignedInUser(null);
     resetCloudState();
-    showToast('已退出云存档登录（本地数据保留）');
+    showToast('已锁定本机云同步（本地数据保留）');
   }
 
   return (
@@ -143,12 +135,12 @@ export function CloudLoginModal({
             </div>
             <div>
               <h2 className="text-base font-semibold tracking-tight">
-                {cloudLoggedIn ? '云存档已连接' : '云存档'}
+                {cloudLoggedIn ? '云端自动同步已开启' : '私人书房门禁'}
               </h2>
               <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                 {cloudLoggedIn
-                  ? '可前往「设置」上传、恢复快照或解冲突'
-                  : '登录后可在手机 / 平板 / 电脑间同步阅读进度'}
+                  ? '跨设备自动同步已生效，可前往「设置」导出本地 JSON 备份'
+                  : '输入访问口令一次即可永久记住，手机 / 平板 / 电脑自动统一'}
               </p>
             </div>
           </div>
@@ -178,7 +170,7 @@ export function CloudLoginModal({
               <div className="flex items-center justify-between gap-2">
                 <span style={{ color: 'var(--text-muted)' }}>当前状态</span>
                 <span className="font-mono font-semibold">
-                  {signedInUser ? `${signedInUser} · 已认证` : '已登录'}
+                  hapc · 自动同步中
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
@@ -238,29 +230,8 @@ export function CloudLoginModal({
         ) : (
           <form onSubmit={handleSubmit} className="space-y-3.5" noValidate>
             <div className="space-y-1.5">
-              <label className="text-xs font-medium block" htmlFor="cloud-username">
-                用户名
-              </label>
-              <input
-                id="cloud-username"
-                type="text"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="hapc"
-                autoComplete="username"
-                autoCapitalize="none"
-                spellCheck={false}
-                className="w-full rounded-xl px-3.5 py-2.5 text-sm outline-none font-mono"
-                style={{
-                  backgroundColor: 'var(--surface-2)',
-                  border: '1px solid var(--line-subtle)',
-                }}
-              />
-            </div>
-
-            <div className="space-y-1.5">
               <label className="text-xs font-medium block" htmlFor="cloud-password">
-                密码
+                访问口令
               </label>
               <div className="relative">
                 <input
@@ -268,8 +239,9 @@ export function CloudLoginModal({
                   type={showPassword ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="请输入密码"
+                  placeholder="请输入私人访问口令"
                   autoComplete="current-password"
+                  autoFocus
                   className="w-full rounded-xl px-3.5 py-2.5 pr-11 text-sm outline-none font-mono"
                   style={{
                     backgroundColor: 'var(--surface-2)',
@@ -279,7 +251,7 @@ export function CloudLoginModal({
                 <button
                   type="button"
                   onClick={() => setShowPassword((v) => !v)}
-                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                  aria-label={showPassword ? '隐藏口令' : '显示口令'}
                   className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full inline-flex items-center justify-center"
                   style={{ color: 'var(--text-muted)' }}
                 >
@@ -302,7 +274,7 @@ export function CloudLoginModal({
             )}
 
             <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-              不登录也可完整离线使用本地书架与思考卡片；AI API Key 仅保留在本机，不会上传到云端。
+              输一次即可长期记住；解锁后自动同步云端书库与云端内置 AI，随时可在设置中导出本地 JSON 备份。
             </p>
 
             <div className="flex items-center gap-2.5 pt-1">
@@ -314,10 +286,10 @@ export function CloudLoginModal({
                 <LogIn className="w-3.5 h-3.5" />
                 <span>
                   {busy
-                    ? '登录中…'
+                    ? '验证中…'
                     : countdown > 0
                       ? `请 ${countdown} 秒后重试`
-                      : '登录云存档'}
+                      : '解锁并自动同步'}
                 </span>
               </button>
               <button
@@ -329,7 +301,7 @@ export function CloudLoginModal({
                   color: 'var(--text-muted)',
                 }}
               >
-                暂不登录
+                暂不解锁
               </button>
             </div>
           </form>

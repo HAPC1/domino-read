@@ -184,7 +184,6 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   );
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
 
-  const [cloudUser, setCloudUser] = useState('hapc');
   const [cloudInvite, setCloudInvite] = useState('');
   const [cloudShowPassword, setCloudShowPassword] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
@@ -393,11 +392,6 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     if (cloudBusy || authCountdown > 0) return;
     setCloudError(null);
 
-    if (!cloudUser.trim()) {
-      setCloudError('请输入用户名');
-      return;
-    }
-
     const passwordError = validatePasswordRequired(cloudInvite);
     if (passwordError) {
       setCloudError(passwordError);
@@ -406,16 +400,16 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
 
     setCloudBusy(true);
     try {
-      await cloud.login(cloudUser, cloudInvite);
+      await cloud.login('hapc', cloudInvite);
       setCloudLoggedIn(true);
       setCloudInvite('');
       try {
         const meta = await cloud.status();
         setCloudMeta(meta);
         setCloudHasConflict(meta.cloud_rev !== cloud.syncedRev);
-        showToast(`登录成功 · 云端 rev ${meta.cloud_rev}`);
+        showToast(`已解锁云端自动同步 · rev ${meta.cloud_rev}`);
       } catch {
-        showToast('登录成功，云端状态将在恢复网络后自动刷新');
+        showToast('已解锁，恢复网络后将自动同步');
       }
     } catch (err) {
       const message = mapAuthError(err);
@@ -1356,44 +1350,28 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
 
         {!cloudLoggedIn ? (
           <form onSubmit={(e) => void handleCloudLogin(e)} className="space-y-3" noValidate>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-                  用户名
-                </label>
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+                私人访问口令（输一次永久记住）
+              </label>
+              <div className="relative">
                 <input
-                  value={cloudUser}
-                  onChange={(e) => setCloudUser(e.target.value)}
-                  placeholder="hapc"
-                  autoComplete="username"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+                  type={cloudShowPassword ? 'text' : 'password'}
+                  value={cloudInvite}
+                  onChange={(e) => setCloudInvite(e.target.value)}
+                  placeholder="请输入访问口令"
+                  autoComplete="current-password"
+                  className="input-field w-full px-3 py-2 pr-9 rounded-xl text-xs font-mono"
                 />
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-                  密码
-                </label>
-                <div className="relative">
-                  <input
-                    type={cloudShowPassword ? 'text' : 'password'}
-                    value={cloudInvite}
-                    onChange={(e) => setCloudInvite(e.target.value)}
-                    placeholder="请输入密码"
-                    autoComplete="current-password"
-                    className="input-field w-full px-3 py-2 pr-9 rounded-xl text-xs font-mono"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setCloudShowPassword((v) => !v)}
-                    aria-label={cloudShowPassword ? '隐藏密码' : '显示密码'}
-                    className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full inline-flex items-center justify-center"
-                    style={{ color: 'var(--text-muted)' }}
-                  >
-                    {cloudShowPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setCloudShowPassword((v) => !v)}
+                  aria-label={cloudShowPassword ? '隐藏口令' : '显示口令'}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full inline-flex items-center justify-center"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {cloudShowPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                </button>
               </div>
             </div>
 
@@ -1419,15 +1397,15 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                 <Cloud className="w-3.5 h-3.5" />
                 <span>
                   {cloudBusy
-                    ? '登录中...'
+                    ? '验证中...'
                     : authCountdown > 0
                       ? `请 ${authCountdown} 秒后重试`
-                      : '登录云存档'}
+                      : '解锁并自动同步'}
                 </span>
               </button>
               <span className="text-[11px] inline-flex items-center gap-1" style={{ color: 'var(--text-muted)' }}>
                 <CloudOff className="w-3 h-3" />
-                <span>未登录仍 100% 纯本地运行</span>
+                <span>离线仍 100% 本地可读，支持 JSON 备份</span>
               </span>
             </div>
           </form>

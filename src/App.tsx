@@ -104,6 +104,49 @@ export default function App() {
         useAppStore.getState().setCloudMeta(remote);
 
         if (remote.cloud_rev !== cloud.syncedRev) {
+          const [bookCount, puzzleCount, planCount] = await Promise.all([
+            db.books.count(),
+            db.puzzles.count(),
+            db.readingPlans.count(),
+          ]);
+          const localEmpty = bookCount === 0 && puzzleCount === 0 && planCount === 0;
+          const hasLocalChanges = useAppStore.getState().cloudPending && !localEmpty;
+
+          const {
+            downloadAndApplyCloudSnapshot,
+            hydrateCloudBooksAfterPull,
+            mergeCloudAndLocalAndUpload,
+          } = await import('./services/cloudSync');
+
+          if (!hasLocalChanges && remote.cloud_rev > 0) {
+            // 另一台设备更新了云端，本机无未同步改动 → 自动静默拉取最新云端数据
+            const pulled = await downloadAndApplyCloudSnapshot();
+            if (pulled) {
+              useAppStore.getState().markCloudSynced(pulled);
+              void hydrateCloudBooksAfterPull().catch(() => undefined);
+              broadcastTabEvent('cloud_synced', { cloudRev: pulled.cloud_rev, pulled: true });
+              useAppStore.getState().showToast(`已自动同步云端最新数据 · rev ${pulled.cloud_rev}`);
+            }
+            return;
+          }
+
+          if (hasLocalChanges && remote.cloud_rev > 0) {
+            // 双方都有改动 → 自动双向智能合并并上传
+            const merged = await mergeCloudAndLocalAndUpload();
+            if (merged) {
+              useAppStore.getState().markCloudSynced({
+                cloud_rev: merged.cloudRev,
+                device_name: deviceName(),
+                updated_at: merged.updatedAt,
+                summary: merged.summary,
+              });
+              void hydrateCloudBooksAfterPull().catch(() => undefined);
+              broadcastTabEvent('cloud_synced', { cloudRev: merged.cloudRev });
+              useAppStore.getState().showToast(`已自动合并跨设备数据 · rev ${merged.cloudRev}`);
+            }
+            return;
+          }
+
           useAppStore.getState().setCloudHasConflict(true);
           return;
         }
@@ -167,25 +210,39 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let debounceTimer: number | null = null;
     const unsubscribeMutations = subscribeLocalMutations(() => {
       if (cloud.loggedIn) {
         useAppStore.getState().setCloudPending(true);
+        if (debounceTimer !== null) {
+          window.clearTimeout(debounceTimer);
+        }
+        debounceTimer = window.setTimeout(() => {
+          debounceTimer = null;
+          void runForegroundCloudSync(true);
+        }, 4000);
       }
       broadcastTabEvent('data_changed');
     });
     return () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
       unsubscribeMutations();
     };
-  }, []);
+  }, [runForegroundCloudSync]);
 
   useEffect(() => {
-    if (ready && cloud.loggedIn) {
+    if (ready && cloudLoggedIn && cloud.loggedIn) {
       void runForegroundCloudSync(true);
     }
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        void runForegroundCloudSync(false);
+        void runForegroundCloudSync(true);
       }
+    };
+    const onOnline = () => {
+      void runForegroundCloudSync(true);
     };
     const unsubscribeTabs = subscribeTabEvents((ev) => {
       if (ev.pulled) {
@@ -213,11 +270,13 @@ export default function App() {
       }
     });
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('online', onOnline);
     return () => {
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('online', onOnline);
       unsubscribeTabs();
     };
-  }, [ready, runForegroundCloudSync]);
+  }, [ready, cloudLoggedIn, runForegroundCloudSync]);
 
   const refreshTodayWords = useCallback(async () => {
     const snap = await getOrCreateTodaySnapshot();
