@@ -959,12 +959,50 @@ def _sse(obj: dict) -> str:
     return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
 
 
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+
+
+@app.get("/api/v1/ai/models")
+async def ai_models(request: Request):
+    """个人独享：列出本机 Magpie 可用模型，供前端下拉切换。"""
+    await require_user_async(request)
+    if not MAGPIE_KEY:
+        raise ApiError(503, "AI_NOT_CONFIGURED", "云端 AI 服务未配置")
+    url = f"{MAGPIE_BASE}/models"
+    headers = {"Authorization": f"Bearer {MAGPIE_KEY}"}
+    models: list[dict] = []
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=3.0)) as client:
+            resp = await client.get(url, headers=headers)
+        if resp.status_code == 200:
+            data = (resp.json() or {}).get("data") or []
+            seen: set[str] = set()
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("id") or "").strip()
+                if not mid or mid in seen or not _MODEL_ID_RE.match(mid):
+                    continue
+                seen.add(mid)
+                label = str(item.get("display_name") or mid).strip() or mid
+                models.append({"id": mid, "name": label})
+    except Exception:
+        pass
+    if not models and MAGPIE_MODEL:
+        models.append({"id": MAGPIE_MODEL, "name": MAGPIE_MODEL})
+    return {"default_model": MAGPIE_MODEL, "models": models}
+
+
 @app.post("/api/v1/ai/chat")
 async def ai_chat(request: Request):
     user = await require_user_async(request)
     body = await _json_body(request, MAX_AI_BODY)
     messages = _clean_messages(body)
     stream = bool(body.get("stream"))
+    req_model = str(body.get("model") or "").strip()
+    if req_model and not _MODEL_ID_RE.match(req_model):
+        raise ApiError(400, "BAD_REQUEST", "model 参数非法")
+    target_model = req_model or MAGPIE_MODEL
 
     max_tokens = body.get("max_tokens")
     if isinstance(max_tokens, bool):
@@ -981,7 +1019,7 @@ async def ai_chat(request: Request):
 
     _ai_check_quota(user["id"])
 
-    payload = {"model": MAGPIE_MODEL, "messages": messages,
+    payload = {"model": target_model, "messages": messages,
                "max_tokens": max_tokens, "stream": stream}
     headers = {"Authorization": f"Bearer {MAGPIE_KEY}", "Content-Type": "application/json"}
     url = f"{MAGPIE_BASE}/chat/completions"

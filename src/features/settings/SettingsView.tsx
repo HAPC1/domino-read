@@ -143,6 +143,11 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   const [model, setModel] = useState(aiConfig.model);
   const [fastModel, setFastModel] = useState(aiConfig.fastModel || '');
   const [embeddingModel, setEmbeddingModel] = useState(aiConfig.embeddingModel || '');
+  const [cloudModel, setCloudModel] = useState(aiConfig.cloudModel || '');
+  const [cloudFastModel, setCloudFastModel] = useState(aiConfig.cloudFastModel || '');
+  const [cloudModelsList, setCloudModelsList] = useState<Array<{ id: string; name: string }>>([]);
+  const [cloudDefaultModel, setCloudDefaultModel] = useState<string>('');
+  const [loadingCloudModels, setLoadingCloudModels] = useState(false);
   const [dailyGoal, setDailyGoal] = useState(aiConfig.dailyGoal);
   const [persona, setPersona] = useState<AICompanionPersona>(aiConfig.persona ?? 'editor');
   const [replyLength, setReplyLength] = useState<AIReplyLength>(
@@ -236,10 +241,35 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
           resetCloudState();
         }
       });
+    cloud
+      .aiModels()
+      .then((res) => {
+        if (!active) return;
+        setCloudDefaultModel(res.default_model || '');
+        setCloudModelsList(Array.isArray(res.models) ? res.models : []);
+      })
+      .catch(() => {
+        // ignore model list error when offline
+      });
     return () => {
       active = false;
     };
   }, [cloudLoggedIn, resetCloudState, setCloudHasConflict, setCloudLoggedIn, setCloudMeta]);
+
+  async function handleRefreshCloudModels() {
+    if (!cloud.loggedIn || loadingCloudModels) return;
+    setLoadingCloudModels(true);
+    try {
+      const res = await cloud.aiModels();
+      setCloudDefaultModel(res.default_model || '');
+      setCloudModelsList(Array.isArray(res.models) ? res.models : []);
+      showToast(`已刷新本机模型列表（共 ${res.models.length} 个）`);
+    } catch (err) {
+      showToast(formatCloudErrorMessage(err));
+    } finally {
+      setLoadingCloudModels(false);
+    }
+  }
 
   function buildDraftAIConfig(): AIConfig {
     return {
@@ -247,6 +277,8 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       apiKey: apiKey.trim(),
       model: model.trim(),
       fastModel: fastModel.trim(),
+      cloudModel: cloudModel.trim() || undefined,
+      cloudFastModel: cloudFastModel.trim() || undefined,
       embeddingModel: embeddingModel.trim(),
       dailyGoal: Math.max(100, Number(dailyGoal) || 1500),
       persona,
@@ -867,6 +899,93 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
               />
             </div>
           </div>
+
+          {cloudLoggedIn && !apiKey.trim() && (
+            <div
+              className="rounded-2xl p-3.5 space-y-3 border"
+              style={{
+                backgroundColor: 'var(--tint-sky-soft)',
+                borderColor: 'var(--line-subtle)',
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold">云端内置 AI（本机 Magpie 多模型）</div>
+                  <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    当前未填外部 API Key，直接调用你的专属服务端网关；留空则使用默认模型
+                    {cloudDefaultModel ? `（${cloudDefaultModel}）` : ''}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshCloudModels()}
+                  disabled={loadingCloudModels}
+                  className="btn-ghost px-2.5 py-1.5 rounded-lg text-[11px] inline-flex items-center gap-1 shrink-0 disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3 h-3 ${loadingCloudModels ? 'animate-spin' : ''}`} />
+                  <span>刷新</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
+                    云端主伴读模型（对话精读 / 书末总结）
+                  </label>
+                  <select
+                    value={cloudModel}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setCloudModel(next);
+                      setAIConfig({
+                        ...buildDraftAIConfig(),
+                        cloudModel: next.trim() || undefined,
+                      });
+                    }}
+                    className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+                  >
+                    <option value="">
+                      默认（{cloudDefaultModel || '服务端默认'}）
+                    </option>
+                    {cloudModelsList.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name === m.id ? m.id : `${m.name} (${m.id})`}
+                      </option>
+                    ))}
+                    {cloudModel && !cloudModelsList.some((m) => m.id === cloudModel) && (
+                      <option value={cloudModel}>{cloudModel}</option>
+                    )}
+                  </select>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
+                    云端轻量模型（拼图 / 摘要 / 画像分流）
+                  </label>
+                  <select
+                    value={cloudFastModel}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setCloudFastModel(next);
+                      setAIConfig({
+                        ...buildDraftAIConfig(),
+                        cloudFastModel: next.trim() || undefined,
+                      });
+                    }}
+                    className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+                  >
+                    <option value="">同云端主模型</option>
+                    {cloudModelsList.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name === m.id ? m.id : `${m.name} (${m.id})`}
+                      </option>
+                    ))}
+                    {cloudFastModel && !cloudModelsList.some((m) => m.id === cloudFastModel) && (
+                      <option value={cloudFastModel}>{cloudFastModel}</option>
+                    )}
+                  </select>
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div className="space-y-1.5">

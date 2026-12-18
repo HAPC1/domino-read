@@ -119,6 +119,13 @@ export type CloudMeta = {
 
 export type CloudSnapshot = CloudMeta & { payload: unknown };
 
+export type CloudAIModelOption = { id: string; name: string };
+
+export type CloudAIModelsResponse = {
+  default_model: string;
+  models: CloudAIModelOption[];
+};
+
 export class CloudError extends Error {
   status: number;
   code: string;
@@ -473,18 +480,30 @@ export class DominoCloud {
 
   // ---------------- 云端内置 AI ----------------
 
+  aiModels(): Promise<CloudAIModelsResponse> {
+    return this.call("/ai/models");
+  }
+
   /**
    * 没配 BYOK 时走这里。SSE 格式与 OpenAI 兼容（只有 delta.content），
    * 现有解析器可以复用；注意会收到 `: ping` 心跳行，忽略即可。
    */
   async chat(
     messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
-    opts: { maxTokens?: number; onDelta?: (chunk: string) => void; signal?: AbortSignal } = {},
+    opts: { maxTokens?: number; model?: string; onDelta?: (chunk: string) => void; signal?: AbortSignal } = {},
   ): Promise<string> {
+    const reqBody: Record<string, unknown> = {
+      messages,
+      stream: true,
+      max_tokens: opts.maxTokens ?? 2048,
+    };
+    if (opts.model?.trim()) {
+      reqBody.model = opts.model.trim();
+    }
     const res = await fetch(this.base + "/ai/chat", {
       method: "POST",
       headers: this.auth({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ messages, stream: true, max_tokens: opts.maxTokens ?? 2048 }),
+      body: JSON.stringify(reqBody),
       signal: opts.signal,
     });
     if (!res.ok || !res.body) {

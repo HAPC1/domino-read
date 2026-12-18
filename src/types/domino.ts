@@ -278,6 +278,10 @@ export interface AIConfig {
   model: string;
   /** Optional lighter/faster model for background extraction (puzzle distill, daily digest, memory) */
   fastModel?: string;
+  /** Personal cloud AI (Magpie) model override when apiKey is empty */
+  cloudModel?: string;
+  /** Personal cloud AI (Magpie) fast model override for lightweight tasks */
+  cloudFastModel?: string;
   embeddingModel?: string;
   dailyGoal: number;
   /** Reading companion persona & guardrails */

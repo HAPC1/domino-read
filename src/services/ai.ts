@@ -208,6 +208,16 @@ export function resolveTaskModel(config: AIConfig, useFastModel = false): string
   return config.model.trim();
 }
 
+export function resolveCloudTaskModel(config: AIConfig, useFastModel = false): string | undefined {
+  if (useFastModel && config.cloudFastModel?.trim()) {
+    return config.cloudFastModel.trim();
+  }
+  if (config.cloudModel?.trim()) {
+    return config.cloudModel.trim();
+  }
+  return undefined;
+}
+
 export async function requestChatCompletion(
   config: AIConfig,
   messages: ChatMessage[],
@@ -224,6 +234,7 @@ export async function requestChatCompletion(
     try {
       const text = await cloud.chat(messages, {
         maxTokens: extra?.maxTokens ?? 2048,
+        model: resolveCloudTaskModel(config, extra?.useFastModel),
         signal,
       });
       return extractReasoningAndAnswer(text).answer;
@@ -344,6 +355,7 @@ export async function requestChatCompletionStream(
     try {
       const text = await cloud.chat(messages, {
         maxTokens: 2048,
+        model: resolveCloudTaskModel(config, false),
         signal,
         onDelta: (delta) => {
           const { reasoningDelta, answerDelta } = splitter.push(delta);
@@ -557,7 +569,11 @@ export async function testAIConnectionWithMetrics(
   const metrics = captured as StreamMetrics | null;
   return {
     ok: Boolean(reply && reply.trim().length > 0),
-    modelUsed: config.apiKey?.trim() ? config.model : '云端内置 AI',
+    modelUsed: config.apiKey?.trim()
+      ? config.model
+      : config.cloudModel?.trim()
+        ? `云端内置 · ${config.cloudModel.trim()}`
+        : '云端内置 AI',
     ttftMs: metrics?.ttftMs ?? 0,
     streamingSupported: metrics?.streamingSupported ?? false,
     replyPreview: (reply ?? '').slice(0, 32),
