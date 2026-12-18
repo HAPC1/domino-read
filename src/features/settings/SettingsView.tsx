@@ -386,7 +386,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
         showToast('登录成功，云端状态将在恢复网络后自动刷新');
       }
     } catch (err) {
-      const message = mapAuthError(err, 'login');
+      const message = mapAuthError(err);
       setCloudError(message);
       if (err instanceof CloudError && err.code === 'AUTH_RATE_LIMITED') {
         const raw = err.extra?.retry_after_sec;

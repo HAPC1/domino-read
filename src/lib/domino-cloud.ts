@@ -1,5 +1,5 @@
 /**
- * DominoRead 云存档 / 公共测试 AI 客户端
+ * DominoRead 云存档 / 云端内置 AI 客户端
  * 依赖：无（原生 fetch / crypto.subtle）。TS 直接拷进 src/lib/ 即可。
  *
  * 服务端契约见 https://read.hapc.store/api/v1（本地副本 /opt/domino/README.md）
@@ -118,16 +118,6 @@ export type CloudMeta = {
 };
 
 export type CloudSnapshot = CloudMeta & { payload: unknown };
-
-/** GET /auth/config 的返回（注册开关与长度约束） */
-export interface AuthConfig {
-  register_enabled?: boolean;
-  max_users?: number;
-  username_min?: number;
-  username_max?: number;
-  password_min?: number;
-  password_max?: number;
-}
 
 export class CloudError extends Error {
   status: number;
@@ -270,8 +260,8 @@ export class DominoCloud {
     const res = await fetch(this.base + path, { ...init, headers: this.auth(init.headers as Record<string, string>) });
     if (!res.ok) {
       const e = await readError(res);
-      // 登录/注册的 401 是「凭据不对」，不是「登录态过期」，不能顺手清掉已有 token
-      const isAuthEndpoint = path === "/auth/login" || path === "/auth/register";
+      // 登录的 401 是「凭据不对」，不是「登录态过期」，不能顺手清掉已有 token
+      const isAuthEndpoint = path === "/auth/login";
       if (res.status === 401 && !isAuthEndpoint) this.clearToken();
       throw new CloudError(res.status, e.code, e.message, e.cloud, e.extra);
     }
@@ -279,13 +269,6 @@ export class DominoCloud {
   }
 
   // ---------------- 账号 ----------------
-
-  /** 注册开关与用户名/密码长度约束（免鉴权） */
-  async authConfig(): Promise<AuthConfig> {
-    const res = await fetch(this.base + "/auth/config");
-    if (!res.ok) throw new CloudError(res.status, "UNKNOWN", res.statusText);
-    return res.json();
-  }
 
   private adoptSession(j: { token: string; username: string; user_id: string }): { username: string; user_id: string } {
     this.token = j.token;
@@ -298,18 +281,7 @@ export class DominoCloud {
     const j = await this.call("/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      // v1.2.0 起服务端「密码优先、邀请码兜底」：同一个字段对两种账号都成立，
-      // 老账号把原邀请码当密码输即可，验过后服务端会自动升级成密码哈希。
       body: JSON.stringify({ username: username.trim().toLowerCase(), password: credential.trim(), device_name: deviceName() }),
-    });
-    return this.adoptSession(j);
-  }
-
-  async register(username: string, password: string): Promise<{ username: string; user_id: string }> {
-    const j = await this.call("/auth/register", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: username.trim().toLowerCase(), password, device_name: deviceName() }),
     });
     return this.adoptSession(j);
   }
@@ -499,7 +471,7 @@ export class DominoCloud {
     return text;
   }
 
-  // ---------------- 公共测试 AI ----------------
+  // ---------------- 云端内置 AI ----------------
 
   /**
    * 没配 BYOK 时走这里。SSE 格式与 OpenAI 兼容（只有 delta.content），
@@ -634,9 +606,9 @@ export async function buildSnapshot(db: DexieLike): Promise<{ payload: Record<st
 const HEAVY_FIELDS = ["cover", "coverUrl", "coverDataUrl", "thumbnail", "thumbnailUrl", "image"];
 
 /**
- * 大字段瘦身：books 里的 Base64 封面**默认无条件剔除**（不等到逼近 8MB 才删）。
+ * 大字段瘦身：books 里的 Base64 封面**默认无条件剔除**（不等到逼近 16MB 才删）。
  *
- * 理由：服务端硬限 180MB 内存、快照上限 8MB，封面体积不可控且本来就不需要跨设备同步；
+ * 理由：服务端快照上限 16MB，封面体积不可控且紧凑缩略图已通过 cloudCoverDataUrl 同步；
  * 先删再算体积，免得"这次刚好没超"就传上去，下次多两本书就 413。
  */
 export function slimPayload(

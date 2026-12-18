@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DominoRead v1.5.0 接口验收（直连 127.0.0.1:18300，不经过 Caddy）"""
+"""DominoRead v1.6.0 个人独享版接口验收（直连 127.0.0.1:18300，不经过 Caddy）"""
 import json
 import urllib.request
 import urllib.error
@@ -47,10 +47,16 @@ def check(name, cond, detail=""):
         print(f"  FAIL  {name}  {detail}")
 
 
-print("== 1. health（免鉴权）==")
+print("== 1. health & 单人模式注册关闭（免鉴权）==")
 s, b, _ = call("GET", "/health")
 j = json.loads(b)
-check("200 + wal + v1.5.0", s == 200 and j["db"] == "wal" and j["version"] == "v1.5.0", f"{s} {b[:120]}")
+check("200 + wal + v1.6.0", s == 200 and j["db"] == "wal" and j["version"] == "v1.6.0", f"{s} {b[:120]}")
+s, b, _ = call("GET", "/auth/config")
+j = json.loads(b)
+check("auth/config 关闭公开注册", s == 200 and j.get("register_enabled") is False and j.get("max_users") == 1, f"{s} {b[:120]}")
+s, b, _ = call("POST", "/auth/register", {"username": "stranger", "password": "password123"})
+check("POST /auth/register → 403 REGISTER_DISABLED",
+      s == 403 and json.loads(b)["error"]["code"] == "REGISTER_DISABLED", f"{s} {b[:120]}")
 
 print("== 2. 鉴权边界 ==")
 s, b, _ = call("GET", "/cloud/status")
@@ -132,14 +138,14 @@ s, b, _ = call("PUT", "/books/b1/content?sha256=" + "0" * 64, raw=b"abc", token=
 check("声明 sha 不符 → 400 SHA_MISMATCH",
       s == 400 and json.loads(b)["error"]["code"] == "SHA_MISMATCH", f"{s}")
 
-big = b"x" * (15 * 1024 * 1024 + 1)
+big = b"x" * (50 * 1024 * 1024 + 1)
 s, b, _ = call("PUT", "/books/big/content", raw=big, token=TOKEN)
-check("超 15MB → 413", s == 413, f"{s} {b[:100]}")
+check("超 50MB → 413", s == 413, f"{s} {b[:100]}")
 
 s, b, h = call("GET", "/books/nonexistent/content", token=TOKEN)
 check("不存在的书 → 404", s == 404, f"{s}")
 
-print("== 7. 公共测试 AI ==")
+print("== 7. 云端内置 AI ==")
 s, b, _ = call("POST", "/ai/chat", {"messages": [{"role": "user", "content": "用一句话说你好"}]},
                token=TOKEN)
 j = json.loads(b)
