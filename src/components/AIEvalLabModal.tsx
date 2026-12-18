@@ -79,7 +79,7 @@ export function AIEvalLabModal({
 
   async function handleStartEval(mode: 'quick' | 'full') {
     if (!canUseAI(config)) {
-      onToast('请先填写可用的 API Key 或登录云存档以使用公共测试 AI');
+      onToast('请先填写可用的 API Key 或登录云存档以使用云端内置 AI');
       return;
     }
     if (running) return;
@@ -167,7 +167,7 @@ export function AIEvalLabModal({
                 AI 伴读评测实验室（Eval Lab）
               </h2>
               <p className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
-                当前被测：{config.apiKey?.trim() ? config.model : '公共测试 AI'}
+                当前被测：{config.apiKey?.trim() ? config.model : '云端内置 AI'}
                 {config.apiKey?.trim() && config.fastModel?.trim()
                   ? ` · 提炼分流 ${config.fastModel.trim()}`
                   : ''}

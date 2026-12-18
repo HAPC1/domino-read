@@ -1,19 +1,18 @@
-# DominoRead (`domino-read`) · v1.5.0
+# DominoRead (`domino-read`) · v1.6.0
 
-Local-first PWA e-book reader (EPUB / TXT) with a BYOK AI thinking partner, immutable daily thought cards, domino reading plans, an infinite inspiration canvas, and **optional** end-to-end cloud snapshot sync.
+Local-first PWA e-book reader (EPUB / PDF / TXT) with a personal cloud AI partner & BYOK support, immutable daily thought cards, domino reading plans, an infinite inspiration canvas, and personal cloud snapshot sync.
 
 - **Repository**: https://github.com/HAPC1/domino-read
 - **Product & Technical Spec**: [`SPEC.md`](./SPEC.md)
 - **Agent & Contributor Guidelines**: [`AGENTS.md`](./AGENTS.md)
 
-## v1.5.0 — 仓库整合版
+## v1.6.0 — 个人独享版
 
-This release merges the shipped 1.1.4 reader with the 1.2.0 account UI and cloud backend into one coherent, buildable tree. Versions are unified at `v1.5.0` (`package.json` + backend `VERSION`).
+This release adapts DominoRead from a multi-user public deployment to a single-user personal reader:
 
-- **Frontend**: 1.1.4 base plus the 1.2.0 account UI — login / register tabs, password login (legacy invite-code accounts keep working and are upgraded on first login), `/auth/config`-driven limits, and a 429 retry countdown. The inspiration canvas also has a **phone landscape mode** (rotates the stage 90° and best-effort locks orientation).
-- **Backend**: 1.2.0 capabilities — password / invite-code login, `POST /auth/register`, per-IP rate limits, 200 MB per-user content quota, gzip request bodies.
-- **Account provisioning**: sign up in-app, or `POST /auth/register` / `backend/manage.py add-user` / `set-password`.
-- **Compatibility**: the cloud-save protocol (snapshot + `cloud_rev` optimistic lock, `book_id = sha256:<hex>`) and the BYOK AI path are unchanged from 1.1.4.
+- **Registration disabled**: `POST /api/v1/auth/register` is disabled by default (`REGISTER_ENABLED=0`, `MAX_USERS=1`), returning `403 REGISTER_DISABLED`; registration UI tabs and public quota notices are removed from the frontend.
+- **Unthrottled personal cloud AI**: `AI_DAILY_LIMIT=0` and `AI_BURST_PER_MIN=0` remove daily/per-minute rate caps for the built-in cloud AI gateway, with `AI_MAX_TOKENS_CAP` raised to `8192`.
+- **Expanded personal sync quotas**: single-book content limit raised from 15 MB to **50 MB**, snapshot limit from 8 MB to **16 MB**, and per-user content storage quota from 200 MB to **5 GB**.
 
 See [`backend/README.md`](./backend/README.md) for the API contract and [`backend/INSTALL.md`](./backend/INSTALL.md) for deployment.
 

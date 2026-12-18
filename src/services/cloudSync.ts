@@ -38,8 +38,8 @@ export {
   type CloudSummary,
 };
 
-export const MAX_BOOK_TEXT_BYTES = 15 * 1024 * 1024;
-export const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+export const MAX_BOOK_TEXT_BYTES = 50 * 1024 * 1024;
+export const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 export const MAX_CLOUD_COVER_CHARS = 45_000;
 
 const coverCompressCache = new Map<string, string>();

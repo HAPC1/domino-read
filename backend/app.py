@@ -31,15 +31,15 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 
-VERSION = "v1.5.0"
+VERSION = "v1.6.0"
 
 DB_PATH = os.environ.get("DOMINO_DB", "/var/lib/domino/domino.db")
 MAGPIE_BASE = os.environ.get("MAGPIE_BASE_URL", "http://127.0.0.1:3425/v1").rstrip("/")
 MAGPIE_KEY = os.environ.get("MAGPIE_API_KEY", "")
 MAGPIE_MODEL = os.environ.get("MAGPIE_MODEL", "auto/deepseek-flash")
 
-MAX_CONTENT_BYTES = int(os.environ.get("MAX_CONTENT_BYTES", 15 * 1024 * 1024))
-MAX_SNAPSHOT_BYTES = int(os.environ.get("MAX_SNAPSHOT_BYTES", 8 * 1024 * 1024))
+MAX_CONTENT_BYTES = int(os.environ.get("MAX_CONTENT_BYTES", 50 * 1024 * 1024))
+MAX_SNAPSHOT_BYTES = int(os.environ.get("MAX_SNAPSHOT_BYTES", 16 * 1024 * 1024))
 MAX_SUMMARY_BYTES = int(os.environ.get("MAX_SUMMARY_BYTES", 256 * 1024))
 ALLOWED_ORIGINS = [o.strip() for o in os.environ.get(
     "ALLOWED_ORIGINS",
@@ -47,20 +47,19 @@ ALLOWED_ORIGINS = [o.strip() for o in os.environ.get(
 ).split(",") if o.strip()]
 MAX_AI_BODY = int(os.environ.get("MAX_AI_BODY", 256 * 1024))
 MAX_AI_PROMPT_CHARS = int(os.environ.get("MAX_AI_PROMPT_CHARS", 200_000))
-AI_DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "40"))
-AI_BURST_PER_MIN = int(os.environ.get("AI_BURST_PER_MIN", "6"))
-AI_MAX_TOKENS_CAP = int(os.environ.get("AI_MAX_TOKENS_CAP", "4096"))
+# 个人独享模式：<= 0 表示不限次数
+AI_DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "0"))
+AI_BURST_PER_MIN = int(os.environ.get("AI_BURST_PER_MIN", "0"))
+AI_MAX_TOKENS_CAP = int(os.environ.get("AI_MAX_TOKENS_CAP", "8192"))
 MAX_TOKENS_PER_USER = int(os.environ.get("MAX_TOKENS_PER_USER", "20"))
 
 # ---- 存储配额 ----
-# 开放注册后不能只限人数：每人可存无限本书、每本 15MB，50 人就能把磁盘打满。
-# 每个用户所有正文的总字节数上限（快照另有 8MB/人的硬上限，不往这里算）。
-MAX_USER_CONTENT_BYTES = int(os.environ.get("MAX_USER_CONTENT_BYTES", str(200 * 1024 * 1024)))
+# 个人独享模式默认放宽至 5GB（<= 0 表示不限）
+MAX_USER_CONTENT_BYTES = int(os.environ.get("MAX_USER_CONTENT_BYTES", str(5 * 1024 * 1024 * 1024)))
 
-# ---- 开放注册 ----
-# 全局用户数上限：这个服务是单 worker + 180M 内存的小机器，每个用户能存 8MB 快照
-# 和不限本数的正文。链接一旦外泄，没有上限就等于把磁盘交给陌生人。
-MAX_USERS = int(os.environ.get("MAX_USERS", "50"))
+# ---- 个人独享：默认关闭公开注册 ----
+REGISTER_ENABLED = os.environ.get("REGISTER_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
+MAX_USERS = int(os.environ.get("MAX_USERS", "1"))
 USERNAME_MIN, USERNAME_MAX = 3, 24
 PASSWORD_MIN, PASSWORD_MAX = 8, 128
 # 防剪枝式用户名枚举 + 爆破：按 IP 限速。单 worker 进程内字典即可，重启清零可接受。
@@ -425,7 +424,9 @@ def _issue_token(conn: sqlite3.Connection, user_id: str, device: str) -> str:
 
 @app.post("/api/v1/auth/register")
 async def register(request: Request):
-    """开放注册。有全局用户数上限（默认 50），按 IP 限速更严（每分钟 3 次）。"""
+    """公开注册入口。个人独享模式下默认关闭（REGISTER_ENABLED=0）。"""
+    if not REGISTER_ENABLED:
+        raise ApiError(403, "REGISTER_DISABLED", "当前为私人阅读空间，已关闭公开注册")
     auth_rate_limit(request, "register", AUTH_REGISTER_MAX_PER_WINDOW)
     body = await _json_body(request, 8 * 1024)
     username = str(body.get("username") or "").strip().lower()
@@ -488,7 +489,7 @@ def auth_config():
         total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     finally:
         conn.close()
-    return {"register_enabled": total < MAX_USERS, "max_users": MAX_USERS,
+    return {"register_enabled": REGISTER_ENABLED and total < MAX_USERS, "max_users": MAX_USERS,
             "username_min": USERNAME_MIN, "username_max": USERNAME_MAX,
             "password_min": PASSWORD_MIN, "password_max": PASSWORD_MAX}
 
@@ -772,8 +773,8 @@ def _content_put(user_id: str, book_id: str, digest: str, text: str, size: int) 
             "SELECT COALESCE(SUM(size_bytes), 0) FROM book_contents WHERE user_id = ?",
             (user_id,),
         ).fetchone()[0]
-        # 覆盖同一本书只算增量：替换一本已占 8MB 的书不该再被扣一次 8MB
-        if used - old_size + size > MAX_USER_CONTENT_BYTES:
+        # 覆盖同一本书只算增量；MAX_USER_CONTENT_BYTES <= 0 时不限制
+        if MAX_USER_CONTENT_BYTES > 0 and used - old_size + size > MAX_USER_CONTENT_BYTES:
             conn.execute("ROLLBACK")
             raise ApiError(
                 413,
@@ -895,6 +896,8 @@ _ai_usage: dict[str, dict] = {}
 
 
 def _ai_check_quota(user_id: str) -> None:
+    if AI_DAILY_LIMIT <= 0 and AI_BURST_PER_MIN <= 0:
+        return
     now = time.time()
     day = int(now // 86400)
     minute = int(now // 60)
@@ -909,9 +912,9 @@ def _ai_check_quota(user_id: str) -> None:
         if st["minute"] != minute:
             st["minute"] = minute
             st["min_count"] = 0
-        if st["count"] >= AI_DAILY_LIMIT:
-            raise ApiError(429, "AI_DAILY_LIMIT", "公共测试额度今日已用完")
-        if st["min_count"] >= AI_BURST_PER_MIN:
+        if AI_DAILY_LIMIT > 0 and st["count"] >= AI_DAILY_LIMIT:
+            raise ApiError(429, "AI_DAILY_LIMIT", "云端 AI 今日额度已用完")
+        if AI_BURST_PER_MIN > 0 and st["min_count"] >= AI_BURST_PER_MIN:
             raise ApiError(429, "AI_RATE_LIMIT", "请求过于频繁，请稍后再试")
         st["count"] += 1
         st["min_count"] += 1
@@ -974,7 +977,7 @@ async def ai_chat(request: Request):
 
     if not MAGPIE_KEY:
         # 必须在扣额度之前：否则未配置时每调一次就白扣一次次数
-        raise ApiError(503, "AI_NOT_CONFIGURED", "公共测试服务未配置")
+        raise ApiError(503, "AI_NOT_CONFIGURED", "云端 AI 服务未配置")
 
     _ai_check_quota(user["id"])
 
@@ -991,15 +994,15 @@ async def ai_chat(request: Request):
                 resp = await client.post(url, json=p, headers=headers)
         except httpx.HTTPError:
             _ai_refund(user["id"])
-            raise ApiError(502, "AI_UPSTREAM", "公共测试服务暂时不可用")
+            raise ApiError(502, "AI_UPSTREAM", "云端 AI 服务暂时不可用")
         if resp.status_code != 200:
             _ai_refund(user["id"])
-            raise ApiError(502, "AI_UPSTREAM", "公共测试服务暂时不可用")
+            raise ApiError(502, "AI_UPSTREAM", "云端 AI 服务暂时不可用")
         try:
             return resp.json()
         except Exception:
             _ai_refund(user["id"])
-            raise ApiError(502, "AI_UPSTREAM", "公共测试服务返回异常")
+            raise ApiError(502, "AI_UPSTREAM", "云端 AI 服务返回异常")
 
     if not stream:
         obj = await _call(max_tokens)
@@ -1066,7 +1069,7 @@ async def ai_chat(request: Request):
                     if not produced:
                         _ai_refund(user["id"])
                     yield _sse({"error": {"code": "AI_UPSTREAM",
-                                          "message": "公共测试服务暂时不可用"}})
+                                          "message": "云端 AI 服务暂时不可用"}})
                     break
                 if kind == "eof":
                     break
@@ -1087,7 +1090,7 @@ async def ai_chat(request: Request):
                     if not produced:
                         _ai_refund(user["id"])
                     yield _sse({"error": {"code": "AI_UPSTREAM",
-                                          "message": "公共测试服务暂时不可用"}})
+                                          "message": "云端 AI 服务暂时不可用"}})
                     break
 
                 choice = (obj.get("choices") or [{}])[0]

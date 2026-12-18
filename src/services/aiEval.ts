@@ -149,7 +149,7 @@ export async function runAIEvalSuite(
     id: createId('eval'),
     mode,
     createdAt: Date.now(),
-    modelLabel: config.apiKey?.trim() ? config.model.trim() : '公共测试 AI',
+    modelLabel: config.apiKey?.trim() ? config.model.trim() : '云端内置 AI',
     fastModelLabel:
       config.apiKey?.trim() && config.fastModel?.trim()
         ? config.fastModel.trim()

@@ -24,7 +24,6 @@ import {
   Sparkles,
   Trash2,
   Upload,
-  UserPlus,
 } from 'lucide-react';
 import {
   CURATED_READING_SKILLS,
@@ -37,11 +36,8 @@ import { testAIConnectionWithMetrics } from '../../services/ai';
 import type { EvalRunRecord } from '../../services/aiEvalCore';
 import {
   mapAuthError,
-  useAuthConfig,
   useCountdown,
-  validatePassword,
   validatePasswordRequired,
-  validateUsername,
 } from '../../lib/authHelpers';
 
 const AIEvalLabModal = lazy(() =>
@@ -183,15 +179,12 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   );
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
 
-  const [cloudUser, setCloudUser] = useState('');
+  const [cloudUser, setCloudUser] = useState('hapc');
   const [cloudInvite, setCloudInvite] = useState('');
-  const [cloudMode, setCloudMode] = useState<'login' | 'register'>('login');
-  const [cloudConfirm, setCloudConfirm] = useState('');
   const [cloudShowPassword, setCloudShowPassword] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [cloudBusy, setCloudBusy] = useState(false);
   const [authCountdown, startAuthCountdown] = useCountdown();
-  const { cfg: authCfg, refresh: refreshAuthCfg } = useAuthConfig();
   const [conflictState, setConflictState] = useState<ConflictState | null>(null);
 
   const [skillName, setSkillName] = useState('');
@@ -344,7 +337,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
 
   async function handleTestAI() {
     if (!apiKey.trim() && !cloud.loggedIn) {
-      showToast('请先填写 API Key，或登录云存档使用公共测试 AI');
+      showToast('请先填写 API Key，或登录云存档使用云端内置 AI');
       return;
     }
     if (testingAI) return;
@@ -368,60 +361,36 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     if (cloudBusy || authCountdown > 0) return;
     setCloudError(null);
 
-    const usernameError =
-      cloudMode === 'register'
-        ? validateUsername(cloudUser, authCfg)
-        : cloudUser.trim()
-          ? null
-          : '请输入用户名';
-    if (usernameError) {
-      setCloudError(usernameError);
+    if (!cloudUser.trim()) {
+      setCloudError('请输入用户名');
       return;
     }
 
-    const passwordError =
-      cloudMode === 'register'
-        ? validatePassword(cloudInvite, authCfg)
-        : validatePasswordRequired(cloudInvite);
+    const passwordError = validatePasswordRequired(cloudInvite);
     if (passwordError) {
       setCloudError(passwordError);
       return;
     }
 
-    if (cloudMode === 'register' && cloudInvite !== cloudConfirm) {
-      setCloudError('两次输入的密码不一致');
-      return;
-    }
-
     setCloudBusy(true);
     try {
-      const res =
-        cloudMode === 'register'
-          ? await cloud.register(cloudUser, cloudInvite)
-          : await cloud.login(cloudUser, cloudInvite);
+      await cloud.login(cloudUser, cloudInvite);
       setCloudLoggedIn(true);
       setCloudInvite('');
-      setCloudConfirm('');
       try {
         const meta = await cloud.status();
         setCloudMeta(meta);
         setCloudHasConflict(meta.cloud_rev !== cloud.syncedRev);
-        showToast(
-          cloudMode === 'register'
-            ? `注册成功，欢迎 ${res.username} · 云端 rev ${meta.cloud_rev}`
-            : `登录成功 · 云端 rev ${meta.cloud_rev}`,
-        );
+        showToast(`登录成功 · 云端 rev ${meta.cloud_rev}`);
       } catch {
-        showToast(cloudMode === 'register' ? '注册成功，已自动登录' : '登录成功，云端状态将在恢复网络后自动刷新');
+        showToast('登录成功，云端状态将在恢复网络后自动刷新');
       }
     } catch (err) {
-      const message = mapAuthError(err, cloudMode);
+      const message = mapAuthError(err, 'login');
       setCloudError(message);
       if (err instanceof CloudError && err.code === 'AUTH_RATE_LIMITED') {
         const raw = err.extra?.retry_after_sec;
         startAuthCountdown(typeof raw === 'number' && raw > 0 ? Math.round(raw) : 60);
-      } else if (err instanceof CloudError && err.code === 'REGISTER_FULL') {
-        refreshAuthCfg();
       } else if (!(err instanceof CloudError)) {
         showToast(message);
       }
@@ -473,14 +442,14 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
 
         const contentRes = await syncPendingBookContents();
         if (contentRes.skippedTooLarge > 0) {
-          showToast(`有 ${contentRes.skippedTooLarge} 本书超过 15MB，将仅同步元数据`);
+          showToast(`有 ${contentRes.skippedTooLarge} 本书超过 50MB，将仅同步元数据`);
         }
 
         const prepared = await buildPreparedCloudSnapshot();
         localSummary = prepared.summary;
         if (prepared.overBudget) {
           showToast(
-            `存档仍有 ${(prepared.bytes / 1048576).toFixed(1)} MB（上限 8MB），请先精简数据`,
+            `存档仍有 ${(prepared.bytes / 1048576).toFixed(1)} MB（上限 16MB），请先精简数据`,
           );
           return { status: 'over_budget' as const };
         }
@@ -893,7 +862,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                 type="password"
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}
-                placeholder="sk-...（留空时可使用已登录的公共测试 AI）"
+                placeholder="sk-...（留空时直接使用已登录的云端内置 AI）"
                 className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
               />
             </div>
@@ -1268,47 +1237,6 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
 
         {!cloudLoggedIn ? (
           <form onSubmit={(e) => void handleCloudLogin(e)} className="space-y-3" noValidate>
-            <div
-              role="tablist"
-              aria-label="登录或注册"
-              className="inline-flex p-1 rounded-xl"
-              style={{ backgroundColor: 'var(--surface-2)' }}
-            >
-              {(['login', 'register'] as const).map((key) => {
-                if (key === 'register' && authCfg?.register_enabled === false) return null;
-                const active = cloudMode === key;
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => {
-                      setCloudMode(key);
-                      setCloudError(null);
-                      setCloudConfirm('');
-                      if (key === 'register') refreshAuthCfg();
-                    }}
-                    className="px-3 py-1.5 rounded-lg text-xs font-medium transition"
-                    style={{
-                      backgroundColor: active ? 'var(--surface)' : 'transparent',
-                      color: active ? 'var(--text)' : 'var(--text-muted)',
-                    }}
-                  >
-                    {key === 'login' ? '登录' : '注册'}
-                  </button>
-                );
-              })}
-            </div>
-
-            {cloudMode === 'register' && authCfg && (
-              <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                开放注册，名额有限（共 {authCfg.max_users ?? 50} 个）。用户名{' '}
-                {authCfg.username_min ?? 3}-{authCfg.username_max ?? 24} 位，密码{' '}
-                {authCfg.password_min ?? 8}-{authCfg.password_max ?? 128} 位。
-              </p>
-            )}
-
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
@@ -1317,7 +1245,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                 <input
                   value={cloudUser}
                   onChange={(e) => setCloudUser(e.target.value)}
-                  placeholder="例如 your-name"
+                  placeholder="hapc"
                   autoComplete="username"
                   autoCapitalize="none"
                   spellCheck={false}
@@ -1326,15 +1254,15 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
               </div>
               <div className="space-y-1.5">
                 <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-                  {cloudMode === 'register' ? '密码' : '密码 / 邀请码'}
+                  密码
                 </label>
                 <div className="relative">
                   <input
                     type={cloudShowPassword ? 'text' : 'password'}
                     value={cloudInvite}
                     onChange={(e) => setCloudInvite(e.target.value)}
-                    placeholder={cloudMode === 'register' ? '至少 8 位' : '密码或原邀请码'}
-                    autoComplete={cloudMode === 'register' ? 'new-password' : 'current-password'}
+                    placeholder="请输入密码"
+                    autoComplete="current-password"
                     className="input-field w-full px-3 py-2 pr-9 rounded-xl text-xs font-mono"
                   />
                   <button
@@ -1349,22 +1277,6 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                 </div>
               </div>
             </div>
-
-            {cloudMode === 'register' && (
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-                  确认密码
-                </label>
-                <input
-                  type={cloudShowPassword ? 'text' : 'password'}
-                  value={cloudConfirm}
-                  onChange={(e) => setCloudConfirm(e.target.value)}
-                  placeholder="再输入一次"
-                  autoComplete="new-password"
-                  className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
-                />
-              </div>
-            )}
 
             {cloudError && (
               <div
@@ -1385,21 +1297,13 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                 disabled={cloudBusy || authCountdown > 0}
                 className="btn-primary px-4 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
               >
-                {cloudMode === 'register' ? (
-                  <UserPlus className="w-3.5 h-3.5" />
-                ) : (
-                  <Cloud className="w-3.5 h-3.5" />
-                )}
+                <Cloud className="w-3.5 h-3.5" />
                 <span>
                   {cloudBusy
-                    ? cloudMode === 'register'
-                      ? '注册中...'
-                      : '登录中...'
+                    ? '登录中...'
                     : authCountdown > 0
                       ? `请 ${authCountdown} 秒后重试`
-                      : cloudMode === 'register'
-                        ? '注册并登录'
-                        : '登录云存档'}
+                      : '登录云存档'}
                 </span>
               </button>
               <span className="text-[11px] inline-flex items-center gap-1" style={{ color: 'var(--text-muted)' }}>

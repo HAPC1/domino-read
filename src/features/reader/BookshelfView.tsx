@@ -243,7 +243,7 @@ export function BookshelfView() {
       setShelfCatalogOpen(false);
       await loadBooks();
       if (tooLargeForCloud) {
-        showToast('这本书超过 15MB，仅同步元数据');
+        showToast('这本书超过 50MB，仅同步元数据');
       } else if (transcodedFrom) {
         showToast(`已从 ${transcodedFrom} 转为 UTF-8，导入《${record.title}》`);
       } else {

@@ -199,7 +199,7 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
       const finalText =
         liveReply !== null
           ? liveReply || accumulated || '（模型返回为空）'
-          : `（本地体验模式）已收到你关于《${currentTitle}》的思考。\n\n登录后可使用公共测试 AI，或在底部灵动岛进入「设置」填入自己的 API Key，即可直接针对任意实体书深度问答，并一键「存为拼图」同步点亮今日多米诺。`;
+          : `（本地体验模式）已收到你关于《${currentTitle}》的思考。\n\n登录后可直接使用云端内置 AI，或在底部灵动岛进入「设置」填入自己的 API Key，即可直接针对任意实体书深度问答，并一键「存为拼图」同步点亮今日多米诺。`;
 
       const assistantTurn: ChatTurnSnapshot = {
         role: 'assistant',

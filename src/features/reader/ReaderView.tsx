@@ -1501,7 +1501,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
           <p className="text-xs max-w-sm leading-relaxed" style={{ color: 'var(--text-muted)' }}>
             {book.contentKey
               ? '正文可能尚未同步完成，点击下方按钮可立即重新拉取；若仍失败，请在本机重新导入原文件。'
-              : '该书仅同步了元数据（如超过 15MB 或未上传正文），请在本机重新导入原文件。'}
+              : '该书仅同步了元数据（如超过 50MB 或未上传正文），请在本机重新导入原文件。'}
           </p>
         )}
         <div className="flex flex-wrap items-center justify-center gap-2.5">
@@ -2189,7 +2189,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
                 : '这段内容的核心张力在于“被动接收”与“主动重构”。',
               retrieval.puzzleHits[0]
                 ? `关联到你过去的思考「${retrieval.puzzleHits[0].topicTitle}」（${retrieval.puzzleHits[0].dateKey}）。`
-                : '对话结束后可点击右上角「存为拼图」沉淀到本书知识拼图墙；登录后可使用公共测试 AI，或在设置里填自己的 Key。',
+                : '对话结束后可点击右上角「存为拼图」沉淀到本书知识拼图墙；登录后可直接使用云端内置 AI，或在设置里填自己的 Key。',
             ].join('\n\n');
 
       const grounding = verifyCitationGrounding(finalText, [

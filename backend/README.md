@@ -1,13 +1,19 @@
-# DominoRead 云存档 API v1.5.0
+# DominoRead 云存档 API v1.6.0
 
 入口：`https://read.hapc.store/api/v1`（Caddy 反代 `127.0.0.1:18300`，cloudflared 回源到 `:80`）
 
 - 服务：`systemctl {status,restart} domino-api`，代码 `/opt/domino/app.py`，数据 `/var/lib/domino/domino.db`（SQLite WAL）
 - 表结构：`schema.py`（`app.py` 与 `manage.py` 共用，含 `MIGRATIONS`）
-- 配置：`/etc/domino/env`（`chmod 640 root:domino`），公共测试 AI 的 Key 只在这里，**永不下发前端**
-- 内存硬限：`MemoryMax=180M`；大请求体串行化 + `--limit-concurrency 8`，实测 6 路并发 7MB 上传峰值 98MB，空载 RSS ≈ 10MB
+- 配置：`/etc/domino/env`（`chmod 640 root:domino`），云端内置 AI 的 Key 只在这里，**永不下发前端**
+- 内存硬限：`MemoryMax=256M`（`MemoryHigh=200M`）；大请求体串行化 + `--limit-concurrency 8`
 - 所有 API 响应带 `Cache-Control: no-store`（浏览器/Cloudflare/SW 都不该缓存；但 **Cache API 不认这个头**，前端 SW 仍必须显式放行 `/api/`）
 - 备份：`domino-backup.timer` 每天 03:30，`/var/backups/domino/`，保留 7 份
+
+## v1.6.0 变更（个人独享版）
+
+- **关闭公开注册**：新增 `REGISTER_ENABLED`（默认 `0`），关闭时 `POST /auth/register` 直接返回 `403 REGISTER_DISABLED`，`GET /auth/config` 返回 `register_enabled: false`，`MAX_USERS=1`。
+- **取消云端内置 AI 限流**：`AI_DAILY_LIMIT=0`、`AI_BURST_PER_MIN=0`（`<= 0` 表示不限），`AI_MAX_TOKENS_CAP=8192`。
+- **放宽个人同步配额**：单本正文 `50MB`（`MAX_CONTENT_BYTES=52428800`）、快照 `16MB`（`MAX_SNAPSHOT_BYTES=16777216`）、总正文配额 `5GB`（`MAX_USER_CONTENT_BYTES=5368709120`，`<= 0` 表示不限）。
 
 ## v1.5.0 变更（仓库整合版）
 

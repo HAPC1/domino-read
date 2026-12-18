@@ -43,6 +43,8 @@ export function mapAuthError(err: unknown, mode: 'login' | 'register'): string {
       const sec = typeof raw === 'number' && Number.isFinite(raw) ? Math.max(1, Math.round(raw)) : 60;
       return `尝试过于频繁，请 ${sec} 秒后再试`;
     }
+    case 'REGISTER_DISABLED':
+      return '当前为私人阅读空间，已关闭公开注册';
     case 'REGISTER_FULL':
       return '注册名额已满，暂时无法注册新账号';
     case 'USERNAME_TAKEN':

@@ -168,7 +168,7 @@ function mapCloudAIError(err: unknown, timedOut: boolean, userAborted: boolean):
     return new Error('已停止生成。');
   }
   if (timedOut) {
-    return new Error('请求超时：公共 AI 响应过慢，请稍后重试。');
+    return new Error('请求超时：云端内置 AI 响应过慢，请稍后重试。');
   }
   if (err instanceof CloudError) {
     if (err.status === 401) {
@@ -176,29 +176,29 @@ function mapCloudAIError(err: unknown, timedOut: boolean, userAborted: boolean):
       return new Error('登录已失效，请前往「设置」重新登录云存档。');
     }
     if (err.code === 'AI_RATE_LIMIT') {
-      return new Error('请求太频繁（每分钟最多 6 次），请稍后再试。');
+      return new Error('请求过于频繁，请稍后再试。');
     }
     if (err.code === 'AI_DAILY_LIMIT') {
-      return new Error('今日公共 AI 额度已用完（每日 40 次），请明天再试或在设置里填自己的 Key。');
+      return new Error('今日云端内置 AI 额度已达上限，请明天再试或在设置里填自己的 Key。');
     }
     if (err.status === 429) {
       return new Error(err.message || '请求太频繁，请稍后再试。');
     }
     if (err.code === 'AI_EMPTY' || err.code === 'AI_TRUNCATED') {
-      return new Error('公共 AI 未返回有效正文（本次不扣额度），请再试一次。');
+      return new Error('云端内置 AI 未返回有效正文，请再试一次。');
     }
     if (err.code === 'AI_NOT_CONFIGURED') {
-      return new Error('公共测试 AI 暂未配置，请在设置里填写自己的 API Key。');
+      return new Error('云端内置 AI 暂未配置，请在设置里填写自己的 API Key。');
     }
     if (err.code === 'AI_UPSTREAM' || err.status >= 500) {
-      return new Error('公共 AI 服务暂时繁忙，请稍后再试。');
+      return new Error('云端内置 AI 服务暂时繁忙，请稍后再试。');
     }
-    return new Error(err.message || `公共 AI 返回异常 (${err.status})`);
+    return new Error(err.message || `云端内置 AI 返回异常 (${err.status})`);
   }
   if (err instanceof Error && err.name === 'AbortError') {
     return new Error('请求已取消或超时。');
   }
-  return new Error('网络异常，公共 AI 请求失败，请稍后重试。');
+  return new Error('网络异常，云端内置 AI 请求失败，请稍后重试。');
 }
 
 export function resolveTaskModel(config: AIConfig, useFastModel = false): string {
@@ -557,7 +557,7 @@ export async function testAIConnectionWithMetrics(
   const metrics = captured as StreamMetrics | null;
   return {
     ok: Boolean(reply && reply.trim().length > 0),
-    modelUsed: config.apiKey?.trim() ? config.model : '公共测试 AI',
+    modelUsed: config.apiKey?.trim() ? config.model : '云端内置 AI',
     ttftMs: metrics?.ttftMs ?? 0,
     streamingSupported: metrics?.streamingSupported ?? false,
     replyPreview: (reply ?? '').slice(0, 32),
