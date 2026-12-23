@@ -12,8 +12,12 @@ import {
 import {
   cloud,
   CloudError,
+  formatCloudErrorMessage,
   formatCloudTimestamp,
 } from '../services/cloudSync';
+import { autoFirstUploadIfCloudEmpty } from '../services/cloudSync';
+import { withCloudSyncLock, broadcastTabEvent } from '../services/storageGuard';
+import { db } from '../db/schema';
 import { useAppStore } from '../store/useAppStore';
 import {
   mapAuthError,
@@ -43,6 +47,7 @@ export function CloudLoginModal({
     setCapabilities,
     setUsageMode,
     resetCloudState,
+    markCloudSynced,
     showToast,
   } = useAppStore();
 
@@ -100,11 +105,69 @@ export function CloudLoginModal({
         setCloudMeta(meta);
         if (caps) setCapabilities(caps);
         setCloudHasConflict(meta.cloud_rev !== cloud.syncedRev);
-        showToast(
-          authMode === 'register'
-            ? `注册成功并已开启同步 · ${cleanUsername}`
-            : `已解锁云端同步 · rev ${meta.cloud_rev}`,
-        );
+
+        let firstUploadDone = false;
+        // v1.8 P0：云端为空（cloud_rev === 0）且本地有书/笔记 → 立即静默首传，无需手动点「立即同步」
+        if (meta.cloud_rev === 0) {
+          const [allBooks, puzzleCount] = await Promise.all([
+            db.books.toArray(),
+            db.puzzles.count(),
+          ]);
+          const localBooks = allBooks.filter((b) => !b.deletedAt).length;
+          if (localBooks > 0 || puzzleCount > 0) {
+            showToast(`正在将本机 ${localBooks} 本书与 ${puzzleCount} 块拼图上云…`);
+            try {
+              // 前台自动同步可能同时持有同步锁：短暂重试，避免首次登录被「跳过」吞掉
+              let uploadResult: Awaited<ReturnType<typeof autoFirstUploadIfCloudEmpty>> | null = null;
+              let acquired = false;
+              for (let attempt = 0; attempt < 6; attempt++) {
+                const run = await withCloudSyncLock(async () => autoFirstUploadIfCloudEmpty(meta));
+                if (!run.skipped) {
+                  uploadResult = run.result ?? null;
+                  acquired = true;
+                  break;
+                }
+                await new Promise((r) => setTimeout(r, 250));
+              }
+              if (!acquired) {
+                // 锁被其他页面长期占用时，仍执行首传：expectedRev=0 受乐观锁保护，不会盲覆盖
+                uploadResult = await autoFirstUploadIfCloudEmpty(meta);
+              }
+              if (uploadResult?.uploaded) {
+                const latest = await cloud.status().catch(() => ({
+                  cloud_rev: uploadResult?.cloudRev ?? meta.cloud_rev,
+                  device_name: null,
+                  updated_at: null,
+                  summary: null,
+                }));
+                setCloudMeta(latest);
+                markCloudSynced(latest);
+                broadcastTabEvent('cloud_synced', { cloudRev: latest.cloud_rev });
+                firstUploadDone = true;
+                const skipped = uploadResult.skippedTooLarge ?? 0;
+                showToast(
+                  `已自动将本机书架上云 · rev ${latest.cloud_rev}${skipped > 0 ? `（${skipped} 本超 50MB 仅同步元数据）` : ''}`,
+                );
+              } else if (uploadResult?.skippedTooLarge) {
+                showToast(`有 ${uploadResult.skippedTooLarge} 本书超过 50MB，将仅同步元数据`);
+              }
+            } catch (uploadErr) {
+              showToast(
+                uploadErr instanceof CloudError
+                  ? formatCloudErrorMessage(uploadErr)
+                  : '已登录，首传将在恢复网络后自动进行',
+              );
+            }
+          }
+        }
+
+        if (!firstUploadDone) {
+          showToast(
+            authMode === 'register'
+              ? `注册成功并已开启同步 · ${cleanUsername}`
+              : `已解锁云端同步 · rev ${meta.cloud_rev}`,
+          );
+        }
       } catch {
         showToast('已登录，恢复网络后将自动同步');
       }

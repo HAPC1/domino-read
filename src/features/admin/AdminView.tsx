@@ -5,22 +5,26 @@ import {
   KeyRound,
   RefreshCw,
   Save,
+  ScrollText,
   Search,
   Settings,
   Shield,
+  Trash2,
   Users,
 } from 'lucide-react';
 import {
   cloud,
   CloudError,
+  type AdminAuditLog,
   type AdminSettings,
   type AdminStats,
   type AdminUserRow,
 } from '../../lib/domino-cloud';
 import { formatBytesCompact } from '../../services/storageGuard';
+import { formatDateTime } from '../../utils/date';
 import { useAppStore } from '../../store/useAppStore';
 
-type AdminTab = 'stats' | 'users' | 'settings';
+type AdminTab = 'stats' | 'users' | 'settings' | 'audit';
 
 export function AdminView() {
   const { capabilities, setTab, showToast } = useAppStore();
@@ -40,20 +44,27 @@ export function AdminView() {
   const [aiLimitDraft, setAiLimitDraft] = useState('');
   const [resetPwUser, setResetPwUser] = useState<AdminUserRow | null>(null);
   const [newPassword, setNewPassword] = useState('');
+  const [deleteUserTarget, setDeleteUserTarget] = useState<AdminUserRow | null>(null);
+  const [deletingUser, setDeletingUser] = useState(false);
+  const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
+  const [allowedModelsDraft, setAllowedModelsDraft] = useState('');
 
   const loadAll = useCallback(async () => {
     if (!isAdmin) return;
     setLoading(true);
     try {
-      const [s, u, cfg] = await Promise.all([
+      const [s, u, cfg, audit] = await Promise.all([
         cloud.adminStats(),
         cloud.adminListUsers(query, 50, 0),
         cloud.adminGetSettings(),
+        cloud.adminAuditLogs(100).catch(() => ({ logs: [] as AdminAuditLog[] })),
       ]);
       setStats(s);
       setUsers(u.users);
       setUsersTotal(u.total);
       setSettings(cfg);
+      setAllowedModelsDraft((cfg.allowed_models ?? []).join(', '));
+      setAuditLogs(audit.logs ?? []);
     } catch (err) {
       const msg = err instanceof CloudError ? err.message : '加载管理数据失败';
       showToast(msg);
@@ -152,15 +163,43 @@ export function AdminView() {
 
   async function handleSaveSettings() {
     if (!settings) return;
+    const allowedModels = allowedModelsDraft
+      .split(/[,\n，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (allowedModels.length === 0 || allowedModels.length > 12) {
+      showToast('请填写 1-12 个允许的模型 ID（逗号分隔）');
+      return;
+    }
     setSavingSettings(true);
     try {
-      const updated = await cloud.adminPutSettings(settings);
+      const updated = await cloud.adminPutSettings({
+        ...settings,
+        allowed_models: allowedModels,
+      });
       setSettings(updated);
+      setAllowedModelsDraft((updated.allowed_models ?? []).join(', '));
       showToast('全局配置已保存并立即生效');
+      await loadAll();
     } catch (err) {
       showToast(err instanceof CloudError ? err.message : '保存配置失败');
     } finally {
       setSavingSettings(false);
+    }
+  }
+
+  async function handleDeleteUser() {
+    if (!deleteUserTarget) return;
+    setDeletingUser(true);
+    try {
+      const res = await cloud.adminDeleteUser(deleteUserTarget.id);
+      showToast(`已删除用户 ${res.username ?? deleteUserTarget.username} 并清理云端数据`);
+      setDeleteUserTarget(null);
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof CloudError ? err.message : '删除用户失败');
+    } finally {
+      setDeletingUser(false);
     }
   }
 
@@ -217,6 +256,7 @@ export function AdminView() {
             { key: 'stats', label: '数据看板', icon: Activity },
             { key: 'users', label: `用户管理 (${usersTotal})`, icon: Users },
             { key: 'settings', label: '全局配置', icon: Settings },
+            { key: 'audit', label: '审计日志', icon: ScrollText },
           ] as const
         ).map(({ key, label, icon: Icon }) => (
           <button
@@ -388,10 +428,74 @@ export function AdminView() {
                   >
                     {u.is_active ? '停用' : '启用'}
                   </button>
+                  {u.id !== capabilities?.user_id && (
+                    <button
+                      type="button"
+                      onClick={() => setDeleteUserTarget(u)}
+                      className="px-2.5 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1"
+                      style={{
+                        backgroundColor: 'var(--tint-coral-soft)',
+                        color: 'var(--tint-coral-ink)',
+                      }}
+                      title="永久删除该用户及其云端快照/正文/Token"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>删除</span>
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
           </div>
+        </div>
+      )}
+
+      {activeTab === 'audit' && (
+        <div
+          className="rounded-2xl p-4 space-y-2"
+          style={{
+            backgroundColor: 'var(--surface)',
+            border: '1px solid var(--line-subtle)',
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-sm font-medium">管理操作审计日志（最近 100 条，只读）</div>
+            <span className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
+              {auditLogs.length} 条
+            </span>
+          </div>
+          {auditLogs.length === 0 ? (
+            <p className="text-xs py-4 text-center" style={{ color: 'var(--text-muted)' }}>
+              暂无管理操作记录
+            </p>
+          ) : (
+            <div className="space-y-1.5">
+              {auditLogs.map((log) => (
+                <div
+                  key={log.id}
+                  className="rounded-xl px-3 py-2 text-xs"
+                  style={{ backgroundColor: 'var(--bg-subtle)' }}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {formatDateTime(log.created_at * 1000, true)}
+                    </span>
+                    <span className="font-medium">{log.admin_name || '管理员'}</span>
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[10px] font-mono"
+                      style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}
+                    >
+                      {log.action}
+                    </span>
+                    {log.target_name && (
+                      <span style={{ color: 'var(--text-muted)' }}>→ {log.target_name}</span>
+                    )}
+                  </div>
+                  <div className="mt-1 leading-relaxed">{log.summary}</div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -511,6 +615,26 @@ export function AdminView() {
             </label>
           </div>
 
+          <div className="space-y-1 text-xs">
+            <span className="font-medium block">
+              普通用户允许的云端模型白名单（逗号分隔，1-12 个模型 ID）
+            </span>
+            <input
+              type="text"
+              value={allowedModelsDraft}
+              onChange={(e) => setAllowedModelsDraft(e.target.value)}
+              placeholder="auto/deepseek-flash, auto/glm-5.3, auto/kimi-k3"
+              className="w-full rounded-xl px-3 py-2 text-sm font-mono"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                border: '1px solid var(--line-subtle)',
+              }}
+            />
+            <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              普通用户只能在白名单内切换云端模型；默认模型会自动纳入可用列表并排在最前。
+            </p>
+          </div>
+
           <div className="pt-2">
             <button
               type="button"
@@ -622,6 +746,44 @@ export function AdminView() {
                 className="btn-primary px-4 py-2 rounded-xl text-xs font-medium"
               >
                 确认重置
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteUserTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm">
+          <div
+            className="w-full max-w-sm rounded-2xl p-5 space-y-4 shadow-xl"
+            style={{
+              backgroundColor: 'var(--surface)',
+              border: '1px solid var(--line-subtle)',
+            }}
+          >
+            <h3 className="text-sm font-semibold">删除用户 {deleteUserTarget.username}</h3>
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              将级联删除该用户的云端快照、书籍正文、AI 用量记录与全部登录 Token，操作不可恢复。
+              对方设备本地 IndexedDB 书库不会被清除，仍可离线阅读与导出。
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deletingUser}
+                onClick={() => setDeleteUserTarget(null)}
+                className="px-3.5 py-2 rounded-xl text-xs"
+                style={{ backgroundColor: 'var(--bg-subtle)' }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={deletingUser}
+                onClick={() => void handleDeleteUser()}
+                className="px-4 py-2 rounded-xl text-xs font-medium text-white disabled:opacity-60"
+                style={{ backgroundColor: '#b54949' }}
+              >
+                {deletingUser ? '删除中…' : '确认删除'}
               </button>
             </div>
           </div>

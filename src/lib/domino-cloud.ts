@@ -124,6 +124,7 @@ export type CloudAIModelOption = { id: string; name: string };
 export type CloudAIModelsResponse = {
   default_model: string;
   models: CloudAIModelOption[];
+  allowed_models?: string[];
 };
 
 export type AuthConfig = {
@@ -184,6 +185,18 @@ export type AdminSettings = {
   default_ai_daily_limit: number;
   default_ai_model: string;
   allow_byok: boolean;
+  allowed_models: string[];
+};
+
+export type AdminAuditLog = {
+  id: number;
+  admin_id: string;
+  admin_name: string;
+  action: string;
+  target_id: string | null;
+  target_name: string | null;
+  summary: string;
+  created_at: number;
 };
 
 export class CloudError extends Error {
@@ -598,6 +611,22 @@ export class DominoCloud {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
+    });
+  }
+
+  adminAuditLogs(limit = 100): Promise<{ logs: AdminAuditLog[] }> {
+    return this.call(`/admin/audit-logs?limit=${encodeURIComponent(String(limit))}`);
+  }
+
+  adminDeleteUser(userId: string): Promise<{ ok: boolean; username?: string }> {
+    return this.call(`/admin/users/${encodeURIComponent(userId)}`, { method: "DELETE" });
+  }
+
+  deleteMyAccount(password: string): Promise<{ ok: boolean }> {
+    return this.call("/user/delete-account", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
     });
   }
 

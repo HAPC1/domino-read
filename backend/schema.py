@@ -63,6 +63,18 @@ CREATE TABLE IF NOT EXISTS ai_usage_daily (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (user_id, date_key)
 );
+
+CREATE TABLE IF NOT EXISTS admin_audit_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    admin_id    TEXT NOT NULL,
+    admin_name  TEXT NOT NULL DEFAULT '',
+    action      TEXT NOT NULL,
+    target_id   TEXT,
+    target_name TEXT,
+    summary     TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_created ON admin_audit_logs(created_at DESC, id DESC);
 """
 
 # 线上库是用旧版 SCHEMA 建的。CREATE TABLE IF NOT EXISTS

@@ -228,19 +228,45 @@ export function exportBookEpiloguePoster(input: {
     tagX += tw + 14;
   }
 
-  // Summary excerpt
-  const summaryStartY = tagY + 100;
-  ctx.fillStyle = '#27272A';
-  ctx.font = '400 29px "PingFang SC", -apple-system, sans-serif';
+  // Summary excerpt (v1.8: adaptive typography so long summaries never collide with the footer)
+  const summaryStartY = tagY + 92;
+  const footerRuleY = h - 190;
+  const contentMaxWidth = w - 272;
   const cleanSummary = (
     input.summary.trim() ||
     '一页思考，一颗拼图；合上书本时，真正留下的是你自己的问题与答案。'
   ).replace(/[#*`]/g, '');
-  const sLines = wrapCanvasText(ctx, cleanSummary, w - 272, 9);
+  ctx.fillStyle = '#27272A';
+  let summaryLines: string[] = [];
+  let summaryLineHeight = 48;
+  let summaryFontSize = 29;
+  for (const fontSize of [29, 26, 23, 20, 18]) {
+    const lineHeight = Math.round(fontSize * 1.62);
+    ctx.font = `400 ${fontSize}px "PingFang SC", -apple-system, sans-serif`;
+    const maxLines = Math.max(1, Math.floor((footerRuleY - 28 - summaryStartY) / lineHeight));
+    const allLines = wrapCanvasText(ctx, cleanSummary, contentMaxWidth, 200);
+    if (allLines.length <= maxLines) {
+      summaryFontSize = fontSize;
+      summaryLineHeight = lineHeight;
+      summaryLines = allLines;
+      break;
+    }
+    if (fontSize === 18) {
+      const clipped = allLines.slice(0, maxLines);
+      if (clipped.length > 0) {
+        const last = clipped[clipped.length - 1];
+        clipped[clipped.length - 1] = last.length > 1 ? `${last.slice(0, -1)}…` : `${last}…`;
+      }
+      summaryFontSize = fontSize;
+      summaryLineHeight = lineHeight;
+      summaryLines = clipped;
+    }
+  }
+  ctx.font = `400 ${summaryFontSize}px "PingFang SC", -apple-system, sans-serif`;
   let sy = summaryStartY;
-  for (const sl of sLines) {
+  for (const sl of summaryLines) {
     ctx.fillText(sl, 136, sy);
-    sy += 48;
+    sy += summaryLineHeight;
   }
 
   // Clean footer hairline & mono stats
@@ -259,7 +285,20 @@ export function exportBookEpiloguePoster(input: {
     h - 132,
   );
 
-  triggerCanvasPngDownload(canvas, `${input.title}-epilogue-poster.png`);
+  // v1.8：移动端（尤其 iOS Safari）异步 toBlob 回调会丢用户手势导致下载失败，这里同步导出
+  const filename = `${input.title}-epilogue-poster.png`;
+  try {
+    const dataUrl = canvas.toDataURL('image/png');
+    const link = document.createElement('a');
+    link.download = filename;
+    link.href = dataUrl;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } catch {
+    triggerCanvasPngDownload(canvas, filename);
+  }
 }
 
 /**

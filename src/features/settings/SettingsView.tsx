@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   BookOpen,
   Check,
   ChevronDown,
@@ -111,6 +112,9 @@ import {
   downloadMarkdownFile,
 } from '../../utils/markdownExport';
 
+// v1.8 P0：本地单机模式下「藏书>3 且 7 天未备份」的温和提醒，展示一次后记住不再打扰
+const LOCAL_BACKUP_REMINDER_KEY = 'domino_read_local_backup_reminder_dismissed_v1';
+
 interface SettingsViewProps {
   onDataChanged: () => Promise<void>;
 }
@@ -131,6 +135,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     cloudHasConflict,
     cloudPending,
     capabilities,
+    usageMode,
     setTab,
     setCloudLoggedIn,
     setCloudMeta,
@@ -207,6 +212,16 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   const [localStats, setLocalStats] = useState({ books: 0, puzzles: 0 });
   const [storagePersisted, setStoragePersisted] = useState<boolean | null>(null);
   const [storageQuota, setStorageQuota] = useState<StorageQuotaInfo | null>(null);
+  const [backupReminderDismissed, setBackupReminderDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(LOCAL_BACKUP_REMINDER_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
+  const [deleteAccountPassword, setDeleteAccountPassword] = useState('');
+  const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
 
   const refreshStats = async () => {
     const [allBooks, puzzleCount, persistStatus, quota] = await Promise.all([
@@ -643,6 +658,41 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   }
 
   const needsBackupNudge = daysSinceBackup === null || daysSinceBackup >= 7;
+  const showLocalBackupReminder =
+    !cloudLoggedIn &&
+    usageMode === 'local' &&
+    localStats.books > 3 &&
+    needsBackupNudge &&
+    !backupReminderDismissed;
+
+  function dismissBackupReminder() {
+    try {
+      localStorage.setItem(LOCAL_BACKUP_REMINDER_KEY, '1');
+    } catch {
+      // ignore
+    }
+    setBackupReminderDismissed(true);
+  }
+
+  async function handleDeleteAccount() {
+    if (!deleteAccountPassword.trim()) {
+      showToast('请输入当前密码确认注销');
+      return;
+    }
+    setDeleteAccountBusy(true);
+    try {
+      await cloud.deleteMyAccount(deleteAccountPassword);
+      cloud.logout();
+      resetCloudState();
+      setDeleteAccountOpen(false);
+      setDeleteAccountPassword('');
+      showToast('云端账号已注销，云端数据已清空；本机书库完好保留');
+    } catch (err) {
+      showToast(err instanceof CloudError ? err.message : '注销失败，请重试');
+    } finally {
+      setDeleteAccountBusy(false);
+    }
+  }
   const [mobileSection, setMobileSection] = useState<'cloud' | 'ai' | 'skills' | 'backup' | 'all'>('cloud');
 
   const sectionVisibility = (key: 'cloud' | 'ai' | 'skills' | 'backup') =>
@@ -760,6 +810,43 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
         </span>
       </div>
 
+      {/* v1.8 P0：本地单机·藏书>3 且 7 天未备份的一次性温和提醒 */}
+      {showLocalBackupReminder && (
+        <div
+          className="panel rounded-[24px] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          style={{ borderColor: 'var(--tint-butter-ink)' }}
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-butter-ink)' }} />
+            <div className="space-y-0.5">
+              <div className="text-sm font-semibold">建议导出一份 JSON 备份</div>
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                你已在仅本地单机模式下藏书 {localStats.books} 本，{daysSinceBackup === null ? '尚未导出过备份' : `距上次备份 ${daysSinceBackup} 天`}。浏览器清理缓存可能丢失本机数据，导出备份包更安心。
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                void handleExport().then(() => dismissBackupReminder());
+              }}
+              className="btn-primary px-3.5 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>导出 JSON 备份</span>
+            </button>
+            <button
+              type="button"
+              onClick={dismissBackupReminder}
+              className="btn-ghost px-3 py-2 rounded-xl text-xs"
+            >
+              不再提示
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Admin Dashboard Entry (only visible to admin) */}
       {isAdmin && (
         <div
@@ -820,6 +907,43 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                   : '已连接云端 AI 服务，可在阅读页直接使用。'
                 : '登录云端账号后即可在阅读页直接使用内置 AI 伴读。'}
             </div>
+            {cloudLoggedIn && capabilities && capabilities.ai.allowed_models.length > 1 && (
+              <div className="pt-2 space-y-1.5">
+                <div className="text-[11px] font-medium">
+                  选择云端模型（管理员开放 {capabilities.ai.allowed_models.length} 个）
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {capabilities.ai.allowed_models.map((mid) => {
+                    const activeModel = capabilities.ai.allowed_models.includes(cloudModel.trim())
+                      ? cloudModel.trim()
+                      : capabilities.ai.default_model;
+                    const active = activeModel === mid;
+                    return (
+                      <button
+                        key={mid}
+                        type="button"
+                        onClick={() => {
+                          setCloudModel(mid);
+                          setAIConfig({ ...buildDraftAIConfig(), cloudModel: mid });
+                          showToast(`已切换云端模型：${mid}`);
+                        }}
+                        className="px-2.5 py-1 rounded-full text-[11px] font-mono border transition"
+                        style={{
+                          backgroundColor: active ? 'var(--text)' : 'var(--surface)',
+                          color: active ? 'var(--surface)' : 'var(--text)',
+                          borderColor: active ? 'var(--text)' : 'var(--border)',
+                        }}
+                      >
+                        {mid}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                  普通账号仅可从管理员允许的模型中选择。
+                </p>
+              </div>
+            )}
           </div>
         )}
 
@@ -1519,6 +1643,26 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                 检查更新
               </button>
             </div>
+
+            {!isAdmin && (
+              <div className="pt-3 border-t flex flex-wrap items-center justify-between gap-2" style={{ borderColor: 'var(--border)' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteAccountOpen(true);
+                    setDeleteAccountPassword('');
+                  }}
+                  className="btn-ghost px-3 py-1.5 rounded-xl text-xs inline-flex items-center gap-1.5"
+                  style={{ color: 'var(--tint-coral-ink)' }}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>申请注销并清空云端数据</span>
+                </button>
+                <span className="text-[10.5px]" style={{ color: 'var(--text-muted)' }}>
+                  仅清空云端账号与数据，本机书库完好保留
+                </span>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -1857,6 +2001,55 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
           </div>
         </div>
       </div>
+
+      {deleteAccountOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-md"
+          style={{ backgroundColor: 'rgba(15, 23, 42, 0.36)' }}
+          onClick={() => {
+            if (!deleteAccountBusy) setDeleteAccountOpen(false);
+          }}
+        >
+          <div
+            className="w-full max-w-sm rounded-3xl p-5 space-y-4 shadow-2xl"
+            style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--line-subtle)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-sm font-semibold">注销云端账号并清空云端数据</h3>
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              这将永久删除你的云端账号、云端快照、书籍正文与登录态，不可恢复。本机 IndexedDB 中的书库、笔记与拼图不会被删除，仍可离线阅读与导出。
+            </p>
+            <input
+              type="password"
+              value={deleteAccountPassword}
+              onChange={(e) => setDeleteAccountPassword(e.target.value)}
+              placeholder="输入当前密码确认"
+              autoComplete="current-password"
+              className="w-full rounded-xl px-3 py-2 text-sm font-mono outline-none"
+              style={{ backgroundColor: 'var(--surface-2)', border: '1px solid var(--line-subtle)' }}
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={deleteAccountBusy}
+                onClick={() => setDeleteAccountOpen(false)}
+                className="btn-ghost px-3.5 py-2 rounded-xl text-xs"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={deleteAccountBusy || !deleteAccountPassword.trim()}
+                onClick={() => void handleDeleteAccount()}
+                className="px-4 py-2 rounded-xl text-xs font-medium text-white disabled:opacity-60"
+                style={{ backgroundColor: '#b54949' }}
+              >
+                {deleteAccountBusy ? '注销中…' : '确认注销并清空云端'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {conflictState && (
         <Suspense fallback={null}>

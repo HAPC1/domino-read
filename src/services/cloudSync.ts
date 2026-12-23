@@ -352,6 +352,47 @@ export async function syncPendingBookContents(): Promise<{
 }
 
 /**
+ * v1.8 P0：单机用户首次绑定空云端账号（cloud_rev === 0）时，立即静默首传本地书架与笔记。
+ * 云端已有数据或本地为空时返回 uploaded: false（不覆盖、不上传空快照）。
+ */
+export async function autoFirstUploadIfCloudEmpty(meta: CloudMeta): Promise<{
+  uploaded: boolean;
+  books?: number;
+  cloudRev?: number;
+  skippedTooLarge?: number;
+}> {
+  if (!cloud.loggedIn || meta.cloud_rev !== 0) return { uploaded: false };
+
+  const [allBooks, puzzleCount, planCount] = await Promise.all([
+    db.books.toArray(),
+    db.puzzles.count(),
+    db.readingPlans.count(),
+  ]);
+  const activeBooks = allBooks.filter((b) => !b.deletedAt);
+  if (activeBooks.length === 0 && puzzleCount === 0 && planCount === 0) {
+    return { uploaded: false };
+  }
+
+  const contentRes = await syncPendingBookContents();
+  const prepared = await buildPreparedCloudSnapshot();
+  if (prepared.overBudget) {
+    return { uploaded: false, skippedTooLarge: contentRes.skippedTooLarge };
+  }
+
+  const res = await cloud.upload({
+    payload: prepared.payload,
+    summary: prepared.summary,
+    expectedRev: 0,
+  });
+  return {
+    uploaded: true,
+    books: activeBooks.length,
+    cloudRev: res.cloud_rev,
+    skippedTooLarge: contentRes.skippedTooLarge,
+  };
+}
+
+/**
  * Computes accurate local summary aligned with the product glossary and current Dexie v5 schema.
  * Excludes soft-deleted books and tiles belonging to soft-deleted plans or uncompleted future days.
  */

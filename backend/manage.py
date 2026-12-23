@@ -289,6 +289,7 @@ def cmd_delete_user(args) -> None:
         # 外键约束是 ON 的，必须先删子表
         snaps = c.execute("DELETE FROM cloud_snapshots WHERE user_id = ?", (uid,)).rowcount
         books = c.execute("DELETE FROM book_contents WHERE user_id = ?", (uid,)).rowcount
+        c.execute("DELETE FROM ai_usage_daily WHERE user_id = ?", (uid,))
         tokens = c.execute("DELETE FROM api_tokens WHERE user_id = ?", (uid,)).rowcount
         c.execute("DELETE FROM users WHERE id = ?", (uid,))
         c.execute("COMMIT")

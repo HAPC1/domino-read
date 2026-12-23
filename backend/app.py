@@ -31,7 +31,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 
-VERSION = "v1.7.0"
+VERSION = "v1.8.0"
 
 DB_PATH = os.environ.get("DOMINO_DB", "/var/lib/domino/domino.db")
 MAGPIE_BASE = os.environ.get("MAGPIE_BASE_URL", "http://127.0.0.1:3425/v1").rstrip("/")
@@ -328,7 +328,53 @@ def _default_system_settings() -> dict:
         "default_ai_daily_limit": AI_DAILY_LIMIT,
         "default_ai_model": MAGPIE_MODEL,
         "allow_byok": False,
+        "allowed_models": [],
     }
+
+
+def _effective_allowed_models(cfg: dict) -> list[str]:
+    """v1.8: 普通用户可用的云端模型白名单 = 管理员配置的 allowed_models ∪ 默认模型。
+
+    保证默认模型永远可用；列表非空时才有多模型切换可言。
+    """
+    default_model = str(cfg.get("default_ai_model") or MAGPIE_MODEL or "").strip()
+    raw = cfg.get("allowed_models")
+    models: list[str] = []
+    if isinstance(raw, list):
+        for m in raw:
+            s = str(m).strip()
+            if s and _MODEL_ID_RE.match(s) and s not in models:
+                models.append(s)
+    if default_model and default_model not in models:
+        models.insert(0, default_model)
+    return models
+
+
+def _audit_log(
+    conn: sqlite3.Connection,
+    *,
+    admin_id: str,
+    admin_name: str,
+    action: str,
+    summary: str,
+    target_id: str | None = None,
+    target_name: str | None = None,
+    now: int | None = None,
+) -> None:
+    """写入管理操作审计日志（v1.8）。调用方需已持有事务。"""
+    conn.execute(
+        "INSERT INTO admin_audit_logs (admin_id, admin_name, action, target_id, target_name, summary, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            admin_id,
+            admin_name,
+            action,
+            target_id,
+            target_name,
+            summary[:500],
+            int(now if now is not None else time.time()),
+        ),
+    )
 
 
 def _get_system_settings(conn: sqlite3.Connection | None = None) -> dict:
@@ -1082,8 +1128,8 @@ _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 
 @app.get("/api/v1/ai/models")
 async def ai_models(request: Request):
-    """个人独享：列出本机 Magpie 可用模型，供前端下拉切换。"""
-    await require_user_async(request)
+    """列出云端 AI 可用模型；普通用户仅能看到管理员白名单内的模型。"""
+    user = await require_user_async(request)
     if not MAGPIE_KEY:
         raise ApiError(503, "AI_NOT_CONFIGURED", "云端 AI 服务未配置")
     url = f"{MAGPIE_BASE}/models"
@@ -1108,9 +1154,20 @@ async def ai_models(request: Request):
         pass
     cfg = await run_in_threadpool(_get_system_settings)
     default_model = str(cfg.get("default_ai_model") or MAGPIE_MODEL)
+    allowed_models = _effective_allowed_models(cfg)
     if not models and default_model:
         models.append({"id": default_model, "name": default_model})
-    return {"default_model": default_model, "models": models}
+    if user["role"] != "admin":
+        known = {m["id"] for m in models}
+        models = [m for m in models if m["id"] in allowed_models]
+        for mid in allowed_models:
+            if mid not in known:
+                models.append({"id": mid, "name": mid})
+    return {
+        "default_model": default_model,
+        "models": models,
+        "allowed_models": allowed_models,
+    }
 
 
 @app.post("/api/v1/ai/chat")
@@ -1124,8 +1181,14 @@ async def ai_chat(request: Request):
         raise ApiError(400, "BAD_REQUEST", "model 参数非法")
     cfg = await run_in_threadpool(_get_system_settings)
     default_model = str(cfg.get("default_ai_model") or MAGPIE_MODEL)
-    target_model = req_model or default_model
-    if user["role"] != "admin":
+    allowed_models = _effective_allowed_models(cfg)
+    if user["role"] == "admin":
+        target_model = req_model or default_model
+    elif req_model:
+        if req_model not in allowed_models:
+            raise ApiError(400, "MODEL_NOT_ALLOWED", "该模型不在管理员允许的模型列表中")
+        target_model = req_model
+    else:
         target_model = default_model
 
     max_tokens = body.get("max_tokens")
@@ -1354,7 +1417,7 @@ def user_capabilities(request: Request):
             "daily_limit": daily_limit,
             "daily_used": daily_used,
             "default_model": default_model,
-            "allowed_models": [default_model] if default_model else [],
+            "allowed_models": _effective_allowed_models(cfg),
         },
         "features": {
             "is_admin": is_admin,
@@ -1447,7 +1510,7 @@ async def admin_update_user(user_id: str, request: Request):
         try:
             conn.execute("BEGIN IMMEDIATE")
             target = conn.execute(
-                "SELECT id, role, is_active, max_content_bytes, ai_daily_limit FROM users WHERE id = ?",
+                "SELECT id, username, role, is_active, max_content_bytes, ai_daily_limit FROM users WHERE id = ?",
                 (user_id,),
             ).fetchone()
             if target is None:
@@ -1500,6 +1563,25 @@ async def admin_update_user(user_id: str, request: Request):
                     "UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
                     (int(time.time()), user_id),
                 )
+            changes: list[str] = []
+            if new_role != target["role"]:
+                changes.append(f"角色 {target['role']} → {new_role}")
+            if new_active != int(target["is_active"]):
+                changes.append(f"启用状态 {bool(target['is_active'])} → {bool(new_active)}")
+            if new_max_bytes != target["max_content_bytes"]:
+                changes.append(f"存储配额 {target['max_content_bytes']} → {new_max_bytes}")
+            if new_ai_limit != target["ai_daily_limit"]:
+                changes.append(f"每日 AI 次数 {target['ai_daily_limit']} → {new_ai_limit}")
+            if changes:
+                _audit_log(
+                    conn,
+                    admin_id=admin["id"],
+                    admin_name=admin["username"],
+                    action="update_user",
+                    target_id=user_id,
+                    target_name=target["username"],
+                    summary=f"更新用户 {target['username']}：" + "；".join(changes),
+                )
             conn.execute("COMMIT")
             return {
                 "id": user_id,
@@ -1524,7 +1606,7 @@ async def admin_update_user(user_id: str, request: Request):
 
 @app.post("/api/v1/admin/users/{user_id}/reset-password")
 async def admin_reset_password(user_id: str, request: Request):
-    await require_admin_async(request)
+    admin = await require_admin_async(request)
     body = await _json_body(request, 8 * 1024)
     password = str(body.get("password") or "")
     if not (PASSWORD_MIN <= len(password) <= PASSWORD_MAX):
@@ -1535,16 +1617,28 @@ async def admin_reset_password(user_id: str, request: Request):
         conn = db()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            cur = conn.execute(
-                "UPDATE users SET password_hash = ? WHERE id = ?",
-                (pw_hash, user_id),
-            )
-            if cur.rowcount == 0:
+            target = conn.execute(
+                "SELECT username FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+            if target is None:
                 conn.execute("ROLLBACK")
                 raise ApiError(404, "USER_NOT_FOUND", "用户不存在")
             conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (pw_hash, user_id),
+            )
+            conn.execute(
                 "UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
                 (int(time.time()), user_id),
+            )
+            _audit_log(
+                conn,
+                admin_id=admin["id"],
+                admin_name=admin["username"],
+                action="reset_password",
+                target_id=user_id,
+                target_name=target["username"],
+                summary=f"重置 {target['username']} 密码并吊销全部登录态",
             )
             conn.execute("COMMIT")
         except ApiError:
@@ -1566,7 +1660,7 @@ def admin_get_settings(request: Request):
 
 @app.put("/api/v1/admin/settings")
 async def admin_put_settings(request: Request):
-    await require_admin_async(request)
+    admin = await require_admin_async(request)
     body = await _json_body(request, 16 * 1024)
     allowed_keys = {
         "register_enabled": bool,
@@ -1593,10 +1687,24 @@ async def admin_put_settings(request: Request):
             val = val.strip()
         updates[k] = val
 
+    if "allowed_models" in body:
+        raw_models = body["allowed_models"]
+        if not isinstance(raw_models, list) or len(raw_models) == 0 or len(raw_models) > 12:
+            raise ApiError(400, "BAD_REQUEST", "allowed_models 必须是 1-12 个模型 ID 的数组")
+        cleaned: list[str] = []
+        for item in raw_models:
+            if not isinstance(item, str) or not _MODEL_ID_RE.match(item.strip()):
+                raise ApiError(400, "BAD_REQUEST", "allowed_models 含非法模型 ID")
+            mid = item.strip()
+            if mid not in cleaned:
+                cleaned.append(mid)
+        updates["allowed_models"] = cleaned
+
     def _save():
         conn = db()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            before = _get_system_settings(conn)
             now = int(time.time())
             for k, v in updates.items():
                 conn.execute(
@@ -1604,6 +1712,19 @@ async def admin_put_settings(request: Request):
                     " VALUES (?, ?, ?)"
                     " ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
                     (k, json.dumps(v, ensure_ascii=False), now),
+                )
+            changed: list[str] = []
+            for k, v in updates.items():
+                if before.get(k) != v:
+                    changed.append(f"{k}: {before.get(k)} → {v}")
+            if changed:
+                _audit_log(
+                    conn,
+                    admin_id=admin["id"],
+                    admin_name=admin["username"],
+                    action="update_settings",
+                    summary="修改全局配置：" + "；".join(changed),
+                    now=now,
                 )
             conn.execute("COMMIT")
             return _get_system_settings(conn)
@@ -1615,3 +1736,147 @@ async def admin_put_settings(request: Request):
             conn.close()
 
     return await run_in_threadpool(_save)
+
+
+@app.get("/api/v1/admin/audit-logs")
+def admin_audit_logs(request: Request, limit: int = 100):
+    require_admin(request)
+    limit = max(1, min(limit, 100))
+    conn = db()
+    try:
+        rows = conn.execute(
+            "SELECT id, admin_id, admin_name, action, target_id, target_name, summary, created_at"
+            " FROM admin_audit_logs ORDER BY created_at DESC, id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return {
+        "logs": [
+            {
+                "id": int(r["id"]),
+                "admin_id": r["admin_id"],
+                "admin_name": r["admin_name"],
+                "action": r["action"],
+                "target_id": r["target_id"],
+                "target_name": r["target_name"],
+                "summary": r["summary"],
+                "created_at": int(r["created_at"]),
+            }
+            for r in rows
+        ]
+    }
+
+
+def _delete_user_cascade(conn: sqlite3.Connection, user_id: str) -> dict:
+    """级联删除用户及其全部云端数据（快照/正文/AI 用量/Token/用户本身）。"""
+    snaps = conn.execute("DELETE FROM cloud_snapshots WHERE user_id = ?", (user_id,)).rowcount
+    books = conn.execute("DELETE FROM book_contents WHERE user_id = ?", (user_id,)).rowcount
+    usage = conn.execute("DELETE FROM ai_usage_daily WHERE user_id = ?", (user_id,)).rowcount
+    tokens = conn.execute("DELETE FROM api_tokens WHERE user_id = ?", (user_id,)).rowcount
+    conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    return {"snapshots": snaps, "contents": books, "ai_usage": usage, "tokens": tokens}
+
+
+@app.delete("/api/v1/admin/users/{user_id}")
+async def admin_delete_user(user_id: str, request: Request):
+    admin = await require_admin_async(request)
+
+    def _delete():
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            target = conn.execute(
+                "SELECT id, username FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+            if target is None:
+                conn.execute("ROLLBACK")
+                raise ApiError(404, "USER_NOT_FOUND", "用户不存在")
+            if user_id == admin["id"]:
+                conn.execute("ROLLBACK")
+                raise ApiError(400, "CANNOT_DELETE_SELF", "不能删除当前登录的管理员账号")
+            counts = _delete_user_cascade(conn, user_id)
+            _audit_log(
+                conn,
+                admin_id=admin["id"],
+                admin_name=admin["username"],
+                action="delete_user",
+                target_id=user_id,
+                target_name=target["username"],
+                summary=(
+                    f"删除用户 {target['username']}：快照 {counts['snapshots']} 条、"
+                    f"正文 {counts['contents']} 本、登录态 {counts['tokens']} 个"
+                ),
+            )
+            conn.execute("COMMIT")
+            return {"ok": True, "deleted_user_id": user_id, "username": target["username"], **counts}
+        except ApiError:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    return await run_in_threadpool(_delete)
+
+
+@app.post("/api/v1/user/delete-account")
+async def user_delete_account(request: Request):
+    """普通用户自助注销：校验密码后清空该账号的全部云端数据（本机 IndexedDB 不受影响）。"""
+    user = await require_user_async(request)
+    body = await _json_body(request, 8 * 1024)
+    password = str(body.get("password") or "")
+    if not password:
+        raise ApiError(400, "BAD_REQUEST", "需要输入当前密码确认注销")
+
+    def _verify_and_delete():
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT id, username, invite_code, password_hash FROM users WHERE id = ?",
+                (user["id"],),
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                raise ApiError(401, "AUTH_INVALID", "登录态无效")
+            if row["password_hash"]:
+                matched = verify_password(password, row["password_hash"])
+            else:
+                matched = hmac.compare_digest(
+                    str(row["invite_code"]).encode("utf-8"), password.encode("utf-8")
+                )
+            if not matched:
+                conn.execute("ROLLBACK")
+                raise ApiError(401, "INVALID_CREDENTIALS", "密码不正确")
+            counts = _delete_user_cascade(conn, user["id"])
+            _audit_log(
+                conn,
+                admin_id=user["id"],
+                admin_name=user["username"],
+                action="delete_account",
+                target_id=user["id"],
+                target_name=user["username"],
+                summary=(
+                    f"用户自助注销并清空云端数据：快照 {counts['snapshots']} 条、"
+                    f"正文 {counts['contents']} 本"
+                ),
+            )
+            conn.execute("COMMIT")
+            return {"ok": True, "deleted_user_id": user["id"], **counts}
+        except ApiError:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    return await run_in_threadpool(_verify_and_delete)

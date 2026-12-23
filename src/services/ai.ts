@@ -857,27 +857,115 @@ export async function generateBookSummaryFromPuzzles(
     return localFallback;
   }
 
-  const prompt = [
-    `请根据用户精读《${bookTitle}》过程中沉淀的 ${puzzles.length} 块思考拼图，撰写一份可作为书籍尾页（终章）的“书末大总结”：`,
-    '要求：分条聚类核心收获、指出读者关注的主线问题、每条结论后用 [拼图#编号] 标注来源。',
+  // v1.8 P2：长书（拼图多）分批聚类，避免单次超长 prompt 超时/截断导致总结不稳定
+  const SUMMARY_BATCH_SIZE = 10;
+  const MAX_SUMMARY_CHARS = 600;
+  const systemPrompt = '你是一位注重逻辑溯源的阅读策展人，所有总结必须忠于用户自己的拼图思考。';
+
+  const puzzleBlock = (items: typeof puzzles, offset: number) =>
+    items
+      .map((p, i) => {
+        const idx = offset + i + 1;
+        const summary = String(p.aiSummary || '').slice(0, MAX_SUMMARY_CHARS);
+        const insights = (p.insights || [])
+          .slice(0, 6)
+          .map((ins) => String(ins).slice(0, 200))
+          .join('；');
+        return `[拼图#${idx}] ${String(p.topicTitle || '').slice(0, 120)}\n摘要：${summary}\n洞察：${insights}`;
+      })
+      .join('\n\n');
+
+  if (puzzles.length <= SUMMARY_BATCH_SIZE) {
+    const prompt = [
+      `请根据用户精读《${bookTitle}》过程中沉淀的 ${puzzles.length} 块思考拼图，撰写一份可作为书籍尾页（终章）的“书末大总结”：`,
+      '要求：分条聚类核心收获、指出读者关注的主线问题、每条结论后用 [拼图#编号] 标注来源。',
+      '',
+      puzzleBlock(puzzles, 0),
+    ].join('\n');
+
+    const raw = await requestChatCompletion(
+      config,
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: prompt },
+      ],
+      45000,
+      undefined,
+      { maxTokens: 2600 },
+    );
+    return raw || localFallback;
+  }
+
+  // 分批聚类：每批 ≤ 10 块；单批失败自动退化为本地要点，保证整体仍能产出稳定结果
+  const batches: Array<{ text: string; start: number; end: number }> = [];
+  for (let offset = 0; offset < puzzles.length; offset += SUMMARY_BATCH_SIZE) {
+    const slice = puzzles.slice(offset, offset + SUMMARY_BATCH_SIZE);
+    const batchPrompt = [
+      `这是《${bookTitle}》书末大总结的第 ${batches.length + 1} 批素材（全书共 ${puzzles.length} 块拼图，本批为第 ${offset + 1}-${offset + slice.length} 块）。`,
+      '请把本批思考拼图聚类成 3-5 条要点，每条后用 [拼图#编号] 标注来源（务必沿用给定的全局编号，不要改号）。',
+      '只输出中文 Markdown 要点列表，不要寒暄，不要重复其他批次内容。',
+      '',
+      puzzleBlock(slice, offset),
+    ].join('\n');
+
+    let batchText = '';
+    try {
+      const raw = await requestChatCompletion(
+        config,
+        [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: batchPrompt },
+        ],
+        45000,
+        undefined,
+        { maxTokens: 1600, useFastModel: true },
+      );
+      batchText = (raw || '').trim();
+    } catch {
+      batchText = '';
+    }
+    if (!batchText) {
+      batchText = slice
+        .map((p, i) => {
+          const idx = offset + i + 1;
+          const gist = p.insights?.[0] || p.aiSummary || '';
+          return `- ${String(p.topicTitle || '').slice(0, 80)} [拼图#${idx}]：${String(gist).slice(0, 140)}`;
+        })
+        .join('\n');
+    }
+    batches.push({ text: batchText, start: offset + 1, end: offset + slice.length });
+  }
+
+  // 合并：把分批要点聚类为最终书末大总结；合并失败则直接拼接分批要点（仍保序、可追溯）
+  const mergePrompt = [
+    `请把下面《${bookTitle}》${puzzles.length} 块思考拼图的分批聚类要点，合并成一份可作为书籍尾页（终章）的“书末大总结”：`,
+    '要求：分条聚类核心收获、指出读者关注的主线问题、保留 [拼图#编号] 来源标注；去重合并相近要点，不要遗漏分支。',
     '',
-    puzzles
-      .map(
-        (p, i) =>
-          `[拼图#${i + 1}] ${p.topicTitle}\n摘要：${p.aiSummary}\n洞察：${p.insights.join('；')}`,
-      )
-      .join('\n\n'),
-  ].join('\n');
+    ...batches.map(
+      (b, i) => `【第 ${i + 1} 批（拼图#${b.start}-#${b.end}）】\n${b.text.slice(0, 1800)}`,
+    ),
+  ].join('\n\n');
 
-  const raw = await requestChatCompletion(config, [
-    {
-      role: 'system',
-      content: '你是一位注重逻辑溯源的阅读策展人，所有总结必须忠于用户自己的拼图思考。',
-    },
-    { role: 'user', content: prompt },
-  ]);
-
-  return raw || localFallback;
+  try {
+    const merged = await requestChatCompletion(
+      config,
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: mergePrompt },
+      ],
+      60000,
+      undefined,
+      { maxTokens: 2600 },
+    );
+    if (merged?.trim()) return merged.trim();
+  } catch {
+    // fall through to stable concatenation below
+  }
+  return [
+    `## 《${bookTitle}》精读总结（基于 ${puzzles.length} 块思考拼图）`,
+    '',
+    ...batches.map((b) => b.text.trim()).filter(Boolean),
+  ].join('\n\n');
 }
 
 export interface DistilledMemoryItem {

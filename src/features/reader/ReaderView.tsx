@@ -363,6 +363,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
     pendingReaderJump,
     setPendingReaderJump,
     showToast,
+    capabilities,
   } = useAppStore(
     useShallow((s) => ({
       activeBookId: s.activeBookId,
@@ -399,8 +400,23 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
       pendingReaderJump: s.pendingReaderJump,
       setPendingReaderJump: s.setPendingReaderJump,
       showToast: s.showToast,
+      capabilities: s.capabilities,
     })),
   );
+
+  // v1.8 P2：普通用户且开启每日限额时，在 AI 抽屉顶部显示今日剩余次数
+  const cloudRemaining =
+    capabilities && capabilities.role === 'user' && capabilities.ai.daily_limit > 0
+      ? Math.max(0, capabilities.ai.daily_limit - capabilities.ai.daily_used)
+      : null;
+
+  const refreshCloudCapabilities = useCallback(() => {
+    if (!cloud.loggedIn) return;
+    void cloud
+      .capabilities()
+      .then((caps) => useAppStore.getState().setCapabilities(caps))
+      .catch(() => undefined);
+  }, []);
 
   const [book, setBook] = useState<BookRecord | null>(null);
   const [bookHighlights, setBookHighlights] = useState<BookHighlightEntry[]>([]);
@@ -472,6 +488,10 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
 
   // Smart Page-Over AI Companion state ('left' | 'right' | 'float' | 'bottom' | null) + drag resize
   const [aiPanelSide, setAiPanelSide] = useState<'left' | 'right' | 'float' | 'bottom' | null>(null);
+
+  useEffect(() => {
+    if (aiPanelSide) refreshCloudCapabilities();
+  }, [aiPanelSide, refreshCloudCapabilities]);
   const [aiWidthPct, setAiWidthPct] = useState(48);
   const [aiHeightVh, setAiHeightVh] = useState(66);
   const resizingRef = useRef<{
@@ -2229,6 +2249,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
       setStreamingReasoning('');
       setUnsavedTurns((n) => n + 2);
       await appendChatTurns([userTurn, assistantTurn]);
+      refreshCloudCapabilities();
     } catch (err) {
       if (accumulated.trim().length > 0) {
         const partialTurn: ChatTurnSnapshot = {
@@ -3951,6 +3972,18 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
                       </button>
                     ))}
                   </div>
+                )}
+                {cloudRemaining !== null && (
+                  <span
+                    className="px-2 py-0.5 rounded-full text-[10px] font-mono shrink-0"
+                    style={{
+                      backgroundColor: cloudRemaining <= 3 ? 'var(--tint-coral-soft)' : 'var(--surface-2)',
+                      color: cloudRemaining <= 3 ? 'var(--tint-coral-ink)' : 'var(--text-muted)',
+                    }}
+                    title="今日云端 AI 剩余次数（普通用户限额）"
+                  >
+                    今日剩余 {cloudRemaining} 次
+                  </span>
                 )}
               </div>
 

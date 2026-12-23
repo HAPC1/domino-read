@@ -1,4 +1,4 @@
-# DominoRead 云存档 API v1.7.0
+# DominoRead 云存档 API v1.8.0
 
 入口：`https://read.hapc.store/api/v1`（Caddy 反代 `127.0.0.1:18300`，cloudflared 回源到 `:80`）
 
@@ -8,6 +8,15 @@
 - 内存硬限：`MemoryMax=256M`（`MemoryHigh=200M`）；大请求体串行化 + `--limit-concurrency 8`
 - 所有 API 响应带 `Cache-Control: no-store`（浏览器/Cloudflare/SW 都不该缓存；但 **Cache API 不认这个头**，前端 SW 仍必须显式放行 `/api/`）
 - 备份：`domino-backup.timer` 每天 03:30，`/var/backups/domino/`，保留 7 份
+
+## v1.8.0 变更（体验深化与运营闭环）
+
+- **无感引导（P0）**：`CloudLoginModal` 登录/注册成功后若云端 `cloud_rev === 0` 且本地有书，立即静默首传（`autoFirstUploadIfCloudEmpty`）并提示进度，不再等前台同步周期；设置页在「仅本地单机」且藏书 > 3、7 天未导出备份时展示一次导出 JSON 备份的温和提醒。
+- **管理后台增强（P1）**：
+  - 新表 `admin_audit_logs` 记录配额调整 / 停用 / 改全局配置 / 重置密码 / 删号 / 自助注销，`GET /api/v1/admin/audit-logs?limit=100` 只读查看最近 100 条。
+  - `DELETE /api/v1/admin/users/{user_id}` 级联清理快照/正文/AI 用量/Token（禁止删自己）；`POST /api/v1/user/delete-account` 普通用户校验密码后自助注销并清空云端数据（本机 IndexedDB 不受影响）。
+  - `system_settings.allowed_models` 白名单：`GET/PUT /api/v1/admin/settings` 读写，`/api/v1/user/capabilities` 与 `/api/v1/ai/models` 下发；普通用户 `/api/v1/ai/chat` 仅可使用白名单内模型（否则 `400 MODEL_NOT_ALLOWED`）。
+- **阅读闭环（P2）**：阅读页 AI 抽屉顶部显示普通用户「今日剩余次数」（限额开启时）；书末总结按每批 ≤ 10 块拼图分批聚类后合并（单批失败本地兜底）；尾页海报自适应字号避免与页脚重叠，移动端同步导出 PNG。
 
 ## v1.7.0 变更（RBAC 与后台管理）
 
@@ -127,7 +136,7 @@ Token 存的是 sha256 哈希；同一用户名下只保留最近 20 个有效�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v1.7.0"}` |
+| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v1.8.0"}` |
 | GET | `/auth/config` | 免鉴权，注册开关与用户名/密码长度约束 |
 | POST | `/auth/register` | 开放注册，直接返回 token（受 `MAX_USERS` 与 IP 限速约束） |
 | POST | `/auth/login` | 换 token（`password` 或 `invite_code`） |
