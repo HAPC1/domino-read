@@ -9,11 +9,15 @@ users 表有两套凭据，目的是**不破坏已有账号**：
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
-    id            TEXT PRIMARY KEY,
-    username      TEXT UNIQUE NOT NULL,
-    invite_code   TEXT NOT NULL DEFAULT '',
-    password_hash TEXT,
-    created_at    INTEGER NOT NULL
+    id                TEXT PRIMARY KEY,
+    username          TEXT UNIQUE NOT NULL,
+    invite_code       TEXT NOT NULL DEFAULT '',
+    password_hash     TEXT,
+    role              TEXT NOT NULL DEFAULT 'user',
+    is_active         INTEGER NOT NULL DEFAULT 1,
+    max_content_bytes INTEGER,
+    ai_daily_limit    INTEGER,
+    created_at        INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS api_tokens (
@@ -45,11 +49,29 @@ CREATE TABLE IF NOT EXISTS book_contents (
     PRIMARY KEY (user_id, book_id)
 );
 CREATE INDEX IF NOT EXISTS idx_content_sha ON book_contents(user_id, sha256);
+
+CREATE TABLE IF NOT EXISTS system_settings (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_usage_daily (
+    user_id    TEXT NOT NULL REFERENCES users(id),
+    date_key   TEXT NOT NULL,
+    count      INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, date_key)
+);
 """
 
-# 线上库是用旧版 SCHEMA（users 表没有 password_hash 列）建的。CREATE TABLE IF NOT EXISTS
+# 线上库是用旧版 SCHEMA 建的。CREATE TABLE IF NOT EXISTS
 # 不会给已存在的表补列，所以必须单独 ALTER。重复执行会抛 sqlite3.OperationalError
 # ("duplicate column name")，调用方捕获后忽略即可。
 MIGRATIONS = (
     "ALTER TABLE users ADD COLUMN password_hash TEXT",
+    "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'",
+    "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE users ADD COLUMN max_content_bytes INTEGER",
+    "ALTER TABLE users ADD COLUMN ai_daily_limit INTEGER",
 )

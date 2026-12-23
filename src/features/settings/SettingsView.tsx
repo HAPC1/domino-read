@@ -130,6 +130,8 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     cloudMeta,
     cloudHasConflict,
     cloudPending,
+    capabilities,
+    setTab,
     setCloudLoggedIn,
     setCloudMeta,
     setCloudHasConflict,
@@ -137,6 +139,10 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     markCloudSynced,
     resetCloudState,
   } = useAppStore();
+
+  const isAdmin = Boolean(capabilities?.features?.is_admin);
+  const allowByok = isAdmin || Boolean(capabilities?.features?.allow_byok);
+  const allowEvalLab = isAdmin || Boolean(capabilities?.features?.allow_eval_lab);
 
   const [baseUrl, setBaseUrl] = useState(aiConfig.baseUrl);
   const [apiKey, setApiKey] = useState(aiConfig.apiKey);
@@ -754,24 +760,71 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
         </span>
       </div>
 
+      {/* Admin Dashboard Entry (only visible to admin) */}
+      {isAdmin && (
+        <div
+          className="panel rounded-[24px] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3"
+          style={{ borderColor: 'var(--accent)' }}
+        >
+          <div className="space-y-0.5">
+            <div className="text-sm font-semibold">管理员控制台</div>
+            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+              管理用户启停与配额、配置全局注册开关与默认 AI 模型
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setTab('admin')}
+            className="btn-primary px-4 py-2 rounded-xl text-xs font-medium"
+          >
+            进入管理后台
+          </button>
+        </div>
+      )}
+
       {/* 3-Layer BYOK AI Architecture (Routing & Profiles -> Companion Guardrails -> Eval Lab) */}
       <form onSubmit={handleSaveAI} className={`panel rounded-[24px] p-5 sm:p-6 space-y-5 ${sectionVisibility('ai')}`}>
         <div className="space-y-0.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold">AI 伴读引擎与 BYOK 路由</h3>
-            <span
-              className="text-[10.5px] font-mono px-2.5 py-0.5 rounded-full"
-              style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}
-            >
-              密钥仅留本机 · 不上云
-            </span>
+            <h3 className="text-sm font-semibold">
+              {allowByok ? 'AI 伴读引擎与 BYOK 路由' : 'AI 伴读与阅读目标'}
+            </h3>
+            {allowByok && (
+              <span
+                className="text-[10.5px] font-mono px-2.5 py-0.5 rounded-full"
+                style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}
+              >
+                密钥仅留本机 · 不上云
+              </span>
+            )}
           </div>
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            支持一键填充主流厂商端点、主/提炼双模型分流、多配置槽切换与内置伴读质量评测。
+            {allowByok
+              ? '支持一键填充主流厂商端点、主/提炼双模型分流、多配置槽切换与内置伴读质量评测。'
+              : '设置你的每日阅读目标与 AI 伴侣风格；云端内置 AI 由系统统一调度。'}
           </p>
         </div>
 
-        {/* Layer 1: Provider Presets + Profiles + Dual-Model Routing */}
+        {!allowByok && (
+          <div
+            className="rounded-2xl p-3.5 text-xs space-y-1 border"
+            style={{ backgroundColor: 'var(--surface-2)', borderColor: 'var(--border)' }}
+          >
+            <div className="font-medium">
+              {cloudLoggedIn ? '云端内置 AI 已就绪' : '当前为本地单机模式'}
+            </div>
+            <div style={{ color: 'var(--text-muted)' }}>
+              {cloudLoggedIn
+                ? capabilities
+                  ? `今日已用 ${capabilities.ai.daily_used} 次${capabilities.ai.daily_limit > 0 ? ` / 上限 ${capabilities.ai.daily_limit} 次` : '（不限次数）'} · 默认模型 ${capabilities.ai.default_model}`
+                  : '已连接云端 AI 服务，可在阅读页直接使用。'
+                : '登录云端账号后即可在阅读页直接使用内置 AI 伴读。'}
+            </div>
+          </div>
+        )}
+
+        {/* Layer 1: Provider Presets + Profiles + Dual-Model Routing (Admin / BYOK only) */}
+        {allowByok && (
         <div className="space-y-3.5">
           <div className="space-y-1.5">
             <div className="text-[11px] font-semibold" style={{ color: 'var(--text-muted)' }}>
@@ -1018,19 +1071,23 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                 className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
               />
             </div>
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-                每日阅读目标（字）
-              </label>
-              <input
-                type="number"
-                min={100}
-                step={100}
-                value={dailyGoal}
-                onChange={(e) => setDailyGoal(Number(e.target.value) || 1500)}
-                className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
-              />
-            </div>
+          </div>
+        </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+              每日阅读目标（字）
+            </label>
+            <input
+              type="number"
+              min={100}
+              step={100}
+              value={dailyGoal}
+              onChange={(e) => setDailyGoal(Number(e.target.value) || 1500)}
+              className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+            />
           </div>
         </div>
 
@@ -1162,7 +1219,8 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
             ))}
           </div>
 
-          {/* Collapsible Advanced Tuning */}
+          {/* Collapsible Advanced Tuning (Admin only) */}
+          {isAdmin && (
           <div>
             <button
               type="button"
@@ -1228,49 +1286,56 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
               </div>
             )}
           </div>
+          )}
         </div>
 
         {/* Layer 3: Save + Connection Telemetry + Eval Lab */}
         <div className="pt-4 border-t space-y-3" style={{ borderColor: 'var(--border)' }}>
           <div className="flex flex-wrap items-center gap-2">
             <button type="submit" className="btn-primary px-4 py-2 rounded-xl text-xs font-medium">
-              保存 AI 配置
+              {allowByok ? '保存 AI 配置' : '保存个性化设置'}
             </button>
-            <button
-              type="button"
-              disabled={testingAI}
-              onClick={() => void handleTestAI()}
-              className="btn-ghost px-3.5 py-2 rounded-xl text-xs disabled:opacity-60"
-            >
-              {testingAI ? '测速连接中…' : '测试连接（含首字测速）'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAIConfig(buildDraftAIConfig());
-                setEvalAutoMode('quick');
-                setEvalModalOpen(true);
-              }}
-              className="btn-ghost px-3.5 py-2 rounded-xl text-xs inline-flex items-center gap-1.5"
-              style={{ color: 'var(--tint-lilac-ink)' }}
-            >
-              <FlaskConical className="w-3.5 h-3.5" />
-              <span>4 题快速体检</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setAIConfig(buildDraftAIConfig());
-                setEvalAutoMode(null);
-                setEvalModalOpen(true);
-              }}
-              className="btn-ghost px-3 py-2 rounded-xl text-xs"
-            >
-              打开 Eval Lab
-            </button>
+            {allowByok && (
+              <button
+                type="button"
+                disabled={testingAI}
+                onClick={() => void handleTestAI()}
+                className="btn-ghost px-3.5 py-2 rounded-xl text-xs disabled:opacity-60"
+              >
+                {testingAI ? '测速连接中…' : '测试连接（含首字测速）'}
+              </button>
+            )}
+            {allowEvalLab && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAIConfig(buildDraftAIConfig());
+                    setEvalAutoMode('quick');
+                    setEvalModalOpen(true);
+                  }}
+                  className="btn-ghost px-3.5 py-2 rounded-xl text-xs inline-flex items-center gap-1.5"
+                  style={{ color: 'var(--tint-lilac-ink)' }}
+                >
+                  <FlaskConical className="w-3.5 h-3.5" />
+                  <span>4 题快速体检</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAIConfig(buildDraftAIConfig());
+                    setEvalAutoMode(null);
+                    setEvalModalOpen(true);
+                  }}
+                  className="btn-ghost px-3 py-2 rounded-xl text-xs"
+                >
+                  打开 Eval Lab
+                </button>
+              </>
+            )}
           </div>
 
-          {latestEval && (
+          {allowEvalLab && latestEval && (
             <div
               className="rounded-xl px-3.5 py-2.5 text-[11px] font-mono flex flex-wrap items-center justify-between gap-2"
               style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}
@@ -1807,7 +1872,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
         </Suspense>
       )}
 
-      {evalModalOpen && (
+      {allowEvalLab && evalModalOpen && (
         <Suspense fallback={null}>
           <AIEvalLabModal
             open={evalModalOpen}

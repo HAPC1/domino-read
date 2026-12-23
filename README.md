@@ -1,10 +1,19 @@
-# DominoRead (`domino-read`) · v1.6.0
+# DominoRead (`domino-read`) · v1.7.0
 
 Local-first PWA e-book reader (EPUB / PDF / TXT) with a personal cloud AI partner & BYOK support, immutable daily thought cards, domino reading plans, an infinite inspiration canvas, and personal cloud snapshot sync.
 
 - **Repository**: https://github.com/HAPC1/domino-read
 - **Product & Technical Spec**: [`SPEC.md`](./SPEC.md)
 - **Agent & Contributor Guidelines**: [`AGENTS.md`](./AGENTS.md)
+
+## v1.7.0 — RBAC & Admin Console
+
+Re-introduces multi-user management on top of the v1.6.0 single-user baseline:
+
+- **Roles & quotas**: `users.role` (`admin` / `user`), `users.is_active` (suspension revokes all tokens immediately), per-user `max_content_bytes` / `ai_daily_limit` overrides.
+- **Global settings & AI usage tables**: `system_settings` and `ai_usage_daily`, exposed via `GET /api/v1/user/capabilities` and the admin API (`/api/v1/admin/*`).
+- **Admin console UI** (`AdminView`): stats, user search / quota / suspend / reset-password, system settings.
+- **Dual-mode onboarding**: first-run modal choosing local-only vs cloud account; BYOK / eval-lab entries hidden for non-admins in settings.
 
 ## v1.6.0 — 个人独享版
 

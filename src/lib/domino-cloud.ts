@@ -126,6 +126,66 @@ export type CloudAIModelsResponse = {
   models: CloudAIModelOption[];
 };
 
+export type AuthConfig = {
+  register_enabled: boolean;
+  max_users: number;
+  username_min: number;
+  username_max: number;
+  password_min: number;
+  password_max: number;
+};
+
+export type UserCapabilities = {
+  user_id: string;
+  username: string;
+  role: 'admin' | 'user';
+  is_active: boolean;
+  quota: {
+    used_bytes: number;
+    max_bytes: number;
+  };
+  ai: {
+    daily_limit: number;
+    daily_used: number;
+    default_model: string;
+    allowed_models: string[];
+  };
+  features: {
+    is_admin: boolean;
+    allow_byok: boolean;
+    allow_eval_lab: boolean;
+  };
+};
+
+export type AdminStats = {
+  total_users: number;
+  active_users: number;
+  total_storage_bytes: number;
+  total_snapshots: number;
+  ai_calls_today: number;
+};
+
+export type AdminUserRow = {
+  id: string;
+  username: string;
+  role: 'admin' | 'user';
+  is_active: boolean;
+  max_content_bytes: number | null;
+  ai_daily_limit: number | null;
+  used_bytes: number;
+  ai_today: number;
+  created_at: number;
+};
+
+export type AdminSettings = {
+  register_enabled: boolean;
+  max_users: number;
+  default_max_content_bytes: number;
+  default_ai_daily_limit: number;
+  default_ai_model: string;
+  allow_byok: boolean;
+};
+
 export class CloudError extends Error {
   status: number;
   code: string;
@@ -284,7 +344,20 @@ export class DominoCloud {
     return { username: j.username, user_id: j.user_id };
   }
 
-  async login(username: string, credential: string): Promise<{ username: string; user_id: string }> {
+  authConfig(): Promise<AuthConfig> {
+    return this.call("/auth/config");
+  }
+
+  async register(username: string, password: string): Promise<{ username: string; user_id: string; role?: 'admin' | 'user' }> {
+    const j = await this.call("/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: username.trim().toLowerCase(), password: password.trim(), device_name: deviceName() }),
+    });
+    return this.adoptSession(j);
+  }
+
+  async login(username: string, credential: string): Promise<{ username: string; user_id: string; role?: 'admin' | 'user' }> {
     const j = await this.call("/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -482,6 +555,50 @@ export class DominoCloud {
 
   aiModels(): Promise<CloudAIModelsResponse> {
     return this.call("/ai/models");
+  }
+
+  capabilities(): Promise<UserCapabilities> {
+    return this.call("/user/capabilities");
+  }
+
+  adminStats(): Promise<AdminStats> {
+    return this.call("/admin/stats");
+  }
+
+  adminListUsers(q = "", limit = 50, offset = 0): Promise<{ total: number; users: AdminUserRow[] }> {
+    const params = new URLSearchParams({ q, limit: String(limit), offset: String(offset) });
+    return this.call(`/admin/users?${params.toString()}`);
+  }
+
+  adminUpdateUser(
+    userId: string,
+    patch: Partial<{ role: 'admin' | 'user'; is_active: boolean; max_content_bytes: number | null; ai_daily_limit: number | null }>,
+  ): Promise<Partial<AdminUserRow>> {
+    return this.call(`/admin/users/${encodeURIComponent(userId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+  }
+
+  adminResetPassword(userId: string, password: string): Promise<{ ok: boolean }> {
+    return this.call(`/admin/users/${encodeURIComponent(userId)}/reset-password`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    });
+  }
+
+  adminGetSettings(): Promise<AdminSettings> {
+    return this.call("/admin/settings");
+  }
+
+  adminPutSettings(patch: Partial<AdminSettings>): Promise<AdminSettings> {
+    return this.call("/admin/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
   }
 
   /**

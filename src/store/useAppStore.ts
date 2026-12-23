@@ -1,9 +1,10 @@
 import { create } from 'zustand';
 import { DEFAULT_ACTIVE_READING_SKILLS } from '../data/readingSkills';
-import { cloud, type CloudMeta } from '../lib/domino-cloud';
+import { cloud, type CloudMeta, type UserCapabilities } from '../lib/domino-cloud';
 import type { AIConfig, ReadingSkill } from '../types/domino';
 
-export type TabKey = 'bookshelf' | 'reader' | 'domino' | 'cards' | 'settings' | 'paper_ai';
+export type TabKey = 'bookshelf' | 'reader' | 'domino' | 'cards' | 'settings' | 'paper_ai' | 'admin';
+export type UsageMode = 'unset' | 'local' | 'cloud';
 export type PageMode = 'curl' | 'slide' | 'scroll';
 export type PaperTheme = 'auto' | 'snow' | 'fog' | 'sage' | 'parchment' | 'ink';
 
@@ -19,6 +20,18 @@ export const THEME_KEY = 'domino_read_theme_v1';
 export const SKILLS_KEY = 'domino_read_skills_v1';
 export const CLOUD_LAST_SYNC_KEY = 'domino.cloud.lastSyncAt';
 export const CLOUD_PENDING_KEY = 'domino.cloud.pending';
+export const USAGE_MODE_KEY = 'domino_read_usage_mode_v1';
+
+function loadInitialUsageMode(): UsageMode {
+  if (cloud.loggedIn) return 'cloud';
+  try {
+    const raw = localStorage.getItem(USAGE_MODE_KEY);
+    if (raw === 'local' || raw === 'cloud') return raw;
+  } catch {
+    // ignore
+  }
+  return 'unset';
+}
 
 function loadInitialCloudPending(): boolean {
   try {
@@ -135,7 +148,13 @@ interface AppState {
   cloudMeta: CloudMeta | null;
   cloudHasConflict: boolean;
   cloudPending: boolean;
+  usageMode: UsageMode;
+  localBannerDismissed: boolean;
+  capabilities: UserCapabilities | null;
   setTab: (tab: TabKey) => void;
+  setUsageMode: (mode: UsageMode) => void;
+  dismissLocalBanner: () => void;
+  setCapabilities: (caps: UserCapabilities | null) => void;
   setActiveBookId: (id: string | null) => void;
   setShelfCatalogOpen: (open: boolean) => void;
   setShelfStatusLabel: (label: string) => void;
@@ -197,7 +216,24 @@ export const useAppStore = create<AppState>((set) => ({
   cloudMeta: null,
   cloudHasConflict: false,
   cloudPending: loadInitialCloudPending(),
+  usageMode: loadInitialUsageMode(),
+  localBannerDismissed: false,
+  capabilities: null,
   setTab: (tab) => set({ tab, immersiveReader: false, shelfCatalogOpen: false }),
+  setUsageMode: (usageMode) => {
+    try {
+      if (usageMode === 'unset') {
+        localStorage.removeItem(USAGE_MODE_KEY);
+      } else {
+        localStorage.setItem(USAGE_MODE_KEY, usageMode);
+      }
+    } catch {
+      // ignore
+    }
+    set({ usageMode });
+  },
+  dismissLocalBanner: () => set({ localBannerDismissed: true }),
+  setCapabilities: (capabilities) => set({ capabilities }),
   setActiveBookId: (activeBookId) => set({ activeBookId }),
   setShelfCatalogOpen: (shelfCatalogOpen) => set({ shelfCatalogOpen }),
   setShelfStatusLabel: (shelfStatusLabel) => set({ shelfStatusLabel }),
@@ -236,12 +272,15 @@ export const useAppStore = create<AppState>((set) => ({
     } catch {
       // ignore
     }
-    set({
+    set((s) => ({
       cloudLoggedIn: false,
       cloudMeta: null,
       cloudHasConflict: false,
       cloudPending: false,
-    });
+      capabilities: null,
+      usageMode: s.usageMode === 'cloud' ? 'local' : s.usageMode,
+      tab: s.tab === 'admin' ? 'bookshelf' : s.tab,
+    }));
   },
   toggleDarkMode: () =>
     set((s) => {

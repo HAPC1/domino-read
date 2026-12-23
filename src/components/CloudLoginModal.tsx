@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   CheckCircle2,
   Cloud,
@@ -36,18 +36,32 @@ export function CloudLoginModal({
     cloudLoggedIn,
     cloudMeta,
     cloudHasConflict,
+    capabilities,
     setCloudLoggedIn,
     setCloudMeta,
     setCloudHasConflict,
+    setCapabilities,
+    setUsageMode,
     resetCloudState,
     showToast,
   } = useAppStore();
 
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [registerEnabled, setRegisterEnabled] = useState(false);
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [countdown, startCountdown] = useCountdown();
+
+  useEffect(() => {
+    if (!open || cloudLoggedIn) return;
+    cloud
+      .authConfig()
+      .then((cfg) => setRegisterEnabled(Boolean(cfg.register_enabled)))
+      .catch(() => setRegisterEnabled(false));
+  }, [open, cloudLoggedIn]);
 
   if (!open) return null;
 
@@ -55,6 +69,12 @@ export function CloudLoginModal({
     e.preventDefault();
     if (busy || countdown > 0) return;
     setError(null);
+
+    const cleanUsername = username.trim().toLowerCase();
+    if (!cleanUsername) {
+      setError('请输入用户名');
+      return;
+    }
 
     const passwordError = validatePasswordRequired(password);
     if (passwordError) {
@@ -64,16 +84,29 @@ export function CloudLoginModal({
 
     setBusy(true);
     try {
-      await cloud.login('hapc', password);
+      if (authMode === 'register' && registerEnabled) {
+        await cloud.register(cleanUsername, password);
+      } else {
+        await cloud.login(cleanUsername, password);
+      }
       setCloudLoggedIn(true);
+      setUsageMode('cloud');
       setPassword('');
       try {
-        const meta = await cloud.status();
+        const [meta, caps] = await Promise.all([
+          cloud.status(),
+          cloud.capabilities().catch(() => null),
+        ]);
         setCloudMeta(meta);
+        if (caps) setCapabilities(caps);
         setCloudHasConflict(meta.cloud_rev !== cloud.syncedRev);
-        showToast(`已解锁云端同步 · rev ${meta.cloud_rev}`);
+        showToast(
+          authMode === 'register'
+            ? `注册成功并已开启同步 · ${cleanUsername}`
+            : `已解锁云端同步 · rev ${meta.cloud_rev}`,
+        );
       } catch {
-        showToast('已解锁，恢复网络后将自动同步');
+        showToast('已登录，恢复网络后将自动同步');
       }
       onClose();
     } catch (err) {
@@ -135,12 +168,12 @@ export function CloudLoginModal({
             </div>
             <div>
               <h2 className="text-base font-semibold tracking-tight">
-                {cloudLoggedIn ? '云端自动同步已开启' : '私人书房门禁'}
+                {cloudLoggedIn ? '云端自动同步已开启' : authMode === 'register' ? '注册云端阅读账号' : '登录云端阅读账号'}
               </h2>
               <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                 {cloudLoggedIn
                   ? '跨设备自动同步已生效，可前往「设置」导出本地 JSON 备份'
-                  : '输入访问口令一次即可永久记住，手机 / 平板 / 电脑自动统一'}
+                  : '登录后可多端同步进度与笔记，并使用内置云端 AI 伴读'}
               </p>
             </div>
           </div>
@@ -170,7 +203,7 @@ export function CloudLoginModal({
               <div className="flex items-center justify-between gap-2">
                 <span style={{ color: 'var(--text-muted)' }}>当前状态</span>
                 <span className="font-mono font-semibold">
-                  hapc · 自动同步中
+                  {capabilities?.username ?? '已登录'} · {capabilities?.role === 'admin' ? '管理员' : '自动同步中'}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
@@ -229,9 +262,65 @@ export function CloudLoginModal({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-3.5" noValidate>
+            {registerEnabled && (
+              <div
+                className="grid grid-cols-2 gap-1 p-1 rounded-xl"
+                style={{ backgroundColor: 'var(--surface-2)' }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('login');
+                    setError(null);
+                  }}
+                  className="py-1.5 rounded-lg text-xs font-medium transition-colors"
+                  style={{
+                    backgroundColor: authMode === 'login' ? 'var(--surface)' : 'transparent',
+                    color: authMode === 'login' ? 'var(--text-primary)' : 'var(--text-muted)',
+                  }}
+                >
+                  登录已有账号
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('register');
+                    setError(null);
+                  }}
+                  className="py-1.5 rounded-lg text-xs font-medium transition-colors"
+                  style={{
+                    backgroundColor: authMode === 'register' ? 'var(--surface)' : 'transparent',
+                    color: authMode === 'register' ? 'var(--text-primary)' : 'var(--text-muted)',
+                  }}
+                >
+                  注册新账号
+                </button>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium block" htmlFor="cloud-username">
+                用户名
+              </label>
+              <input
+                id="cloud-username"
+                type="text"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="3-24 位小写字母、数字、_ . -"
+                autoComplete="username"
+                autoFocus
+                className="w-full rounded-xl px-3.5 py-2.5 text-sm outline-none font-mono"
+                style={{
+                  backgroundColor: 'var(--surface-2)',
+                  border: '1px solid var(--line-subtle)',
+                }}
+              />
+            </div>
+
             <div className="space-y-1.5">
               <label className="text-xs font-medium block" htmlFor="cloud-password">
-                访问口令
+                {authMode === 'register' ? '设置密码（8-128 位）' : '密码'}
               </label>
               <div className="relative">
                 <input
@@ -239,9 +328,8 @@ export function CloudLoginModal({
                   type={showPassword ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="请输入私人访问口令"
-                  autoComplete="current-password"
-                  autoFocus
+                  placeholder={authMode === 'register' ? '请设置 8 位以上密码' : '请输入登录密码'}
+                  autoComplete={authMode === 'register' ? 'new-password' : 'current-password'}
                   className="w-full rounded-xl px-3.5 py-2.5 pr-11 text-sm outline-none font-mono"
                   style={{
                     backgroundColor: 'var(--surface-2)',
@@ -286,10 +374,12 @@ export function CloudLoginModal({
                 <LogIn className="w-3.5 h-3.5" />
                 <span>
                   {busy
-                    ? '验证中…'
+                    ? '处理中…'
                     : countdown > 0
                       ? `请 ${countdown} 秒后重试`
-                      : '解锁并自动同步'}
+                      : authMode === 'register'
+                        ? '注册并开启同步'
+                        : '登录并同步'}
                 </span>
               </button>
               <button

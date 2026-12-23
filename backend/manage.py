@@ -144,6 +144,24 @@ def cmd_add_user(args) -> None:
         print(f"invite    = {invite}")
 
 
+def cmd_set_role(args) -> None:
+    """设置用户角色（admin / user）。"""
+    name = args.username.strip().lower()
+    role = args.role.strip().lower()
+    if role not in ("admin", "user"):
+        print("role 必须是 admin 或 user", file=sys.stderr)
+        sys.exit(1)
+    c = conn()
+    try:
+        cur = c.execute("UPDATE users SET role = ? WHERE username = ?", (role, name))
+        if cur.rowcount == 0:
+            print("没有这个用户", file=sys.stderr)
+            sys.exit(1)
+    finally:
+        c.close()
+    print(f"已将 {name} 角色设为 {role}")
+
+
 def cmd_set_password(args) -> None:
     """重置密码并吊销该用户全部登录态（忘密码 / 怀疑泄露时用）。"""
     name = args.username.strip().lower()
@@ -310,6 +328,11 @@ def main() -> None:
     a.set_defaults(func=cmd_add_user)
 
     sub.add_parser("list-users").set_defaults(func=cmd_list_users)
+
+    sr = sub.add_parser("set-role")
+    sr.add_argument("username")
+    sr.add_argument("role", choices=["admin", "user"])
+    sr.set_defaults(func=cmd_set_role)
 
     s = sub.add_parser("set-password")
     s.add_argument("username")

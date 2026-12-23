@@ -1,4 +1,4 @@
-# DominoRead 云存档 API v1.6.0
+# DominoRead 云存档 API v1.7.0
 
 入口：`https://read.hapc.store/api/v1`（Caddy 反代 `127.0.0.1:18300`，cloudflared 回源到 `:80`）
 
@@ -8,6 +8,18 @@
 - 内存硬限：`MemoryMax=256M`（`MemoryHigh=200M`）；大请求体串行化 + `--limit-concurrency 8`
 - 所有 API 响应带 `Cache-Control: no-store`（浏览器/Cloudflare/SW 都不该缓存；但 **Cache API 不认这个头**，前端 SW 仍必须显式放行 `/api/`）
 - 备份：`domino-backup.timer` 每天 03:30，`/var/backups/domino/`，保留 7 份
+
+## v1.7.0 变更（RBAC 与后台管理）
+
+在 v1.6.0 单用户基线上重新开放多账号与后台管理：
+
+- **用户角色与状态**：`users` 新增 `role`（`admin` / `user`，默认 `user`）、`is_active`（停用后旧 token 立即失效）、`max_content_bytes` / `ai_daily_limit`（每用户配额覆盖，`null` 表示用全局默认）。
+- **全局配置**：新表 `system_settings`（`register_enabled` / `max_users` / `default_max_content_bytes` / `default_ai_daily_limit` / `default_ai_model` / `allow_byok`），`GET|PUT /api/v1/admin/settings` 可在线修改，覆盖 env 默认值。
+- **AI 用量台账**：新表 `ai_usage_daily`（`user_id` + `date_key` 计数），供能力查询与后台统计。
+- **能力下发**：`GET /api/v1/user/capabilities` 返回角色、配额用量、AI 限额与默认模型、功能开关（`is_admin` / `allow_byok` / `allow_eval_lab`）。
+- **后台接口**：`GET /api/v1/admin/stats`、`GET /api/v1/admin/users?q=`（搜索/分页）、`PATCH /api/v1/admin/users/{id}`（角色/停用/配额）、`POST /api/v1/admin/users/{id}/reset-password`、`GET|PUT /api/v1/admin/settings`；非管理员一律 403。
+- **运维 CLI**：`manage.py set-role <name> <admin|user>`。
+- **前端**：首次进入的「纯本地单机 vs 云端账号同步」引导（`ModeOnboardingModal`）、设置页对普通用户隐藏 BYOK/评测实验室、管理后台 `AdminView`。
 
 ## v1.6.0 变更（个人独享版）
 
@@ -115,7 +127,7 @@ Token 存的是 sha256 哈希；同一用户名下只保留最近 20 个有效�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v1.5.0"}` |
+| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v1.7.0"}` |
 | GET | `/auth/config` | 免鉴权，注册开关与用户名/密码长度约束 |
 | POST | `/auth/register` | 开放注册，直接返回 token（受 `MAX_USERS` 与 IP 限速约束） |
 | POST | `/auth/login` | 换 token（`password` 或 `invite_code`） |

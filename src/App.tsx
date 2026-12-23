@@ -37,6 +37,16 @@ const CloudLoginModal = lazy(() =>
     default: m.CloudLoginModal,
   })),
 );
+const ModeOnboardingModal = lazy(() =>
+  import('./components/ModeOnboardingModal').then((m) => ({
+    default: m.ModeOnboardingModal,
+  })),
+);
+const AdminView = lazy(() =>
+  import('./features/admin/AdminView').then((m) => ({
+    default: m.AdminView,
+  })),
+);
 const BookshelfView = lazy(() =>
   loadBookshelfView().then((m) => ({ default: m.BookshelfView })),
 );
@@ -67,6 +77,10 @@ export default function App() {
     cloudLoggedIn,
     cloudMeta,
     cloudHasConflict,
+    usageMode,
+    localBannerDismissed,
+    setUsageMode,
+    dismissLocalBanner,
   } = useAppStore();
   const isImmersive = tab === 'reader' && immersiveReader;
   const isFullViewportSpace =
@@ -100,6 +114,17 @@ export default function App() {
     bgSyncRunningRef.current = true;
     try {
       await withCloudSyncLock(async () => {
+        try {
+          const caps = await cloud.capabilities();
+          useAppStore.getState().setCapabilities(caps);
+        } catch (err) {
+          if (err instanceof CloudError && err.code === 'ACCOUNT_DISABLED') {
+            cloud.logout();
+            useAppStore.getState().resetCloudState();
+            useAppStore.getState().showToast('账号已被停用，请联系管理员');
+            return;
+          }
+        }
         const remote = await cloud.status();
         useAppStore.getState().setCloudMeta(remote);
 
@@ -661,6 +686,21 @@ export default function App() {
           </Suspense>
         )}
 
+        {ready && usageMode === 'unset' && !cloudLoggedIn && (
+          <Suspense fallback={null}>
+            <ModeOnboardingModal
+              open
+              onSelectLocal={() => {
+                setUsageMode('local');
+              }}
+              onSelectCloud={() => {
+                setUsageMode('cloud');
+                setShowCloudModal(true);
+              }}
+            />
+          </Suspense>
+        )}
+
         {toastMessage && (
           <div
             className="fixed top-6 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-full text-xs font-medium backdrop-blur-xl"
@@ -722,7 +762,9 @@ export default function App() {
                       ? '多米诺计划'
                       : tab === 'cards'
                         ? '灵感画布与思考卡片'
-                        : '设置与备份'
+                        : tab === 'admin'
+                          ? '管理后台'
+                          : '设置与备份'
             }
             onGoHome={tab !== 'bookshelf' ? () => setTab('bookshelf') : undefined}
           >
@@ -757,6 +799,7 @@ export default function App() {
                 {ready && tab === 'settings' && (
                   <SettingsView onDataChanged={refreshTodayWords} />
                 )}
+                {ready && tab === 'admin' && <AdminView />}
               </div>
             </Suspense>
           </AppErrorBoundary>
@@ -768,6 +811,58 @@ export default function App() {
         dailyGoal={goal}
         hidden={isImmersive || tab === 'reader'}
       />
+
+      {ready && usageMode === 'local' && !cloudLoggedIn && !localBannerDismissed && tab !== 'reader' && (
+        <div
+          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-40 max-w-[92vw] px-3.5 py-2 rounded-full text-[11px] flex items-center gap-2.5 shadow-lg backdrop-blur-md"
+          style={{
+            backgroundColor: 'var(--surface)',
+            border: '1px solid var(--line-subtle)',
+            color: 'var(--text-muted)',
+          }}
+        >
+          <span>当前为纯本地单机模式，清除浏览器缓存会丢失数据</span>
+          <button
+            type="button"
+            onClick={() => setShowCloudModal(true)}
+            className="font-semibold underline shrink-0"
+            style={{ color: 'var(--accent)' }}
+          >
+            绑定云端
+          </button>
+          <button
+            type="button"
+            onClick={dismissLocalBanner}
+            className="opacity-60 hover:opacity-100 shrink-0"
+            aria-label="关闭提示"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {showCloudModal && (
+        <Suspense fallback={null}>
+          <CloudLoginModal
+            open={showCloudModal}
+            onClose={() => setShowCloudModal(false)}
+            onGoToSettings={() => setTab('settings')}
+          />
+        </Suspense>
+      )}
+
+      {ready && usageMode === 'unset' && !cloudLoggedIn && (
+        <Suspense fallback={null}>
+          <ModeOnboardingModal
+            open
+            onSelectLocal={() => setUsageMode('local')}
+            onSelectCloud={() => {
+              setUsageMode('cloud');
+              setShowCloudModal(true);
+            }}
+          />
+        </Suspense>
+      )}
 
       {toastMessage && (
         <div

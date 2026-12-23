@@ -31,7 +31,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 
-VERSION = "v1.6.0"
+VERSION = "v1.7.0"
 
 DB_PATH = os.environ.get("DOMINO_DB", "/var/lib/domino/domino.db")
 MAGPIE_BASE = os.environ.get("MAGPIE_BASE_URL", "http://127.0.0.1:3425/v1").rstrip("/")
@@ -231,7 +231,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "HEAD", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Content-Encoding"],    expose_headers=["X-Sha256", "X-Size"],
     max_age=600,
 )
@@ -286,7 +286,8 @@ def require_user(request: Request) -> sqlite3.Row:
     conn = db()
     try:
         row = conn.execute(
-            "SELECT u.id, u.username FROM api_tokens t JOIN users u ON u.id = t.user_id"
+            "SELECT u.id, u.username, u.role, u.is_active, u.max_content_bytes, u.ai_daily_limit"
+            " FROM api_tokens t JOIN users u ON u.id = t.user_id"
             " WHERE t.token_hash = ? AND t.revoked_at IS NULL",
             (_token_hash(token),),
         ).fetchone()
@@ -294,6 +295,8 @@ def require_user(request: Request) -> sqlite3.Row:
         conn.close()
     if row is None:
         raise ApiError(401, "AUTH_INVALID", "登录态无效")
+    if not row["is_active"]:
+        raise ApiError(403, "ACCOUNT_DISABLED", "账号已被停用，请联系管理员")
     return row
 
 
@@ -304,6 +307,51 @@ async def require_user_async(request: Request) -> sqlite3.Row:
     卡住 —— 所有 SSE 流和 /health 一起停顿。
     """
     return await run_in_threadpool(require_user, request)
+
+
+def require_admin(request: Request) -> sqlite3.Row:
+    user = require_user(request)
+    if user["role"] != "admin":
+        raise ApiError(403, "FORBIDDEN", "需要管理员权限")
+    return user
+
+
+async def require_admin_async(request: Request) -> sqlite3.Row:
+    return await run_in_threadpool(require_admin, request)
+
+
+def _default_system_settings() -> dict:
+    return {
+        "register_enabled": REGISTER_ENABLED,
+        "max_users": MAX_USERS,
+        "default_max_content_bytes": MAX_USER_CONTENT_BYTES,
+        "default_ai_daily_limit": AI_DAILY_LIMIT,
+        "default_ai_model": MAGPIE_MODEL,
+        "allow_byok": False,
+    }
+
+
+def _get_system_settings(conn: sqlite3.Connection | None = None) -> dict:
+    own = conn is None
+    c = conn or db()
+    try:
+        cfg = _default_system_settings()
+        rows = c.execute("SELECT key, value_json FROM system_settings").fetchall()
+        for r in rows:
+            k = r["key"]
+            if k in cfg:
+                try:
+                    cfg[k] = json.loads(r["value_json"])
+                except Exception:
+                    pass
+        return cfg
+    finally:
+        if own:
+            c.close()
+
+
+def _today_key() -> str:
+    return time.strftime("%Y-%m-%d", time.localtime())
 
 
 async def _read_limited(request: Request, limit: int) -> bytes:
@@ -424,9 +472,10 @@ def _issue_token(conn: sqlite3.Connection, user_id: str, device: str) -> str:
 
 @app.post("/api/v1/auth/register")
 async def register(request: Request):
-    """公开注册入口。个人独享模式下默认关闭（REGISTER_ENABLED=0）。"""
-    if not REGISTER_ENABLED:
-        raise ApiError(403, "REGISTER_DISABLED", "当前为私人阅读空间，已关闭公开注册")
+    """公开注册入口。受系统设置 register_enabled 与 max_users 控制。"""
+    cfg = await run_in_threadpool(_get_system_settings)
+    if not cfg["register_enabled"]:
+        raise ApiError(403, "REGISTER_DISABLED", "当前已关闭公开注册，请联系管理员开通账号")
     auth_rate_limit(request, "register", AUTH_REGISTER_MAX_PER_WINDOW)
     body = await _json_body(request, 8 * 1024)
     username = str(body.get("username") or "").strip().lower()
@@ -449,16 +498,21 @@ def _register_db(username: str, pw_hash: str, device: str) -> dict:
     conn = db()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        cfg = _get_system_settings(conn)
+        if not cfg["register_enabled"]:
+            conn.execute("ROLLBACK")
+            raise ApiError(403, "REGISTER_DISABLED", "当前已关闭公开注册，请联系管理员开通账号")
+        max_users = int(cfg["max_users"])
         # BEGIN IMMEDIATE 已拿到写锁，这里的 COUNT 和 INSERT 之间不会被别人插队，
         # 所以「检查上限 → 插入」不会竞态超发。
         total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-        if total >= MAX_USERS:
+        if max_users > 0 and total >= max_users:
             conn.execute("ROLLBACK")
-            raise ApiError(403, "REGISTER_FULL", "注册名额已满", {"max_users": MAX_USERS})
+            raise ApiError(403, "REGISTER_FULL", "注册名额已满", {"max_users": max_users})
         user_id = secrets.token_hex(8)
         conn.execute(
-            "INSERT INTO users (id, username, invite_code, password_hash, created_at)"
-            " VALUES (?, ?, '', ?, ?)",
+            "INSERT INTO users (id, username, invite_code, password_hash, role, is_active, created_at)"
+            " VALUES (?, ?, '', ?, 'user', 1, ?)",
             (user_id, username, pw_hash, int(time.time())),
         )
         token = _issue_token(conn, user_id, device)
@@ -478,7 +532,7 @@ def _register_db(username: str, pw_hash: str, device: str) -> dict:
         raise
     finally:
         conn.close()
-    return {"token": token, "user_id": user_id, "username": username}
+    return {"token": token, "user_id": user_id, "username": username, "role": "user"}
 
 
 @app.get("/api/v1/auth/config")
@@ -486,10 +540,13 @@ def auth_config():
     """登录页用：告诉前端能不能注册、还剩多少名额。不暴露总数等无关信息。"""
     conn = db()
     try:
+        cfg = _get_system_settings(conn)
         total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     finally:
         conn.close()
-    return {"register_enabled": REGISTER_ENABLED and total < MAX_USERS, "max_users": MAX_USERS,
+    max_users = int(cfg["max_users"])
+    can_register = bool(cfg["register_enabled"]) and (max_users <= 0 or total < max_users)
+    return {"register_enabled": can_register, "max_users": max_users,
             "username_min": USERNAME_MIN, "username_max": USERNAME_MAX,
             "password_min": PASSWORD_MIN, "password_max": PASSWORD_MAX}
 
@@ -520,7 +577,7 @@ def _login_db(username: str, credential: str, device: str) -> dict:
     conn = db()
     try:
         user = conn.execute(
-            "SELECT id, username, invite_code, password_hash FROM users WHERE username = ?",
+            "SELECT id, username, invite_code, password_hash, role, is_active FROM users WHERE username = ?",
             (username,),
         ).fetchone()
 
@@ -542,6 +599,8 @@ def _login_db(username: str, credential: str, device: str) -> dict:
 
         if not matched:
             raise ApiError(401, "INVALID_CREDENTIALS", "用户名或密码不正确")
+        if not user["is_active"]:
+            raise ApiError(403, "ACCOUNT_DISABLED", "账号已被停用，请联系管理员")
 
         conn.execute("BEGIN IMMEDIATE")
         if upgrade_hash:
@@ -566,7 +625,7 @@ def _login_db(username: str, credential: str, device: str) -> dict:
     finally:
         conn.close()
 
-    return {"token": token, "user_id": user["id"], "username": user["username"]}
+    return {"token": token, "user_id": user["id"], "username": user["username"], "role": user["role"]}
 
 
 # ---------------------------------------------------------------- 云存档
@@ -773,15 +832,26 @@ def _content_put(user_id: str, book_id: str, digest: str, text: str, size: int) 
             "SELECT COALESCE(SUM(size_bytes), 0) FROM book_contents WHERE user_id = ?",
             (user_id,),
         ).fetchone()[0]
-        # 覆盖同一本书只算增量；MAX_USER_CONTENT_BYTES <= 0 时不限制
-        if MAX_USER_CONTENT_BYTES > 0 and used - old_size + size > MAX_USER_CONTENT_BYTES:
+        cfg = _get_system_settings(conn)
+        u_row = conn.execute(
+            "SELECT role, max_content_bytes FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+        if u_row and u_row["role"] == "admin":
+            limit_bytes = 0
+        elif u_row and u_row["max_content_bytes"] is not None:
+            limit_bytes = int(u_row["max_content_bytes"])
+        else:
+            limit_bytes = int(cfg["default_max_content_bytes"])
+        # 覆盖同一本书只算增量；limit_bytes <= 0 时不限制
+        if limit_bytes > 0 and used - old_size + size > limit_bytes:
             conn.execute("ROLLBACK")
             raise ApiError(
                 413,
                 "USER_QUOTA_EXCEEDED",
                 "你的云端正文空间已满，请删除不用的书或改用本地备份",
                 {
-                    "limit_bytes": MAX_USER_CONTENT_BYTES,
+                    "limit_bytes": limit_bytes,
                     "used_bytes": used - old_size,
                 },
             )
@@ -895,40 +965,88 @@ _ai_lock = threading.Lock()
 _ai_usage: dict[str, dict] = {}
 
 
-def _ai_check_quota(user_id: str) -> None:
-    if AI_DAILY_LIMIT <= 0 and AI_BURST_PER_MIN <= 0:
-        return
-    now = time.time()
-    day = int(now // 86400)
-    minute = int(now // 60)
-    with _ai_lock:
-        if len(_ai_usage) > 512:
-            for uid in [u for u, v in _ai_usage.items() if v["day"] != day]:
-                _ai_usage.pop(uid, None)
-        st = _ai_usage.get(user_id)
-        if st is None or st["day"] != day:
-            st = {"day": day, "count": 0, "minute": 0, "min_count": 0}
-            _ai_usage[user_id] = st
-        if st["minute"] != minute:
-            st["minute"] = minute
-            st["min_count"] = 0
-        if AI_DAILY_LIMIT > 0 and st["count"] >= AI_DAILY_LIMIT:
+def _ai_check_quota(user: sqlite3.Row) -> None:
+    user_id = user["id"]
+    is_admin = user["role"] == "admin"
+
+    if not is_admin and AI_BURST_PER_MIN > 0:
+        now = time.time()
+        day = int(now // 86400)
+        minute = int(now // 60)
+        with _ai_lock:
+            if len(_ai_usage) > 512:
+                for uid in [u for u, v in _ai_usage.items() if v["day"] != day]:
+                    _ai_usage.pop(uid, None)
+            st = _ai_usage.get(user_id)
+            if st is None or st["day"] != day:
+                st = {"day": day, "minute": 0, "min_count": 0}
+                _ai_usage[user_id] = st
+            if st["minute"] != minute:
+                st["minute"] = minute
+                st["min_count"] = 0
+            if st["min_count"] >= AI_BURST_PER_MIN:
+                raise ApiError(429, "AI_RATE_LIMIT", "请求过于频繁，请稍后再试")
+            st["min_count"] += 1
+
+    conn = db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cfg = _get_system_settings(conn)
+        if is_admin:
+            daily_limit = 0
+        elif user["ai_daily_limit"] is not None:
+            daily_limit = int(user["ai_daily_limit"])
+        else:
+            daily_limit = int(cfg["default_ai_daily_limit"])
+
+        dk = _today_key()
+        row = conn.execute(
+            "SELECT count FROM ai_usage_daily WHERE user_id = ? AND date_key = ?",
+            (user_id, dk),
+        ).fetchone()
+        used = int(row["count"]) if row else 0
+        if daily_limit > 0 and used >= daily_limit:
+            conn.execute("ROLLBACK")
             raise ApiError(429, "AI_DAILY_LIMIT", "云端 AI 今日额度已用完")
-        if AI_BURST_PER_MIN > 0 and st["min_count"] >= AI_BURST_PER_MIN:
-            raise ApiError(429, "AI_RATE_LIMIT", "请求过于频繁，请稍后再试")
-        st["count"] += 1
-        st["min_count"] += 1
+        conn.execute(
+            "INSERT INTO ai_usage_daily (user_id, date_key, count, updated_at)"
+            " VALUES (?, ?, 1, ?)"
+            " ON CONFLICT(user_id, date_key) DO UPDATE SET count = count + 1, updated_at = excluded.updated_at",
+            (user_id, dk, int(time.time())),
+        )
+        conn.execute("COMMIT")
+    except ApiError:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
 
 
 def _ai_refund(user_id: str) -> None:
-    """上游故障 / 模型没有产出正文时退还额度：失败的请求不该算用户头上，
-    否则一次上游抖动就会吃掉 40 次里的几次。"""
+    """上游故障 / 模型没有产出正文时退还额度：失败的请求不该算用户头上。"""
     with _ai_lock:
         st = _ai_usage.get(user_id)
-        if not st:
-            return
-        st["count"] = max(0, st["count"] - 1)
-        st["min_count"] = max(0, st["min_count"] - 1)
+        if st:
+            st["min_count"] = max(0, st["min_count"] - 1)
+    conn = db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE ai_usage_daily SET count = MAX(0, count - 1), updated_at = ?"
+            " WHERE user_id = ? AND date_key = ?",
+            (int(time.time()), user_id, _today_key()),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+    finally:
+        conn.close()
 
 
 def _clean_messages(body: dict) -> list[dict]:
@@ -988,9 +1106,11 @@ async def ai_models(request: Request):
                 models.append({"id": mid, "name": label})
     except Exception:
         pass
-    if not models and MAGPIE_MODEL:
-        models.append({"id": MAGPIE_MODEL, "name": MAGPIE_MODEL})
-    return {"default_model": MAGPIE_MODEL, "models": models}
+    cfg = await run_in_threadpool(_get_system_settings)
+    default_model = str(cfg.get("default_ai_model") or MAGPIE_MODEL)
+    if not models and default_model:
+        models.append({"id": default_model, "name": default_model})
+    return {"default_model": default_model, "models": models}
 
 
 @app.post("/api/v1/ai/chat")
@@ -1002,7 +1122,11 @@ async def ai_chat(request: Request):
     req_model = str(body.get("model") or "").strip()
     if req_model and not _MODEL_ID_RE.match(req_model):
         raise ApiError(400, "BAD_REQUEST", "model 参数非法")
-    target_model = req_model or MAGPIE_MODEL
+    cfg = await run_in_threadpool(_get_system_settings)
+    default_model = str(cfg.get("default_ai_model") or MAGPIE_MODEL)
+    target_model = req_model or default_model
+    if user["role"] != "admin":
+        target_model = default_model
 
     max_tokens = body.get("max_tokens")
     if isinstance(max_tokens, bool):
@@ -1017,7 +1141,7 @@ async def ai_chat(request: Request):
         # 必须在扣额度之前：否则未配置时每调一次就白扣一次次数
         raise ApiError(503, "AI_NOT_CONFIGURED", "云端 AI 服务未配置")
 
-    _ai_check_quota(user["id"])
+    await run_in_threadpool(_ai_check_quota, user)
 
     payload = {"model": target_model, "messages": messages,
                "max_tokens": max_tokens, "stream": stream}
@@ -1176,3 +1300,318 @@ async def ai_chat(request: Request):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+# ---------------------------------------------------------------- 用户能力与后台管理
+
+
+@app.get("/api/v1/user/capabilities")
+def user_capabilities(request: Request):
+    user = require_user(request)
+    conn = db()
+    try:
+        cfg = _get_system_settings(conn)
+        used_bytes = conn.execute(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM book_contents WHERE user_id = ?",
+            (user["id"],),
+        ).fetchone()[0]
+        dk = _today_key()
+        ai_row = conn.execute(
+            "SELECT count FROM ai_usage_daily WHERE user_id = ? AND date_key = ?",
+            (user["id"], dk),
+        ).fetchone()
+        daily_used = int(ai_row["count"]) if ai_row else 0
+    finally:
+        conn.close()
+
+    is_admin = user["role"] == "admin"
+    if is_admin:
+        max_bytes = 0
+        daily_limit = 0
+    else:
+        max_bytes = (
+            int(user["max_content_bytes"])
+            if user["max_content_bytes"] is not None
+            else int(cfg["default_max_content_bytes"])
+        )
+        daily_limit = (
+            int(user["ai_daily_limit"])
+            if user["ai_daily_limit"] is not None
+            else int(cfg["default_ai_daily_limit"])
+        )
+
+    default_model = str(cfg.get("default_ai_model") or MAGPIE_MODEL)
+    return {
+        "user_id": user["id"],
+        "username": user["username"],
+        "role": user["role"],
+        "is_active": bool(user["is_active"]),
+        "quota": {
+            "used_bytes": int(used_bytes),
+            "max_bytes": max_bytes,
+        },
+        "ai": {
+            "daily_limit": daily_limit,
+            "daily_used": daily_used,
+            "default_model": default_model,
+            "allowed_models": [default_model] if default_model else [],
+        },
+        "features": {
+            "is_admin": is_admin,
+            "allow_byok": is_admin or bool(cfg.get("allow_byok")),
+            "allow_eval_lab": is_admin,
+        },
+    }
+
+
+@app.get("/api/v1/admin/stats")
+def admin_stats(request: Request):
+    require_admin(request)
+    conn = db()
+    try:
+        total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        active_users = conn.execute("SELECT COUNT(*) FROM users WHERE is_active = 1").fetchone()[0]
+        total_bytes = conn.execute(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM book_contents"
+        ).fetchone()[0]
+        total_snapshots = conn.execute("SELECT COUNT(*) FROM cloud_snapshots").fetchone()[0]
+        dk = _today_key()
+        ai_today = conn.execute(
+            "SELECT COALESCE(SUM(count), 0) FROM ai_usage_daily WHERE date_key = ?",
+            (dk,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    return {
+        "total_users": int(total_users),
+        "active_users": int(active_users),
+        "total_storage_bytes": int(total_bytes),
+        "total_snapshots": int(total_snapshots),
+        "ai_calls_today": int(ai_today),
+    }
+
+
+@app.get("/api/v1/admin/users")
+def admin_list_users(request: Request, q: str = "", limit: int = 50, offset: int = 0):
+    require_admin(request)
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
+    dk = _today_key()
+    like = f"%{q.strip().lower()}%" if q.strip() else "%"
+    conn = db()
+    try:
+        total = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE username LIKE ?",
+            (like,),
+        ).fetchone()[0]
+        rows = conn.execute(
+            "SELECT u.id, u.username, u.role, u.is_active, u.max_content_bytes,"
+            "       u.ai_daily_limit, u.created_at,"
+            "       COALESCE((SELECT SUM(size_bytes) FROM book_contents bc WHERE bc.user_id = u.id), 0) AS used_bytes,"
+            "       COALESCE((SELECT count FROM ai_usage_daily ad WHERE ad.user_id = u.id AND ad.date_key = ?), 0) AS ai_today"
+            " FROM users u"
+            " WHERE u.username LIKE ?"
+            " ORDER BY u.created_at DESC"
+            " LIMIT ? OFFSET ?",
+            (dk, like, limit, offset),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    return {
+        "total": int(total),
+        "users": [
+            {
+                "id": r["id"],
+                "username": r["username"],
+                "role": r["role"],
+                "is_active": bool(r["is_active"]),
+                "max_content_bytes": r["max_content_bytes"],
+                "ai_daily_limit": r["ai_daily_limit"],
+                "used_bytes": int(r["used_bytes"]),
+                "ai_today": int(r["ai_today"]),
+                "created_at": int(r["created_at"]),
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.patch("/api/v1/admin/users/{user_id}")
+async def admin_update_user(user_id: str, request: Request):
+    admin = await require_admin_async(request)
+    body = await _json_body(request, 8 * 1024)
+
+    def _update():
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            target = conn.execute(
+                "SELECT id, role, is_active, max_content_bytes, ai_daily_limit FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if target is None:
+                conn.execute("ROLLBACK")
+                raise ApiError(404, "USER_NOT_FOUND", "用户不存在")
+
+            new_role = target["role"]
+            if "role" in body:
+                if body["role"] not in ("admin", "user"):
+                    conn.execute("ROLLBACK")
+                    raise ApiError(400, "BAD_REQUEST", "role 只能是 admin 或 user")
+                if user_id == admin["id"] and body["role"] != "admin":
+                    conn.execute("ROLLBACK")
+                    raise ApiError(400, "CANNOT_SELF_DEMOTE", "不能取消自己的管理员权限")
+                new_role = body["role"]
+
+            new_active = int(target["is_active"])
+            if "is_active" in body:
+                if not isinstance(body["is_active"], bool):
+                    conn.execute("ROLLBACK")
+                    raise ApiError(400, "BAD_REQUEST", "is_active 必须是布尔值")
+                if user_id == admin["id"] and not body["is_active"]:
+                    conn.execute("ROLLBACK")
+                    raise ApiError(400, "CANNOT_SELF_DISABLE", "不能停用自己的当前账号")
+                new_active = 1 if body["is_active"] else 0
+
+            new_max_bytes = target["max_content_bytes"]
+            if "max_content_bytes" in body:
+                v = body["max_content_bytes"]
+                if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 0):
+                    conn.execute("ROLLBACK")
+                    raise ApiError(400, "BAD_REQUEST", "max_content_bytes 必须是非负整数或 null")
+                new_max_bytes = v
+
+            new_ai_limit = target["ai_daily_limit"]
+            if "ai_daily_limit" in body:
+                v = body["ai_daily_limit"]
+                if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 0):
+                    conn.execute("ROLLBACK")
+                    raise ApiError(400, "BAD_REQUEST", "ai_daily_limit 必须是非负整数或 null")
+                new_ai_limit = v
+
+            conn.execute(
+                "UPDATE users SET role = ?, is_active = ?, max_content_bytes = ?, ai_daily_limit = ?"
+                " WHERE id = ?",
+                (new_role, new_active, new_max_bytes, new_ai_limit, user_id),
+            )
+            if new_active == 0:
+                conn.execute(
+                    "UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                    (int(time.time()), user_id),
+                )
+            conn.execute("COMMIT")
+            return {
+                "id": user_id,
+                "role": new_role,
+                "is_active": bool(new_active),
+                "max_content_bytes": new_max_bytes,
+                "ai_daily_limit": new_ai_limit,
+            }
+        except ApiError:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    return await run_in_threadpool(_update)
+
+
+@app.post("/api/v1/admin/users/{user_id}/reset-password")
+async def admin_reset_password(user_id: str, request: Request):
+    await require_admin_async(request)
+    body = await _json_body(request, 8 * 1024)
+    password = str(body.get("password") or "")
+    if not (PASSWORD_MIN <= len(password) <= PASSWORD_MAX):
+        raise ApiError(400, "BAD_PASSWORD", f"密码长度需 {PASSWORD_MIN}-{PASSWORD_MAX} 位")
+    pw_hash = await run_in_threadpool(hash_password, password)
+
+    def _reset():
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (pw_hash, user_id),
+            )
+            if cur.rowcount == 0:
+                conn.execute("ROLLBACK")
+                raise ApiError(404, "USER_NOT_FOUND", "用户不存在")
+            conn.execute(
+                "UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+                (int(time.time()), user_id),
+            )
+            conn.execute("COMMIT")
+        except ApiError:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+        return {"ok": True}
+
+    return await run_in_threadpool(_reset)
+
+
+@app.get("/api/v1/admin/settings")
+def admin_get_settings(request: Request):
+    require_admin(request)
+    return _get_system_settings()
+
+
+@app.put("/api/v1/admin/settings")
+async def admin_put_settings(request: Request):
+    await require_admin_async(request)
+    body = await _json_body(request, 16 * 1024)
+    allowed_keys = {
+        "register_enabled": bool,
+        "max_users": int,
+        "default_max_content_bytes": int,
+        "default_ai_daily_limit": int,
+        "default_ai_model": str,
+        "allow_byok": bool,
+    }
+    updates: dict[str, object] = {}
+    for k, expected_type in allowed_keys.items():
+        if k not in body:
+            continue
+        val = body[k]
+        if expected_type is bool:
+            if not isinstance(val, bool):
+                raise ApiError(400, "BAD_REQUEST", f"{k} 必须是布尔值")
+        elif expected_type is int:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ApiError(400, "BAD_REQUEST", f"{k} 必须是非负整数")
+        elif expected_type is str:
+            if not isinstance(val, str) or (val.strip() and not _MODEL_ID_RE.match(val.strip())):
+                raise ApiError(400, "BAD_REQUEST", f"{k} 格式非法")
+            val = val.strip()
+        updates[k] = val
+
+    def _save():
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
+            for k, v in updates.items():
+                conn.execute(
+                    "INSERT INTO system_settings (key, value_json, updated_at)"
+                    " VALUES (?, ?, ?)"
+                    " ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                    (k, json.dumps(v, ensure_ascii=False), now),
+                )
+            conn.execute("COMMIT")
+            return _get_system_settings(conn)
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    return await run_in_threadpool(_save)
