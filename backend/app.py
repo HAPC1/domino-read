@@ -31,7 +31,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 
-VERSION = "v1.8.0"
+VERSION = "v1.8.1"
 
 DB_PATH = os.environ.get("DOMINO_DB", "/var/lib/domino/domino.db")
 MAGPIE_BASE = os.environ.get("MAGPIE_BASE_URL", "http://127.0.0.1:3425/v1").rstrip("/")
@@ -676,6 +676,111 @@ def _login_db(username: str, credential: str, device: str) -> dict:
 
 # ---------------------------------------------------------------- 云存档
 
+# ---------------------------------------------------------------- 云端变更实时推送（v1.8.1 SSE）
+
+_cloud_event_subs: dict[str, set[asyncio.Queue]] = {}
+_CLOUD_EVENT_MAX_SUBS_PER_USER = 32
+_CLOUD_EVENT_HEARTBEAT_SEC = 15
+
+
+def _cloud_event_subscribe(user_id: str) -> asyncio.Queue | None:
+    subs = _cloud_event_subs.setdefault(user_id, set())
+    if len(subs) >= _CLOUD_EVENT_MAX_SUBS_PER_USER:
+        return None
+    q: asyncio.Queue = asyncio.Queue(maxsize=16)
+    subs.add(q)
+    return q
+
+
+def _cloud_event_unsubscribe(user_id: str, q: asyncio.Queue) -> None:
+    subs = _cloud_event_subs.get(user_id)
+    if subs is not None:
+        subs.discard(q)
+        if not subs:
+            _cloud_event_subs.pop(user_id, None)
+
+
+def _notify_cloud_change(
+    user_id: str,
+    cloud_rev: int,
+    device_name: str | None = None,
+    updated_at: int | None = None,
+) -> None:
+    """在事件循环线程里调用：把 cloud_rev 变化推给该用户所有在线订阅者（非阻塞）。"""
+    subs = _cloud_event_subs.get(user_id)
+    if not subs:
+        return
+    payload = {
+        "type": "cloud_rev",
+        "cloud_rev": cloud_rev,
+        "device_name": device_name,
+        "updated_at": updated_at,
+    }
+    for q in list(subs):
+        try:
+            if q.full():
+                try:
+                    q.get_nowait()
+                except Exception:
+                    pass
+            q.put_nowait(payload)
+        except Exception:
+            pass
+
+
+def _current_cloud_rev(user_id: str) -> dict:
+    conn = db()
+    try:
+        row = conn.execute(
+            "SELECT cloud_rev, device_name, updated_at FROM cloud_snapshots WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return {"cloud_rev": 0, "device_name": None, "updated_at": None}
+    return {
+        "cloud_rev": int(row["cloud_rev"]),
+        "device_name": row["device_name"],
+        "updated_at": row["updated_at"],
+    }
+
+
+@app.get("/api/v1/cloud/events")
+async def cloud_events(request: Request):
+    """SSE：订阅本账号云端存档版本变化。上传成功后由 cloud_snapshot_upload 推送。"""
+    user = await require_user_async(request)
+    user_id = user["id"]
+    q = _cloud_event_subscribe(user_id)
+    if q is None:
+        raise ApiError(429, "TOO_MANY_EVENT_STREAMS", "该账号的实时同步连接数已达上限")
+
+    async def event_stream():
+        try:
+            # 连接建立先补发当前 rev，客户端据此补收断线期间错过的变更
+            cur = await run_in_threadpool(_current_cloud_rev, user_id)
+            yield _sse({"type": "hello", **cur})
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=_CLOUD_EVENT_HEARTBEAT_SEC)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+                    continue
+                yield _sse(ev)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            _cloud_event_unsubscribe(user_id, q)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.get("/api/v1/cloud/status")
 def cloud_status(request: Request):
     user = require_user(request)
@@ -857,9 +962,14 @@ async def cloud_snapshot_upload(request: Request):
 
         device = str(body.get("device_name") or "unknown").strip()[:64] or "unknown"
 
-        return await run_in_threadpool(
+        result = await run_in_threadpool(
             _upload_snapshot, user["id"], expected, force, device, summary, payload
         )
+        # v1.8.1：上传成功后实时通知该账号的其他在线设备（在事件循环线程里调用）
+        _notify_cloud_change(
+            user["id"], int(result["cloud_rev"]), device, result.get("updated_at")
+        )
+        return result
 
 
 # ---------------------------------------------------------------- 正文分表

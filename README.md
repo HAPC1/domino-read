@@ -1,10 +1,16 @@
-# DominoRead (`domino-read`) · v1.8.0
+# DominoRead (`domino-read`) · v1.8.1
 
 Local-first PWA e-book reader (EPUB / PDF / TXT) with a personal cloud AI partner & BYOK support, immutable daily thought cards, domino reading plans, an infinite inspiration canvas, and personal cloud snapshot sync.
 
 - **Repository**: https://github.com/HAPC1/domino-read
 - **Product & Technical Spec**: [`SPEC.md`](./SPEC.md)
 - **Agent & Contributor Guidelines**: [`AGENTS.md`](./AGENTS.md)
+
+## v1.8.1 — Real-time Sync (SSE Push)
+
+- `GET /api/v1/cloud/events` SSE stream: sends current `cloud_rev` on connect (catch-up after reconnect) and pushes `cloud_rev` to all online devices of the account after snapshot upload.
+- Frontend subscribes via fetch streaming with exponential backoff reconnect; received changes reuse the existing conflict-safe foreground sync; local upload debounce cut from 4s to 1.5s.
+- Note: long-lived SSE connections consume uvicorn `--limit-concurrency` slots — raise it when several devices stay connected.
 
 ## v1.8.0 — Experience Polish & Operations Loop
 

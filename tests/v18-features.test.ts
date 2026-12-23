@@ -91,3 +91,48 @@ test('DominoCloud SDK v1.8: audit logs, delete user, self-delete account', async
     globalThis.fetch = origFetch;
   }
 });
+
+test('DominoCloud SDK v1.8.1: SSE cloud events stream parses hello/cloud_rev frames', async () => {
+  const origFetch = globalThis.fetch;
+  const calls: Array<{ url: string }> = [];
+  const encoder = new TextEncoder();
+  const frames = [
+    'data: {"type":"hello","cloud_rev":3,"device_name":"A","updated_at":100}\n\n',
+    ': ping\n\n',
+    'data: {"type":"cloud_rev","cloud_rev":4,"device_name":"B","updated_at":200}\n\n',
+  ];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url });
+    if (url.endsWith('/auth/login')) {
+      return new Response(JSON.stringify({ token: 'tok', user_id: 'u', username: 'x' }), { status: 200 });
+    }
+    if (url.endsWith('/cloud/events')) {
+      const stream = new ReadableStream({
+        start(controller) {
+          for (const f of frames) controller.enqueue(encoder.encode(f));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+  try {
+    const sdk = new DominoCloud('/api/v1');
+    await sdk.login('bob', 'password123');
+    const events: Array<{ type: string; cloud_rev?: number }> = [];
+    await sdk.subscribeCloudEvents({
+      signal: new AbortController().signal,
+      onEvent: (ev) => events.push(ev),
+    });
+    assert.equal(events.length, 2);
+    assert.equal(events[0].type, 'hello');
+    assert.equal(events[0].cloud_rev, 3);
+    assert.equal(events[1].type, 'cloud_rev');
+    assert.equal(events[1].cloud_rev, 4);
+    assert.ok(calls.some((c) => c.url.endsWith('/cloud/events')));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

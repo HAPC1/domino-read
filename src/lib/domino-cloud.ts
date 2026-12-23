@@ -631,6 +631,71 @@ export class DominoCloud {
   }
 
   /**
+   * v1.8.1：订阅云端存档版本变化（SSE）。
+   * 用 fetch 而非 EventSource —— 需要携带 Authorization 头。
+   * 调用方负责在断开/异常后重连；signal 用于停止。
+   */
+  async subscribeCloudEvents(opts: {
+    signal: AbortSignal;
+    onEvent: (ev: {
+      type: string;
+      cloud_rev?: number;
+      device_name?: string | null;
+      updated_at?: number | null;
+    }) => void;
+  }): Promise<void> {
+    const res = await fetch(this.base + "/cloud/events", {
+      method: "GET",
+      headers: this.auth({ Accept: "text/event-stream" }),
+      signal: opts.signal,
+    });
+    if (!res.ok || !res.body) {
+      if (res.status === 401) this.clearToken();
+      const e = await readError(res);
+      throw new CloudError(res.status, e.code, e.message);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const processLine = (line: string) => {
+      const l = line.trim();
+      if (!l || l.startsWith(":")) return; // 心跳 / 空行
+      if (!l.startsWith("data:")) return;
+      const data = l.slice(5).trim();
+      if (!data) return;
+      try {
+        const ev = JSON.parse(data);
+        if (ev && typeof ev === "object") opts.onEvent(ev);
+      } catch {
+        // 半截帧/非 JSON 行直接跳过，不打断长连接
+      }
+    };
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx: number;
+        while ((idx = buffer.indexOf("\n")) >= 0) {
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 1);
+          processLine(line);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const line of buffer.split("\n")) processLine(line);
+      }
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /**
    * 没配 BYOK 时走这里。SSE 格式与 OpenAI 兼容（只有 delta.content），
    * 现有解析器可以复用；注意会收到 `: ping` 心跳行，忽略即可。
    */

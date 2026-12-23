@@ -1,4 +1,4 @@
-# DominoRead 云存档 API v1.8.0
+# DominoRead 云存档 API v1.8.1
 
 入口：`https://read.hapc.store/api/v1`（Caddy 反代 `127.0.0.1:18300`，cloudflared 回源到 `:80`）
 
@@ -8,6 +8,13 @@
 - 内存硬限：`MemoryMax=256M`（`MemoryHigh=200M`）；大请求体串行化 + `--limit-concurrency 8`
 - 所有 API 响应带 `Cache-Control: no-store`（浏览器/Cloudflare/SW 都不该缓存；但 **Cache API 不认这个头**，前端 SW 仍必须显式放行 `/api/`）
 - 备份：`domino-backup.timer` 每天 03:30，`/var/backups/domino/`，保留 7 份
+
+## v1.8.1 变更（实时同步 SSE）
+
+- 新增 `GET /api/v1/cloud/events`（SSE，`text/event-stream`，15s 心跳 `: ping`）：连接建立先发 `{"type":"hello","cloud_rev":N,...}` 补收断线期间错过的变更；`POST /cloud/snapshot` 上传成功后向该账号所有在线订阅推送 `{"type":"cloud_rev","cloud_rev":N,...}`。
+- 订阅表为进程内 `dict[user_id] → set[asyncio.Queue]`：每账号上限 32 条连接，队列满丢最旧（永远拿到最新 rev），断连自动清理。
+- 前端 `DominoCloud.subscribeCloudEvents`（fetch 流式读取，带 Authorization 头）+ App 里指数退避重连；收到 rev 变化复用现有 `runForegroundCloudSync(true)`（冲突保护不变），本机改动上传防抖 4s → 1.5s。
+- **部署注意**：SSE 长连接占用 uvicorn `--limit-concurrency` 名额（原 8），多设备常连需上调（测试实例已改 32）。
 
 ## v1.8.0 变更（体验深化与运营闭环）
 
@@ -136,7 +143,7 @@ Token 存的是 sha256 哈希；同一用户名下只保留最近 20 个有效�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v1.8.0"}` |
+| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v1.8.1"}` |
 | GET | `/auth/config` | 免鉴权，注册开关与用户名/密码长度约束 |
 | POST | `/auth/register` | 开放注册，直接返回 token（受 `MAX_USERS` 与 IP 限速约束） |
 | POST | `/auth/login` | 换 token（`password` 或 `invite_code`） |

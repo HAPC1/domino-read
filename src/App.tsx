@@ -245,7 +245,7 @@ export default function App() {
         debounceTimer = window.setTimeout(() => {
           debounceTimer = null;
           void runForegroundCloudSync(true);
-        }, 4000);
+        }, 1500);
       }
       broadcastTabEvent('data_changed');
     });
@@ -300,6 +300,60 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('online', onOnline);
       unsubscribeTabs();
+    };
+  }, [ready, cloudLoggedIn, runForegroundCloudSync]);
+
+  // v1.8.1：SSE 实时同步 —— 其他设备上传新快照后 1~2 秒内自动拉取/合并
+  useEffect(() => {
+    if (!ready || !cloudLoggedIn || !cloud.loggedIn) return;
+    const controller = new AbortController();
+    let stopped = false;
+
+    const onCloudEvent = (ev: { type?: string; cloud_rev?: number }) => {
+      if (ev.type !== 'hello' && ev.type !== 'cloud_rev') return;
+      if (typeof ev.cloud_rev !== 'number') return;
+      if (ev.cloud_rev === cloud.syncedRev) return;
+      void runForegroundCloudSync(true);
+    };
+
+    const run = async () => {
+      let attempt = 0;
+      while (!stopped && !controller.signal.aborted) {
+        const attemptController = new AbortController();
+        const onAbort = () => attemptController.abort();
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+        try {
+          await cloud.subscribeCloudEvents({
+            signal: attemptController.signal,
+            onEvent: (ev) => {
+              attempt = 0; // 收到事件说明连接正常，重置重连退避
+              onCloudEvent(ev);
+            },
+          });
+        } catch (err) {
+          if (stopped || controller.signal.aborted) break;
+          if (err instanceof CloudError && err.status === 401) {
+            cloud.logout();
+            useAppStore.getState().resetCloudState();
+            break;
+          }
+          // 网络断开/超时：走下方退避重连
+        } finally {
+          controller.signal.removeEventListener('abort', onAbort);
+        }
+        if (stopped || controller.signal.aborted) break;
+        attempt += 1;
+        const delay =
+          Math.min(30000, 1000 * Math.pow(2, Math.min(attempt, 5))) +
+          Math.floor(Math.random() * 400);
+        await new Promise((r) => window.setTimeout(r, delay));
+      }
+    };
+    void run();
+
+    return () => {
+      stopped = true;
+      controller.abort();
     };
   }, [ready, cloudLoggedIn, runForegroundCloudSync]);
 
