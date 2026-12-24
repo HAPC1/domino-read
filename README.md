@@ -6,6 +6,10 @@ Local-first PWA e-book reader (EPUB / PDF / TXT) with a personal cloud AI partne
 - **Product & Technical Spec**: [`SPEC.md`](./SPEC.md)
 - **Agent & Contributor Guidelines**: [`AGENTS.md`](./AGENTS.md)
 
+## Admin Platform (`admin-platform/`)
+
+Standalone admin web console (static single-file app, zero dependencies) served at **https://admin-read-test.hapc.store** — isolated from the reader and from production. It calls the test backend's `/api/v1/admin/*` via same-origin Caddy proxy and requires an admin account (`features.is_admin`): dashboard, user management (quota/suspend/reset-password/role/delete), global settings (registration, BYOK, default quotas, `allowed_models` whitelist) and read-only audit logs (last 100). Deploy with `admin-platform/deploy.sh`.
+
 ## v1.8.1 — Real-time Sync (SSE Push)
 
 - `GET /api/v1/cloud/events` SSE stream: sends current `cloud_rev` on connect (catch-up after reconnect) and pushes `cloud_rev` to all online devices of the account after snapshot upload.
