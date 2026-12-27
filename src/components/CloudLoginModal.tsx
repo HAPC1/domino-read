@@ -19,6 +19,7 @@ import { autoFirstUploadIfCloudEmpty } from '../services/cloudSync';
 import { withCloudSyncLock, broadcastTabEvent } from '../services/storageGuard';
 import { db } from '../db/schema';
 import { useAppStore } from '../store/useAppStore';
+import { useModalA11y } from '../hooks/useModalA11y';
 import {
   mapAuthError,
   useCountdown,
@@ -57,6 +58,7 @@ export function CloudLoginModal({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useModalA11y<HTMLDivElement>(true, onClose);
   const [busy, setBusy] = useState(false);
   const [countdown, startCountdown] = useCountdown();
 
@@ -146,7 +148,7 @@ export function CloudLoginModal({
                 firstUploadDone = true;
                 const skipped = uploadResult.skippedTooLarge ?? 0;
                 showToast(
-                  `已自动将本机书架上云 · rev ${latest.cloud_rev}${skipped > 0 ? `（${skipped} 本超 50MB 仅同步元数据）` : ''}`,
+                  `已自动将本机书架上云${skipped > 0 ? `（${skipped} 本超 50MB 仅同步元数据）` : ''}`,
                 );
               } else if (uploadResult?.skippedTooLarge) {
                 showToast(`有 ${uploadResult.skippedTooLarge} 本书超过 50MB，将仅同步元数据`);
@@ -165,7 +167,7 @@ export function CloudLoginModal({
           showToast(
             authMode === 'register'
               ? `注册成功并已开启同步 · ${cleanUsername}`
-              : `已解锁云端同步 · rev ${meta.cloud_rev}`,
+              : '已连接云端同步',
           );
         }
       } catch {
@@ -194,6 +196,10 @@ export function CloudLoginModal({
 
   return (
     <div
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="cloud-login-title"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-md"
       style={{
         backgroundColor: 'rgba(15, 23, 42, 0.36)',
@@ -272,7 +278,7 @@ export function CloudLoginModal({
               <div className="flex items-center justify-between gap-2">
                 <span style={{ color: 'var(--text-muted)' }}>版本状态</span>
                 <span className="font-mono">
-                  本机 rev {cloud.syncedRev} · 云端 rev {cloudMeta?.cloud_rev ?? '—'}
+                  已同步到第 {cloud.syncedRev} 版 · 云端最新第 {cloudMeta?.cloud_rev ?? '—'} 版
                 </span>
               </div>
               {cloudMeta?.updated_at && (
@@ -292,7 +298,7 @@ export function CloudLoginModal({
                     color: 'var(--tint-coral-ink)',
                   }}
                 >
-                  检测到云端与本机版本不一致，请前往设置选择「云端覆盖本地」或「上传同步」。
+                  检测到云端与本机内容不一致，请前往设置选择「云端覆盖本地」或「上传同步」。
                 </div>
               )}
             </div>

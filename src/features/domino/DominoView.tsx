@@ -797,6 +797,36 @@ export function DominoView() {
               </div>
             </button>
 
+            {activePlan.makeupWordThreshold > 0 && (
+              <span
+                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-full text-[10px] shrink-0 border"
+                style={{ borderColor: 'var(--border)', backgroundColor: 'var(--surface-2)' }}
+                title={`补签池 ${activePlan.makeupWordPool} / ${activePlan.makeupWordThreshold} 字：每日阅读自动蓄满，可兑换补签`}
+              >
+                <span style={{ color: 'var(--text-muted)' }}>补签池</span>
+                <span
+                  className="relative w-10 h-1.5 rounded-full overflow-hidden"
+                  style={{ backgroundColor: 'var(--border-strong)' }}
+                >
+                  <span
+                    className="absolute inset-y-0 left-0 rounded-full"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          (activePlan.makeupWordPool / activePlan.makeupWordThreshold) * 100,
+                        ),
+                      )}%`,
+                      backgroundColor: 'var(--tint-butter-ink)',
+                    }}
+                  />
+                </span>
+                <span className="font-mono tabular-nums">
+                  {activePlan.makeupWordPool}/{activePlan.makeupWordThreshold}
+                </span>
+              </span>
+            )}
+
             <span
               className="w-[1px] h-5 shrink-0 mx-0.5"
               style={{ backgroundColor: 'var(--border-strong)' }}

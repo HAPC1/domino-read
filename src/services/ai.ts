@@ -179,7 +179,13 @@ function mapCloudAIError(err: unknown, timedOut: boolean, userAborted: boolean):
       return new Error('请求过于频繁，请稍后再试。');
     }
     if (err.code === 'AI_DAILY_LIMIT') {
-      return new Error('今日云端内置 AI 额度已达上限，请明天再试或在设置里填自己的 Key。');
+      const caps = useAppStore.getState().capabilities;
+      const canByok = Boolean(caps?.features?.allow_byok || caps?.features?.is_admin);
+      return new Error(
+        canByok
+          ? '今日云端内置 AI 额度已达上限，请明天再试或在设置里填自己的 Key。'
+          : '今日 AI 次数已用完，明天 00:00 重置；如需更多可联系管理员。',
+      );
     }
     if (err.status === 429) {
       return new Error(err.message || '请求太频繁，请稍后再试。');
@@ -188,7 +194,13 @@ function mapCloudAIError(err: unknown, timedOut: boolean, userAborted: boolean):
       return new Error('云端内置 AI 未返回有效正文，请再试一次。');
     }
     if (err.code === 'AI_NOT_CONFIGURED') {
-      return new Error('云端内置 AI 暂未配置，请在设置里填写自己的 API Key。');
+      const caps = useAppStore.getState().capabilities;
+      const canByok = Boolean(caps?.features?.allow_byok || caps?.features?.is_admin);
+      return new Error(
+        canByok
+          ? '云端内置 AI 暂未配置，请在设置里填写自己的 API Key。'
+          : '云端内置 AI 暂未配置，请联系管理员。',
+      );
     }
     if (err.code === 'AI_UPSTREAM' || err.status >= 500) {
       return new Error('云端内置 AI 服务暂时繁忙，请稍后再试。');
@@ -839,6 +851,7 @@ export async function generateBookSummaryFromPuzzles(
   config: AIConfig,
   bookTitle: string,
   puzzles: Array<{ topicTitle: string; aiSummary: string; insights: string[] }>,
+  onProgress?: (done: number, total: number) => void,
 ): Promise<string> {
   if (puzzles.length === 0) {
     return `《${bookTitle}》暂无拼图记录，在阅读中保存思考拼图后可生成结构化书末总结。`;
@@ -876,6 +889,7 @@ export async function generateBookSummaryFromPuzzles(
       .join('\n\n');
 
   if (puzzles.length <= SUMMARY_BATCH_SIZE) {
+    onProgress?.(1, 1);
     const prompt = [
       `请根据用户精读《${bookTitle}》过程中沉淀的 ${puzzles.length} 块思考拼图，撰写一份可作为书籍尾页（终章）的“书末大总结”：`,
       '要求：分条聚类核心收获、指出读者关注的主线问题、每条结论后用 [拼图#编号] 标注来源。',
@@ -898,7 +912,9 @@ export async function generateBookSummaryFromPuzzles(
 
   // 分批聚类：每批 ≤ 10 块；单批失败自动退化为本地要点，保证整体仍能产出稳定结果
   const batches: Array<{ text: string; start: number; end: number }> = [];
+  const totalBatches = Math.ceil(puzzles.length / SUMMARY_BATCH_SIZE);
   for (let offset = 0; offset < puzzles.length; offset += SUMMARY_BATCH_SIZE) {
+    onProgress?.(batches.length + 1, totalBatches);
     const slice = puzzles.slice(offset, offset + SUMMARY_BATCH_SIZE);
     const batchPrompt = [
       `这是《${bookTitle}》书末大总结的第 ${batches.length + 1} 批素材（全书共 ${puzzles.length} 块拼图，本批为第 ${offset + 1}-${offset + slice.length} 块）。`,
@@ -936,6 +952,7 @@ export async function generateBookSummaryFromPuzzles(
     batches.push({ text: batchText, start: offset + 1, end: offset + slice.length });
   }
 
+  onProgress?.(totalBatches, totalBatches);
   // 合并：把分批要点聚类为最终书末大总结；合并失败则直接拼接分批要点（仍保序、可追溯）
   const mergePrompt = [
     `请把下面《${bookTitle}》${puzzles.length} 块思考拼图的分批聚类要点，合并成一份可作为书籍尾页（终章）的“书末大总结”：`,

@@ -83,6 +83,7 @@ import {
   snapshotToMarkdown,
 } from '../../utils/markdown';
 import {
+  downloadPosterDataUrl,
   exportBookEpiloguePoster,
   exportQuoteSharePoster,
 } from '../../utils/poster';
@@ -198,6 +199,14 @@ export function CardsView() {
   const [dismissedSuggestions, setDismissedSuggestions] = useState<Set<string>>(new Set());
 
   const [showBookSummaryPanel, setShowBookSummaryPanel] = useState(false);
+  const [compactDensity, setCompactDensity] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('domino_cards_density_v1') === 'compact';
+    } catch {
+      return false;
+    }
+  });
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [selectedPuzzle, setSelectedPuzzle] = useState<Puzzle | null>(null);
   const [editingPuzzle, setEditingPuzzle] = useState(false);
   const [editPuzzleTitle, setEditPuzzleTitle] = useState('');
@@ -1025,7 +1034,9 @@ export function CardsView() {
   const handleEnterCanvasEditMode = useCallback(() => setCanvasEditMode(true), []);
 
   return (
-    <section className="relative w-full h-dvh overflow-hidden">
+    <section
+      className={`relative w-full h-dvh overflow-hidden ${compactDensity ? 'cards-compact' : ''}`}
+    >
       {/* Subtle Ambient Morandi Light Field (only mounted in list views, pure gradient without blur-3xl) */}
       {!isCanvasActive && (
         <div
@@ -1385,7 +1396,7 @@ export function CardsView() {
                       const tags = Array.from(
                         new Set(bookPuzzles.flatMap((p) => p.tags)),
                       );
-                      exportBookEpiloguePoster({
+                      const exported = exportBookEpiloguePoster({
                         title: b.title,
                         author: b.author,
                         totalChars: b.totalChars,
@@ -1393,6 +1404,9 @@ export function CardsView() {
                         tags,
                         summary: bookSummaryDraft,
                       });
+                      if (exported) {
+                        downloadPosterDataUrl(exported.dataUrl, exported.filename);
+                      }
                       showToast('已生成并下载书籍尾页插画海报 PNG');
                     }}
                     className="btn-ghost px-2.5 py-1.5 rounded-xl text-xs inline-flex items-center gap-1"
@@ -1497,6 +1511,13 @@ export function CardsView() {
               <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
                 在阅读器 AI 面板完成一轮讨论后，点击右上角「存为拼图」即可在此按书、按章节与主题聚类查看。
               </p>
+              <button
+                type="button"
+                onClick={() => setTab('bookshelf')}
+                className="btn-primary px-4 py-2 rounded-full text-xs font-medium inline-flex items-center gap-1.5 mt-1"
+              >
+                <span>去书廊开始阅读</span>
+              </button>
             </div>
           ) : puzzleLayout === 'chapter' && filterBookId !== 'all' ? (
             <div className="space-y-5">
@@ -2433,6 +2454,121 @@ export function CardsView() {
                   <Layers className="w-3 h-3" />
                   <span>主题</span>
                 </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setCompactDensity((prev) => {
+                    const next = !prev;
+                    try {
+                      localStorage.setItem('domino_cards_density_v1', next ? 'compact' : 'cozy');
+                    } catch {
+                      // ignore
+                    }
+                    return next;
+                  });
+                }}
+                className="px-2 py-1 rounded-full text-[11px] border shrink-0"
+                style={{
+                  borderColor: 'var(--border)',
+                  backgroundColor: compactDensity ? 'var(--accent-soft)' : 'transparent',
+                  color: compactDensity ? 'var(--accent)' : 'var(--text-muted)',
+                }}
+                title="切换卡片密度（紧凑 / 宽松）"
+              >
+                {compactDensity ? '紧凑' : '宽松'}
+              </button>
+
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setExportMenuOpen((v) => !v)}
+                  className="px-2 py-1 rounded-full text-[11px] border inline-flex items-center gap-1"
+                  style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+                >
+                  <Download className="w-3 h-3" />
+                  <span>导出</span>
+                </button>
+                {exportMenuOpen && (
+                  <div
+                    className="absolute right-0 bottom-full mb-2 z-50 w-52 rounded-2xl border p-1.5 space-y-0.5 shadow-xl"
+                    style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
+                  >
+                    <button
+                      type="button"
+                      disabled={!bookSummaryDraft.trim()}
+                      onClick={() => {
+                        const b = books.find((item) => item.id === filterBookId);
+                        if (!bookSummaryDraft.trim()) return;
+                        downloadMarkdownFile(
+                          `${b?.title || 'book'}-summary.md`,
+                          bookSummaryDraft,
+                        );
+                        showToast('已导出书末总结 Markdown');
+                        setExportMenuOpen(false);
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-xl text-[11.5px] hover:bg-[var(--surface-2)] disabled:opacity-40"
+                    >
+                      导出书末总结 Markdown
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const allHighlights = cards.flatMap((c) =>
+                          c.highlights
+                            .filter((h) => filterBookId === 'all' || h.bookId === filterBookId)
+                            .map((h) => ({ ...h, dateKey: c.dateKey })),
+                        );
+                        if (allHighlights.length === 0) {
+                          showToast('当前筛选下没有划线可导出');
+                          return;
+                        }
+                        const activeBook = books.find((item) => item.id === filterBookId);
+                        const md = [
+                          `# 《${activeBook?.title || '全部书籍'}》划线摘录`,
+                          '',
+                          ...allHighlights.map(
+                            (h) => `> ${h.text}\n> —— ${h.dateKey}\n`,
+                          ),
+                        ].join('\n');
+                        downloadMarkdownFile(
+                          `${activeBook?.title || 'all-books'}-highlights.md`,
+                          md,
+                        );
+                        showToast(`已导出 ${allHighlights.length} 条划线`);
+                        setExportMenuOpen(false);
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-xl text-[11.5px] hover:bg-[var(--surface-2)]"
+                    >
+                      导出划线 Markdown
+                    </button>
+                    <button
+                      type="button"
+                      disabled={filterBookId === 'all'}
+                      onClick={() => {
+                        const b = books.find((item) => item.id === filterBookId);
+                        if (!b) return;
+                        const bookPuzzles = puzzles.filter((item) => item.bookId === b.id);
+                        const tags = Array.from(new Set(bookPuzzles.flatMap((item) => item.tags)));
+                        const exported = exportBookEpiloguePoster({
+                          title: b.title,
+                          author: b.author,
+                          totalChars: b.totalChars,
+                          puzzleCount: bookPuzzles.length,
+                          tags,
+                          summary: bookSummaryDraft,
+                        });
+                        if (exported) downloadPosterDataUrl(exported.dataUrl, exported.filename);
+                        showToast('已生成并下载书籍尾页插画海报 PNG');
+                        setExportMenuOpen(false);
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-xl text-[11.5px] hover:bg-[var(--surface-2)] disabled:opacity-40"
+                    >
+                      导出尾页海报 PNG（先选一本书）
+                    </button>
+                  </div>
+                )}
               </div>
             </>
           ) : null}

@@ -1,4 +1,5 @@
 import { Cloud, HardDrive, ShieldCheck } from 'lucide-react';
+import { useModalA11y } from '../hooks/useModalA11y';
 
 interface ModeOnboardingModalProps {
   open: boolean;
@@ -11,10 +12,15 @@ export function ModeOnboardingModal({
   onSelectLocal,
   onSelectCloud,
 }: ModeOnboardingModalProps) {
+  const dialogRef = useModalA11y<HTMLDivElement>(open);
   if (!open) return null;
 
   return (
     <div
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="mode-onboarding-title"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-md"
       style={{
         backgroundColor: 'rgba(15, 23, 42, 0.42)',
@@ -40,7 +46,7 @@ export function ModeOnboardingModal({
             <ShieldCheck className="w-3.5 h-3.5" />
             <span>选择你的阅读空间模式</span>
           </div>
-          <h2 className="text-lg font-semibold tracking-tight">
+          <h2 id="mode-onboarding-title" className="text-lg font-semibold tracking-tight">
             欢迎来到 DominoRead
           </h2>
           <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>

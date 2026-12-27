@@ -1,4 +1,4 @@
-# DominoRead (`domino-read`) · v1.8.1
+# DominoRead (`domino-read`) · v1.9.0
 
 Local-first PWA e-book reader (EPUB / PDF / TXT) with a personal cloud AI partner & BYOK support, immutable daily thought cards, domino reading plans, an infinite inspiration canvas, and personal cloud snapshot sync.
 
@@ -9,6 +9,15 @@ Local-first PWA e-book reader (EPUB / PDF / TXT) with a personal cloud AI partne
 ## Admin Platform (`admin-platform/`)
 
 Standalone admin web console (static single-file app, zero dependencies) served at **https://admin-read-test.hapc.store** — isolated from the reader and from production. It calls the test backend's `/api/v1/admin/*` via same-origin Caddy proxy and requires an admin account (`features.is_admin`): dashboard, user management (quota/suspend/reset-password/role/delete), global settings (registration, BYOK, default quotas, `allowed_models` whitelist) and read-only audit logs (last 100). Deploy with `admin-platform/deploy.sh`.
+
+## v1.9.0 — UI/UX 评审落地（体验打磨与可访问性）
+
+- **去术语 & 统一入口**：设置页云同步未登录态改为「登录 / 注册云端账号」按钮（复用 `CloudLoginModal`，移除旧单人「私人访问口令」表单）；界面文案不再向普通用户暴露 `rev / 基准 / BYOK` 等工程术语；AI 额度用尽文案按角色分支（普通用户提示次日重置/联系管理员）。
+- **新增「阅读与外观」设置分组**：深色模式、字号、衬线/无衬线、行距、段距（与阅读器「排版」共用 store）；设置副标题改为本地优先表述；本地模式提示条关闭状态持久化。
+- **引导与状态**：阅读器 & 灵感画布首次使用手势小贴士（一次性可跳过）；设置页云同步卡显示「实时同步已连接/重连中」状态点；多模型白名单选择器显示可读名称（来自 `/ai/models`）；配额文案统一为「今日剩余 N 次」；冲突弹窗顶部增加人话摘要并按新旧侧高亮推荐按钮。
+- **闭环打磨**：书末总结分批生成显示「正在提炼 n/N 批…」进度；终章海报导出改为预览卡（长按保存提示 + 保存 PNG 按钮）；多米诺底部控制台常驻补签池进度条；卡片页新增卡片密度切换（宽松/紧凑）、聚合「导出」菜单与空状态 CTA。
+- **可访问性**：新增 `useModalA11y`（Esc 关闭 / 焦点圈定 / 归还焦点 / aria-modal），应用于登录、模式引导、冲突、删号、后台与海报预览等弹窗；全局 `prefers-reduced-motion` 降级；管理平台弹窗加 `role=dialog`。
+- **管理后台**：用户列表分页（每页 50）、搜索 300ms 防抖、审计日志动作中文化与筛选/搜索、顶栏「修改密码」、删除用户需输入用户名确认；后端新增 `POST /api/v1/admin/users`（管理员直接建号，写 `create_user` 审计）。
 
 ## v1.8.1 — Real-time Sync (SSE Push)
 

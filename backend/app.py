@@ -31,7 +31,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 
-VERSION = "v1.8.1"
+VERSION = "v1.9.0"
 
 DB_PATH = os.environ.get("DOMINO_DB", "/var/lib/domino/domino.db")
 MAGPIE_BASE = os.environ.get("MAGPIE_BASE_URL", "http://127.0.0.1:3425/v1").rstrip("/")
@@ -1608,6 +1608,62 @@ def admin_list_users(request: Request, q: str = "", limit: int = 50, offset: int
             for r in rows
         ],
     }
+
+
+@app.post("/api/v1/admin/users")
+async def admin_create_user(request: Request):
+    """管理员在后台直接创建账号（不受公开注册开关与名额限制）。v1.9"""
+    admin = await require_admin_async(request)
+    body = await _json_body(request, 8 * 1024)
+    username = str(body.get("username") or "").strip().lower()
+    password = str(body.get("password") or "")
+    role = str(body.get("role") or "user").strip()
+    if not _USERNAME_RE.match(username):
+        raise ApiError(400, "BAD_USERNAME",
+                       f"用户名需 {USERNAME_MIN}-{USERNAME_MAX} 位，仅限小写字母、数字、_ . -，且以字母或数字开头")
+    if not (PASSWORD_MIN <= len(password) <= PASSWORD_MAX):
+        raise ApiError(400, "BAD_PASSWORD", f"密码长度需 {PASSWORD_MIN}-{PASSWORD_MAX} 位")
+    if role not in ("admin", "user"):
+        raise ApiError(400, "BAD_REQUEST", "role 只能是 admin 或 user")
+    pw_hash = await run_in_threadpool(hash_password, password)
+
+    def _create():
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            user_id = secrets.token_hex(8)
+            conn.execute(
+                "INSERT INTO users (id, username, invite_code, password_hash, role, is_active, created_at)"
+                " VALUES (?, ?, '', ?, ?, 1, ?)",
+                (user_id, username, pw_hash, role, int(time.time())),
+            )
+            _audit_log(
+                conn,
+                admin_id=admin["id"],
+                admin_name=admin["username"],
+                action="create_user",
+                summary=f"新建用户 {username}（{'管理员' if role == 'admin' else '普通用户'}）",
+                target_id=user_id,
+                target_name=username,
+            )
+            conn.execute("COMMIT")
+            return {"user_id": user_id, "username": username, "role": role}
+        except sqlite3.IntegrityError:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise ApiError(409, "USERNAME_TAKEN", "该用户名已被使用")
+        except ApiError:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    return await run_in_threadpool(_create)
 
 
 @app.patch("/api/v1/admin/users/{user_id}")

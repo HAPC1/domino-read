@@ -15,6 +15,7 @@ import {
   syncPendingBookContents,
 } from '../services/cloudSync';
 import { broadcastTabEvent, withCloudSyncLock } from '../services/storageGuard';
+import { useModalA11y } from '../hooks/useModalA11y';
 import { useAppStore } from '../store/useAppStore';
 
 interface CloudConflictModalProps {
@@ -42,6 +43,33 @@ export function CloudConflictModal({
 
   const localDevice = deviceName();
   const remoteSummary = conflict.remote.summary ?? {};
+  const dialogRef = useModalA11y<HTMLDivElement>(true, () => {
+    if (busyAction === null) onCancel();
+  });
+
+  const localOnly: string[] = [];
+  const remoteOnly: string[] = [];
+  for (const m of METRICS) {
+    const l = Number(conflict.local[m.key] ?? 0);
+    const r = Number(remoteSummary[m.key] ?? 0);
+    const diff = r - l;
+    if (diff > 0) remoteOnly.push(`${m.label}多 ${diff.toLocaleString()} ${m.unit}`);
+    else if (diff < 0) localOnly.push(`${m.label}多 ${(-diff).toLocaleString()} ${m.unit}`);
+  }
+  const suggested: 'pull' | 'push' | 'merge' =
+    remoteOnly.length > 0 && localOnly.length === 0
+      ? 'pull'
+      : localOnly.length > 0 && remoteOnly.length === 0
+        ? 'push'
+        : 'merge';
+  const humanSummary =
+    suggested === 'pull'
+      ? `另一台设备（${conflict.remote.device_name || '其他设备'}）的内容比本机新：${remoteOnly.join('、')}。建议选择「云端覆盖本地」。`
+      : suggested === 'push'
+        ? `本机内容比云端新：${localOnly.join('、')}。建议选择「本地覆盖云端」。`
+        : remoteOnly.length === 0 && localOnly.length === 0
+          ? '两端内容量基本一致，建议「智能合并双方」。'
+          : `两端各有新增：本机${localOnly.join('、') || '无更多'}；云端${remoteOnly.join('、')}。推荐「智能合并双方」。`;
 
   async function handleSmartMerge() {
     if (busyAction) return;
@@ -75,7 +103,7 @@ export function CloudConflictModal({
         setHydrateHint(null);
         return;
       }
-      showToast(`已智能合并双端数据并同步至 rev ${lockRun.result.cloudRev}，正在刷新...`);
+      showToast('已智能合并双端数据并同步，正在刷新...');
       window.location.reload();
     } catch (err) {
       if (err instanceof CloudError && err.status === 401) {
@@ -124,7 +152,7 @@ export function CloudConflictModal({
         setHydrateHint(null);
         return;
       }
-      showToast(`已从云端 rev ${snap.cloud_rev} 恢复本地数据，正在刷新...`);
+      showToast('已从云端恢复本地数据，正在刷新...');
       window.location.reload();
     } catch (err) {
       if (err instanceof CloudError && err.status === 401) {
@@ -176,7 +204,7 @@ export function CloudConflictModal({
         return;
       }
       await onResolved();
-      showToast(`已用本机覆盖云端 · rev ${lockRun.result?.cloudRev ?? cloud.syncedRev}`);
+      showToast('已用本机覆盖云端');
     } catch (err) {
       if (err instanceof CloudError && err.status === 401) {
         cloud.logout();
@@ -189,6 +217,7 @@ export function CloudConflictModal({
 
   return (
     <div
+      ref={dialogRef}
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-sm overflow-y-auto"
       role="dialog"
       aria-modal="true"
@@ -232,6 +261,17 @@ export function CloudConflictModal({
           </button>
         </div>
 
+        <div
+          className="rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed border"
+          style={{
+            backgroundColor: 'var(--tint-butter-soft)',
+            borderColor: 'var(--tint-butter-ink)',
+            color: 'var(--text)',
+          }}
+        >
+          {humanSummary}
+        </div>
+
         {/* Two-column comparison */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {/* Local card */}
@@ -255,7 +295,7 @@ export function CloudConflictModal({
               </span>
             </div>
             <div className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
-              已同步基准 rev {cloud.syncedRev} · 此时此刻
+              本机当前 · 已同步到 {cloud.syncedRev} 版
             </div>
             <dl className="space-y-1.5 pt-1 border-t" style={{ borderColor: 'var(--border)' }}>
               {METRICS.map((m) => {
@@ -293,7 +333,7 @@ export function CloudConflictModal({
               </span>
             </div>
             <div className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
-              云端 rev {conflict.remote.cloud_rev} · {formatCloudTimestamp(conflict.remote.updated_at)}
+              第 {conflict.remote.cloud_rev} 版 · {formatCloudTimestamp(conflict.remote.updated_at)}
             </div>
             <dl className="space-y-1.5 pt-1 border-t" style={{ borderColor: 'var(--border)' }}>
               {METRICS.map((m) => {
@@ -324,7 +364,7 @@ export function CloudConflictModal({
             type="button"
             disabled={busyAction !== null}
             onClick={() => void handleForceUploadLocal()}
-            className="btn-ghost px-3.5 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-3 sm:order-2"
+            className={`${suggested === 'push' ? 'btn-primary' : 'btn-ghost'} px-3.5 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-3 sm:order-2`}
             style={{
               borderColor: 'var(--tint-coral)',
               color: 'var(--tint-coral-ink, #c94a4a)',
@@ -337,7 +377,7 @@ export function CloudConflictModal({
             type="button"
             disabled={busyAction !== null}
             onClick={() => void handleUseCloud()}
-            className="btn-ghost px-3.5 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-2 sm:order-3"
+            className={`${suggested === 'pull' ? 'btn-primary' : 'btn-ghost'} px-3.5 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-2 sm:order-3`}
           >
             <CloudDownload className="w-3.5 h-3.5" />
             <span>
@@ -348,7 +388,7 @@ export function CloudConflictModal({
             type="button"
             disabled={busyAction !== null}
             onClick={() => void handleSmartMerge()}
-            className="btn-primary px-4 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-1 sm:order-4"
+            className={`${suggested === 'merge' ? 'btn-primary' : 'btn-ghost'} px-4 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-1 sm:order-4`}
           >
             <GitMerge className="w-3.5 h-3.5" />
             <span>

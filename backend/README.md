@@ -1,4 +1,4 @@
-# DominoRead 云存档 API v1.8.1
+# DominoRead 云存档 API v1.9.0
 
 入口：`https://read.hapc.store/api/v1`（Caddy 反代 `127.0.0.1:18300`，cloudflared 回源到 `:80`）
 
@@ -8,6 +8,11 @@
 - 内存硬限：`MemoryMax=256M`（`MemoryHigh=200M`）；大请求体串行化 + `--limit-concurrency 8`
 - 所有 API 响应带 `Cache-Control: no-store`（浏览器/Cloudflare/SW 都不该缓存；但 **Cache API 不认这个头**，前端 SW 仍必须显式放行 `/api/`）
 - 备份：`domino-backup.timer` 每天 03:30，`/var/backups/domino/`，保留 7 份
+
+## v1.9.0 变更（后台建号与 UI/UX 落地）
+
+- 新增 `POST /api/v1/admin/users`：管理员直接创建账号（`{username, password, role?}`，role 默认 `user`），校验用户名/密码规则与重名 409，写入 `create_user` 审计日志；不受公开注册开关与 `max_users` 限制。返回 `{user_id, username, role}`。
+- （前端配套）v1.9.0 界面与可访问性整改见根目录 `README.md` 的 v1.9.0 段。
 
 ## v1.8.1 变更（实时同步 SSE）
 
@@ -143,7 +148,7 @@ Token 存的是 sha256 哈希；同一用户名下只保留最近 20 个有效�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v1.8.1"}` |
+| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v1.9.0"}` |
 | GET | `/auth/config` | 免鉴权，注册开关与用户名/密码长度约束 |
 | POST | `/auth/register` | 开放注册，直接返回 token（受 `MAX_USERS` 与 IP 限速约束） |
 | POST | `/auth/login` | 换 token（`password` 或 `invite_code`） |

@@ -21,6 +21,7 @@ import {
   MessageSquarePlus,
   Minimize2,
   Minus,
+  MoreHorizontal,
   Pencil,
   PenTool,
   Pin,
@@ -37,6 +38,7 @@ import {
   X,
 } from 'lucide-react';
 import { useVirtualKeyboardOpen } from '../../hooks/useVirtualKeyboardOpen';
+import { CanvasCoach } from '../../components/CanvasCoach';
 import { playDominoClack, playPuzzleDropThud } from '../../services/sound';
 import type {
   BookRecord,
@@ -217,6 +219,7 @@ export const InspirationCanvas = forwardRef<
   const [inlineEditingNodeId, setInlineEditingNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [selectedStrokeId, setSelectedStrokeId] = useState<string | null>(null);
+  const [showMoreEditTools, setShowMoreEditTools] = useState(false);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
   const [pulseNodeId, setPulseNodeId] = useState<string | null>(null);
@@ -1861,6 +1864,7 @@ export const InspirationCanvas = forwardRef<
         transition: 'background-color 0.3s ease',
       }}
     >
+      <CanvasCoach />
       {/* GPU-composited infinite dot grid (translate3d instead of full-viewport backgroundPosition repaint) */}
       <div
         aria-hidden="true"
@@ -2494,7 +2498,17 @@ export const InspirationCanvas = forwardRef<
                   </div>
                 )}
 
-                {!isFrame && !isLocked && (
+                <button
+                  type="button"
+                  onClick={() => setShowMoreEditTools((v) => !v)}
+                  className="px-2 py-0.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 hover:bg-[var(--surface-2)] shrink-0"
+                  title="缩放、旋转与图层（手机端收纳在此）"
+                >
+                  <MoreHorizontal className="w-3.5 h-3.5" />
+                  <span>{showMoreEditTools ? '收起工具' : '更多'}</span>
+                </button>
+
+                {!isFrame && !isLocked && (!isPhonePortrait || showMoreEditTools) && (
                   <>
                     <span className="w-[1px] h-4 bg-[var(--border-strong)] mx-0.5 shrink-0" />
 
@@ -2582,7 +2596,7 @@ export const InspirationCanvas = forwardRef<
                   </>
                 )}
 
-                {!isFrame && (
+                {!isFrame && (!isPhonePortrait || showMoreEditTools) && (
                   <>
                     <span className="w-[1px] h-4 bg-[var(--border-strong)] mx-0.5 shrink-0" />
                     <button

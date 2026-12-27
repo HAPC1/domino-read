@@ -23,8 +23,18 @@ import {
 import { formatBytesCompact } from '../../services/storageGuard';
 import { formatDateTime } from '../../utils/date';
 import { useAppStore } from '../../store/useAppStore';
+import { useModalA11y } from '../../hooks/useModalA11y';
 
 type AdminTab = 'stats' | 'users' | 'settings' | 'audit';
+
+const AUDIT_ACTION_LABELS: Record<string, string> = {
+  update_user: '更新用户',
+  update_settings: '修改全局配置',
+  reset_password: '重置密码',
+  delete_user: '删除用户',
+  delete_account: '自助注销',
+  create_user: '新建用户',
+};
 
 export function AdminView() {
   const { capabilities, setTab, showToast } = useAppStore();
@@ -46,6 +56,11 @@ export function AdminView() {
   const [newPassword, setNewPassword] = useState('');
   const [deleteUserTarget, setDeleteUserTarget] = useState<AdminUserRow | null>(null);
   const [deletingUser, setDeletingUser] = useState(false);
+  const editQuotaDialogRef = useModalA11y<HTMLDivElement>(!!editingUser, () => setEditingUser(null));
+  const resetPwDialogRef = useModalA11y<HTMLDivElement>(!!resetPwUser, () => setResetPwUser(null));
+  const deleteUserDialogRef = useModalA11y<HTMLDivElement>(!!deleteUserTarget, () => {
+    if (!deletingUser) setDeleteUserTarget(null);
+  });
   const [auditLogs, setAuditLogs] = useState<AdminAuditLog[]>([]);
   const [allowedModelsDraft, setAllowedModelsDraft] = useState('');
 
@@ -485,7 +500,7 @@ export function AdminView() {
                       className="px-1.5 py-0.5 rounded text-[10px] font-mono"
                       style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}
                     >
-                      {log.action}
+                      {AUDIT_ACTION_LABELS[log.action] ?? log.action}
                     </span>
                     {log.target_name && (
                       <span style={{ color: 'var(--text-muted)' }}>→ {log.target_name}</span>
@@ -650,7 +665,13 @@ export function AdminView() {
       )}
 
       {editingUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm">
+        <div
+          ref={editQuotaDialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-quota-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm"
+        >
           <div
             className="w-full max-w-sm rounded-2xl p-5 space-y-4 shadow-xl"
             style={{
@@ -658,7 +679,9 @@ export function AdminView() {
               border: '1px solid var(--line-subtle)',
             }}
           >
-            <h3 className="text-sm font-semibold">调整 {editingUser.username} 配额</h3>
+            <h3 id="admin-quota-title" className="text-sm font-semibold">
+              调整 {editingUser.username} 配额
+            </h3>
             <label className="block space-y-1 text-xs">
               <span>存储上限（MB，留空=默认，0=不限）</span>
               <input
@@ -711,7 +734,13 @@ export function AdminView() {
       )}
 
       {resetPwUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm">
+        <div
+          ref={resetPwDialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-resetpw-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm"
+        >
           <div
             className="w-full max-w-sm rounded-2xl p-5 space-y-4 shadow-xl"
             style={{
@@ -719,7 +748,9 @@ export function AdminView() {
               border: '1px solid var(--line-subtle)',
             }}
           >
-            <h3 className="text-sm font-semibold">重置 {resetPwUser.username} 密码</h3>
+            <h3 id="admin-resetpw-title" className="text-sm font-semibold">
+              重置 {resetPwUser.username} 密码
+            </h3>
             <input
               type="password"
               value={newPassword}
@@ -753,7 +784,13 @@ export function AdminView() {
       )}
 
       {deleteUserTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm">
+        <div
+          ref={deleteUserDialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-delete-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm"
+        >
           <div
             className="w-full max-w-sm rounded-2xl p-5 space-y-4 shadow-xl"
             style={{
@@ -761,7 +798,9 @@ export function AdminView() {
               border: '1px solid var(--line-subtle)',
             }}
           >
-            <h3 className="text-sm font-semibold">删除用户 {deleteUserTarget.username}</h3>
+            <h3 id="admin-delete-title" className="text-sm font-semibold">
+              删除用户 {deleteUserTarget.username}
+            </h3>
             <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
               将级联删除该用户的云端快照、书籍正文、AI 用量记录与全部登录 Token，操作不可恢复。
               对方设备本地 IndexedDB 书库不会被清除，仍可离线阅读与导出。

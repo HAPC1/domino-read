@@ -150,7 +150,7 @@ export default function App() {
               useAppStore.getState().markCloudSynced(pulled);
               void hydrateCloudBooksAfterPull().catch(() => undefined);
               broadcastTabEvent('cloud_synced', { cloudRev: pulled.cloud_rev, pulled: true });
-              useAppStore.getState().showToast(`已自动同步云端最新数据 · rev ${pulled.cloud_rev}`);
+              useAppStore.getState().showToast('已自动同步云端最新数据');
             }
             return;
           }
@@ -167,7 +167,7 @@ export default function App() {
               });
               void hydrateCloudBooksAfterPull().catch(() => undefined);
               broadcastTabEvent('cloud_synced', { cloudRev: merged.cloudRev });
-              useAppStore.getState().showToast(`已自动合并跨设备数据 · rev ${merged.cloudRev}`);
+              useAppStore.getState().showToast('已自动合并跨设备数据');
             }
             return;
           }
@@ -327,6 +327,7 @@ export default function App() {
             signal: attemptController.signal,
             onEvent: (ev) => {
               attempt = 0; // 收到事件说明连接正常，重置重连退避
+              useAppStore.getState().setRealtimeConnected(true);
               onCloudEvent(ev);
             },
           });
@@ -340,6 +341,7 @@ export default function App() {
           // 网络断开/超时：走下方退避重连
         } finally {
           controller.signal.removeEventListener('abort', onAbort);
+          useAppStore.getState().setRealtimeConnected(false);
         }
         if (stopped || controller.signal.aborted) break;
         attempt += 1;
@@ -703,7 +705,7 @@ export default function App() {
               )}
               <span>
                 {cloudLoggedIn
-                  ? `云存档已连接${cloudMeta ? ` · rev ${cloudMeta.cloud_rev}` : ''}`
+                  ? `云存档已连接${cloudMeta?.updated_at ? ` · ${new Date(cloudMeta.updated_at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} 已同步` : ''}`
                   : '云存档登录 · 多设备同步'}
               </span>
               {cloudHasConflict && (
@@ -851,7 +853,10 @@ export default function App() {
                 {ready && tab === 'domino' && <DominoView />}
                 {ready && tab === 'cards' && <CardsView />}
                 {ready && tab === 'settings' && (
-                  <SettingsView onDataChanged={refreshTodayWords} />
+                  <SettingsView
+                    onDataChanged={refreshTodayWords}
+                    onOpenCloudLogin={() => setShowCloudModal(true)}
+                  />
                 )}
                 {ready && tab === 'admin' && <AdminView />}
               </div>

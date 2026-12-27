@@ -133,14 +133,14 @@ export function exportBookEpiloguePoster(input: {
   puzzleCount: number;
   tags: string[];
   summary: string;
-}): void {
+}): { dataUrl: string; filename: string } | null {
   const w = 1080;
   const h = 1440;
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) return null;
 
   // Airy gallery off-white canvas
   ctx.fillStyle = '#F7F7F5';
@@ -285,20 +285,25 @@ export function exportBookEpiloguePoster(input: {
     h - 132,
   );
 
-  // v1.8：移动端（尤其 iOS Safari）异步 toBlob 回调会丢用户手势导致下载失败，这里同步导出
+  // v1.8：同步导出 dataURL（避免移动端异步 toBlob 丢用户手势）；v1.9 改为返回预览数据，由页面展示预览后再保存
   const filename = `${input.title}-epilogue-poster.png`;
   try {
-    const dataUrl = canvas.toDataURL('image/png');
-    const link = document.createElement('a');
-    link.download = filename;
-    link.href = dataUrl;
-    link.style.display = 'none';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    return { dataUrl: canvas.toDataURL('image/png'), filename };
   } catch {
     triggerCanvasPngDownload(canvas, filename);
+    return null;
   }
+}
+
+/** v1.9：海报预览卡里「保存图片」使用，需在用户点击手势中同步调用 */
+export function downloadPosterDataUrl(dataUrl: string, filename: string): void {
+  const link = document.createElement('a');
+  link.download = filename;
+  link.href = dataUrl;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
 }
 
 /**

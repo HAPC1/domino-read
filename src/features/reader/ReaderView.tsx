@@ -44,6 +44,7 @@ import {
   X,
 } from 'lucide-react';
 import { MysticGlyphIcon } from '../../components/MysticGlyphs';
+import { ReaderCoach } from '../../components/ReaderCoach';
 import { pickMysticGlyph } from '../../utils/mysticGlyphs';
 import {
   PuzzleDropSealOverlay,
@@ -2610,6 +2611,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
         color: 'var(--paper-fg)',
       }}
     >
+      <ReaderCoach />
       {/* Touch / Apple Pencil Freehand Annotation Layer (lazily mounted only when active or page has ink) */}
       {shouldMountAnnotationLayer && (
         <Suspense fallback={null}>

@@ -21,6 +21,15 @@ export const SKILLS_KEY = 'domino_read_skills_v1';
 export const CLOUD_LAST_SYNC_KEY = 'domino.cloud.lastSyncAt';
 export const CLOUD_PENDING_KEY = 'domino.cloud.pending';
 export const USAGE_MODE_KEY = 'domino_read_usage_mode_v1';
+export const LOCAL_BANNER_KEY = 'domino_read_local_banner_dismissed_v1';
+
+function loadInitialLocalBannerDismissed(): boolean {
+  try {
+    return localStorage.getItem(LOCAL_BANNER_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 function loadInitialUsageMode(): UsageMode {
   if (cloud.loggedIn) return 'cloud';
@@ -151,6 +160,8 @@ interface AppState {
   usageMode: UsageMode;
   localBannerDismissed: boolean;
   capabilities: UserCapabilities | null;
+  realtimeConnected: boolean;
+  setRealtimeConnected: (connected: boolean) => void;
   setTab: (tab: TabKey) => void;
   setUsageMode: (mode: UsageMode) => void;
   dismissLocalBanner: () => void;
@@ -217,8 +228,10 @@ export const useAppStore = create<AppState>((set) => ({
   cloudHasConflict: false,
   cloudPending: loadInitialCloudPending(),
   usageMode: loadInitialUsageMode(),
-  localBannerDismissed: false,
+  localBannerDismissed: loadInitialLocalBannerDismissed(),
   capabilities: null,
+  realtimeConnected: false,
+  setRealtimeConnected: (realtimeConnected) => set({ realtimeConnected }),
   setTab: (tab) => set({ tab, immersiveReader: false, shelfCatalogOpen: false }),
   setUsageMode: (usageMode) => {
     try {
@@ -232,7 +245,14 @@ export const useAppStore = create<AppState>((set) => ({
     }
     set({ usageMode });
   },
-  dismissLocalBanner: () => set({ localBannerDismissed: true }),
+  dismissLocalBanner: () => {
+    try {
+      localStorage.setItem(LOCAL_BANNER_KEY, '1');
+    } catch {
+      // ignore
+    }
+    set({ localBannerDismissed: true });
+  },
   setCapabilities: (capabilities) => set({ capabilities }),
   setActiveBookId: (activeBookId) => set({ activeBookId }),
   setShelfCatalogOpen: (shelfCatalogOpen) => set({ shelfCatalogOpen }),
@@ -278,6 +298,7 @@ export const useAppStore = create<AppState>((set) => ({
       cloudHasConflict: false,
       cloudPending: false,
       capabilities: null,
+      realtimeConnected: false,
       usageMode: s.usageMode === 'cloud' ? 'local' : s.usageMode,
       tab: s.tab === 'admin' ? 'bookshelf' : s.tab,
     }));

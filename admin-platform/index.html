@@ -194,6 +194,7 @@
     </div>
     <div style="display:flex;gap:8px">
       <button class="btn btn-sm" id="refreshAllBtn" type="button">↻ 刷新</button>
+      <button class="btn btn-sm btn-ghost" id="changePwBtn" type="button">修改密码</button>
       <button class="btn btn-sm btn-ghost" id="logoutBtn" type="button">退出登录</button>
     </div>
   </div>
@@ -215,6 +216,15 @@
 (() => {
   const API = '/api/v1';
   const TOKEN_KEY = 'domino_admin_token_v1';
+  const ACTION_LABELS = {
+    update_user: '更新用户',
+    update_settings: '修改全局配置',
+    reset_password: '重置密码',
+    delete_user: '删除用户',
+    delete_account: '自助注销',
+    create_user: '新建用户',
+  };
+  const actionLabel = (a) => ACTION_LABELS[a] || a || '—';
   const state = {
     token: localStorage.getItem(TOKEN_KEY) || '',
     me: null,
@@ -222,9 +232,13 @@
     stats: null,
     users: [],
     usersTotal: 0,
+    usersOffset: 0,
+    usersPageSize: 50,
     query: '',
     settings: null,
     logs: [],
+    auditFilterAction: 'all',
+    auditFilterText: '',
     version: '',
   };
 
@@ -359,6 +373,7 @@
   });
 
   $('#refreshAllBtn').addEventListener('click', () => { void loadView(state.view, true); });
+  $('#changePwBtn').addEventListener('click', openChangePwModal);
 
   $('#tabs').addEventListener('click', (e) => {
     const b = e.target.closest('.tab-btn');
@@ -379,7 +394,7 @@
         state.stats = s;
         renderStats();
       } else if (view === 'users') {
-        const res = await api('/admin/users?' + new URLSearchParams({ q: state.query, limit: '100', offset: '0' }).toString());
+        const res = await api('/admin/users?' + new URLSearchParams({ q: state.query, limit: String(state.usersPageSize), offset: String(state.usersOffset) }).toString());
         state.users = res.users || [];
         state.usersTotal = res.total || 0;
         renderUsers();
@@ -415,6 +430,7 @@
       </div>`).join('') + `</div>`;
   }
 
+  let userSearchTimer = null;
   function renderUsers() {
     const listHtml = state.users.length === 0
       ? `<div class="card empty">没有匹配的用户</div>`
@@ -446,20 +462,56 @@
           </div>
         </div>`;
       }).join('');
+    const from = state.usersTotal === 0 ? 0 : state.usersOffset + 1;
+    const to = Math.min(state.usersTotal, state.usersOffset + state.users.length);
+    const hasPrev = state.usersOffset > 0;
+    const hasNext = state.usersOffset + state.usersPageSize < state.usersTotal;
     $('#viewRoot').innerHTML = `
       <div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:10px">
         <div class="search-row">
-          <input class="input mono" id="userSearch" placeholder="搜索用户名…" value="${esc(state.query)}" />
-          <button class="btn btn-sm" id="userSearchBtn" type="button">搜索</button>
-          <span class="hint">共 ${state.usersTotal} 个用户</span>
+          <input class="input mono" id="userSearch" placeholder="搜索用户名（自动搜索）…" value="${esc(state.query)}" />
+          <button class="btn btn-sm btn-primary" id="createUserBtn" type="button">＋ 新建用户</button>
+          <span class="hint">共 ${state.usersTotal} 个用户 · 显示 ${from}–${to}</span>
+        </div>
+        <div class="search-row" style="justify-content:space-between">
+          <span></span>
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-sm" id="usersPrev" type="button" ${hasPrev ? '' : 'disabled'}>← 上一页</button>
+            <button class="btn btn-sm" id="usersNext" type="button" ${hasNext ? '' : 'disabled'}>下一页 →</button>
+          </div>
         </div>
       </div>
       <div id="usersList" class="view">${listHtml}</div>`;
 
     const search = $('#userSearch');
-    const doSearch = () => { state.query = search.value.trim(); void loadView('users'); };
-    $('#userSearchBtn').addEventListener('click', doSearch);
-    search.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doSearch(); } });
+    search.addEventListener('input', () => {
+      if (userSearchTimer) clearTimeout(userSearchTimer);
+      userSearchTimer = setTimeout(async () => {
+        state.query = search.value.trim();
+        state.usersOffset = 0;
+        await loadView('users');
+        const el = $('#userSearch');
+        if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+      }, 300);
+    });
+    search.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (userSearchTimer) clearTimeout(userSearchTimer);
+        state.query = search.value.trim();
+        state.usersOffset = 0;
+        void loadView('users');
+      }
+    });
+    $('#createUserBtn').addEventListener('click', openCreateUserModal);
+    $('#usersPrev').addEventListener('click', () => {
+      state.usersOffset = Math.max(0, state.usersOffset - state.usersPageSize);
+      void loadView('users');
+    });
+    $('#usersNext').addEventListener('click', () => {
+      state.usersOffset += state.usersPageSize;
+      void loadView('users');
+    });
     $('#usersList').addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-act]');
       if (!btn) return;
@@ -559,27 +611,60 @@
     });
   }
 
-  function renderAudit() {
-    const logs = state.logs || [];
-    const html = logs.length === 0
-      ? `<div class="card empty">暂无管理操作记录</div>`
-      : logs.map((l) => `
+  function renderAuditList() {
+    const list = state.logs.filter((l) => {
+      if (state.auditFilterAction !== 'all' && l.action !== state.auditFilterAction) return false;
+      const q = state.auditFilterText.trim().toLowerCase();
+      if (!q) return true;
+      return [l.admin_name, l.action, l.target_name, l.summary].some((x) => String(x || '').toLowerCase().includes(q));
+    });
+    const el = $('#auditList');
+    if (!el) return;
+    el.innerHTML = list.length === 0
+      ? `<div class="card empty">没有匹配的管理操作记录</div>`
+      : list.map((l) => `
         <div class="log-item">
           <div class="log-meta">
             <span class="log-time">${esc(fmtTime(l.created_at))}</span>
             <span style="font-weight:600">${esc(l.admin_name || '管理员')}</span>
-            <span class="log-action">${esc(l.action)}</span>
+            <span class="log-action">${esc(actionLabel(l.action))}</span>
             ${l.target_name ? `<span class="hint">→ ${esc(l.target_name)}</span>` : ''}
           </div>
           <div class="log-summary">${esc(l.summary)}</div>
         </div>`).join('');
-    $('#viewRoot').innerHTML = `<div class="hint" style="padding:0 4px">最近 100 条管理操作（只读）</div>` + html;
+    const counter = $('#auditCount');
+    if (counter) counter.textContent = `显示 ${list.length} / ${state.logs.length} 条（最近 100 条）`;
+  }
+
+  function renderAudit() {
+    const actions = Array.from(new Set(state.logs.map((l) => l.action)));
+    const opts = ['<option value="all">全部操作</option>']
+      .concat(actions.map((a) => `<option value="${esc(a)}" ${state.auditFilterAction === a ? 'selected' : ''}>${esc(actionLabel(a))}</option>`))
+      .join('');
+    $('#viewRoot').innerHTML = `
+      <div class="card" style="padding:12px 14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <select class="input" id="auditAction" style="max-width:190px">${opts}</select>
+        <input class="input" id="auditSearch" placeholder="搜索管理员 / 目标 / 摘要…" value="${esc(state.auditFilterText)}" style="max-width:260px" />
+        <span class="hint" id="auditCount"></span>
+      </div>
+      <div id="auditList" class="view"></div>`;
+    $('#auditAction').addEventListener('change', (e) => {
+      state.auditFilterAction = e.target.value;
+      renderAuditList();
+    });
+    $('#auditSearch').addEventListener('input', (e) => {
+      state.auditFilterText = e.target.value;
+      renderAuditList();
+    });
+    renderAuditList();
   }
 
   /* ---------------- modals ---------------- */
   function openModal(html) {
-    $('#modalRoot').innerHTML = `<div class="modal-backdrop" id="modalBackdrop">${html}</div>`;
+    $('#modalRoot').innerHTML = `<div class="modal-backdrop" id="modalBackdrop" role="dialog" aria-modal="true">${html}</div>`;
     $('#modalBackdrop').addEventListener('click', (e) => { if (e.target.id === 'modalBackdrop') closeModal(); });
+    const first = $('#modalRoot input, #modalRoot select, #modalRoot button');
+    if (first) setTimeout(() => { try { first.focus(); } catch (e) {} }, 30);
   }
   function closeModal() { $('#modalRoot').innerHTML = ''; }
 
@@ -650,20 +735,122 @@
     });
   }
 
+  function openCreateUserModal() {
+    openModal(`
+      <div class="modal">
+        <h3>新建用户</h3>
+        <p>管理员直接创建账号，不受公开注册开关与用户名额限制。</p>
+        <div class="field">
+          <label>用户名（小写字母/数字/_ . -，3-32 位）</label>
+          <input class="input mono" id="cuName" placeholder="newuser" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label>初始密码（8-128 位）</label>
+          <input class="input mono" id="cuPass" type="password" placeholder="至少 8 位" autocomplete="new-password" />
+        </div>
+        <div class="field">
+          <label>角色</label>
+          <select class="input" id="cuRole">
+            <option value="user">普通用户</option>
+            <option value="admin">管理员</option>
+          </select>
+        </div>
+        <div id="mErr" class="error-box hidden"></div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="mCancel" type="button">取消</button>
+          <button class="btn btn-primary" id="mCreate" type="button">创建用户</button>
+        </div>
+      </div>`);
+    $('#mCancel').addEventListener('click', closeModal);
+    $('#mCreate').addEventListener('click', async () => {
+      const errEl = $('#mErr');
+      errEl.classList.add('hidden');
+      const username = $('#cuName').value.trim().toLowerCase();
+      const password = $('#cuPass').value;
+      const role = $('#cuRole').value;
+      if (!/^[a-z0-9][a-z0-9_.-]{2,31}$/.test(username)) {
+        errEl.textContent = '用户名需 3-32 位，仅限小写字母、数字、_ . -，且以字母或数字开头';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      if (password.length < 8 || password.length > 128) {
+        errEl.textContent = '密码长度需 8-128 位';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      const btn = $('#mCreate');
+      btn.disabled = true; btn.textContent = '创建中…';
+      try {
+        const res = await api('/admin/users', { method: 'POST', body: { username, password, role } });
+        closeModal();
+        toast(`已创建用户 ${res.username || username}（${role === 'admin' ? '管理员' : '普通用户'}）`);
+        state.usersOffset = 0;
+        await loadView('users', true);
+      } catch (err) {
+        errEl.textContent = err.message || '创建失败';
+        errEl.classList.remove('hidden');
+        btn.disabled = false; btn.textContent = '创建用户';
+      }
+    });
+  }
+
+  function openChangePwModal() {
+    openModal(`
+      <div class="modal">
+        <h3>修改我的密码</h3>
+        <p>修改后当前登录态会失效，需要用新密码重新登录管理平台。</p>
+        <div class="field">
+          <label>新密码（8-128 位）</label>
+          <input class="input mono" id="myPw" type="password" placeholder="输入新密码" autocomplete="new-password" />
+        </div>
+        <div id="mErr" class="error-box hidden"></div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="mCancel" type="button">取消</button>
+          <button class="btn btn-primary" id="mSave" type="button">确认修改</button>
+        </div>
+      </div>`);
+    $('#mCancel').addEventListener('click', closeModal);
+    $('#mSave').addEventListener('click', async () => {
+      const pw = $('#myPw').value;
+      if (pw.length < 8 || pw.length > 128) {
+        const errEl = $('#mErr'); errEl.textContent = '新密码长度需 8-128 位'; errEl.classList.remove('hidden');
+        return;
+      }
+      try {
+        await api('/admin/users/' + encodeURIComponent(state.me.id) + '/reset-password', { method: 'POST', body: { password: pw } });
+        closeModal();
+        state.token = '';
+        localStorage.removeItem(TOKEN_KEY);
+        state.me = null;
+        showLogin('密码已修改，请用新密码重新登录');
+        toast('密码已修改');
+      } catch (err) { toast(err.message || '修改失败'); }
+    });
+  }
+
   function openDeleteModal(user) {
     openModal(`
       <div class="modal">
         <h3>删除用户 ${esc(user.username)}</h3>
         <p>将级联删除该用户的云端快照、书籍正文、AI 用量记录与全部登录 Token，操作不可恢复。对方设备本地 IndexedDB 书库不会被清除，仍可离线阅读与导出。</p>
+        <div class="field">
+          <label>请输入用户名 ${esc(user.username)} 确认删除</label>
+          <input class="input mono" id="delConfirm" placeholder="${esc(user.username)}" autocomplete="off" />
+        </div>
         <div class="modal-actions">
           <button class="btn btn-ghost" id="mCancel" type="button">取消</button>
-          <button class="btn btn-danger" id="mDelete" type="button">确认删除</button>
+          <button class="btn btn-danger" id="mDelete" type="button" disabled>确认删除</button>
         </div>
       </div>`);
+    const confirmInput = $('#delConfirm');
+    const delBtn = $('#mDelete');
+    confirmInput.addEventListener('input', () => {
+      delBtn.disabled = confirmInput.value.trim() !== user.username;
+    });
     $('#mCancel').addEventListener('click', closeModal);
-    $('#mDelete').addEventListener('click', async () => {
-      const btn = $('#mDelete');
-      btn.disabled = true; btn.textContent = '删除中…';
+    delBtn.addEventListener('click', async () => {
+      if (confirmInput.value.trim() !== user.username) return;
+      delBtn.disabled = true; delBtn.textContent = '删除中…';
       try {
         const res = await api('/admin/users/' + encodeURIComponent(user.id), { method: 'DELETE' });
         closeModal();
@@ -671,7 +858,7 @@
         await loadView('users', true);
       } catch (err) {
         toast(err.message || '删除失败');
-        btn.disabled = false; btn.textContent = '确认删除';
+        delBtn.disabled = false; delBtn.textContent = '确认删除';
       }
     });
   }

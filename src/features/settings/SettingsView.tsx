@@ -7,11 +7,8 @@ import {
   ChevronDown,
   ChevronUp,
   Cloud,
-  CloudOff,
   Copy,
   Download,
-  Eye,
-  EyeOff,
   FileText,
   FlaskConical,
   HardDrive,
@@ -33,13 +30,9 @@ import {
 } from '../../data/readingSkills';
 import { clearAllLocalData, ensureSeedData, seedPublicDomainBooks } from '../../db/repository';
 import { db } from '../../db/schema';
+import { useModalA11y } from '../../hooks/useModalA11y';
 import { testAIConnectionWithMetrics } from '../../services/ai';
 import type { EvalRunRecord } from '../../services/aiEvalCore';
-import {
-  mapAuthError,
-  useCountdown,
-  validatePasswordRequired,
-} from '../../lib/authHelpers';
 
 const AIEvalLabModal = lazy(() =>
   import('../../components/AIEvalLabModal').then((m) => ({
@@ -117,9 +110,10 @@ const LOCAL_BACKUP_REMINDER_KEY = 'domino_read_local_backup_reminder_dismissed_v
 
 interface SettingsViewProps {
   onDataChanged: () => Promise<void>;
+  onOpenCloudLogin?: () => void;
 }
 
-export function SettingsView({ onDataChanged }: SettingsViewProps) {
+export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewProps) {
   const {
     aiConfig,
     setAIConfig,
@@ -135,7 +129,18 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     cloudHasConflict,
     cloudPending,
     capabilities,
+    realtimeConnected,
     usageMode,
+    darkMode,
+    toggleDarkMode,
+    fontSize,
+    setFontSize,
+    fontStyle,
+    toggleFontStyle,
+    lineHeight,
+    setLineHeight,
+    paragraphGap,
+    setParagraphGap,
     setTab,
     setCloudLoggedIn,
     setCloudMeta,
@@ -195,11 +200,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   );
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
 
-  const [cloudInvite, setCloudInvite] = useState('');
-  const [cloudShowPassword, setCloudShowPassword] = useState(false);
-  const [cloudError, setCloudError] = useState<string | null>(null);
   const [cloudBusy, setCloudBusy] = useState(false);
-  const [authCountdown, startAuthCountdown] = useCountdown();
   const [conflictState, setConflictState] = useState<ConflictState | null>(null);
 
   const [skillName, setSkillName] = useState('');
@@ -222,6 +223,9 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
   const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
   const [deleteAccountPassword, setDeleteAccountPassword] = useState('');
   const [deleteAccountBusy, setDeleteAccountBusy] = useState(false);
+  const deleteAccountDialogRef = useModalA11y<HTMLDivElement>(deleteAccountOpen, () => {
+    if (!deleteAccountBusy) setDeleteAccountOpen(false);
+  });
 
   const refreshStats = async () => {
     const [allBooks, puzzleCount, persistStatus, quota] = await Promise.all([
@@ -408,44 +412,6 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
     }
   }
 
-  async function handleCloudLogin(e: React.FormEvent) {
-    e.preventDefault();
-    if (cloudBusy || authCountdown > 0) return;
-    setCloudError(null);
-
-    const passwordError = validatePasswordRequired(cloudInvite);
-    if (passwordError) {
-      setCloudError(passwordError);
-      return;
-    }
-
-    setCloudBusy(true);
-    try {
-      await cloud.login('hapc', cloudInvite);
-      setCloudLoggedIn(true);
-      setCloudInvite('');
-      try {
-        const meta = await cloud.status();
-        setCloudMeta(meta);
-        setCloudHasConflict(meta.cloud_rev !== cloud.syncedRev);
-        showToast(`已解锁云端自动同步 · rev ${meta.cloud_rev}`);
-      } catch {
-        showToast('已解锁，恢复网络后将自动同步');
-      }
-    } catch (err) {
-      const message = mapAuthError(err);
-      setCloudError(message);
-      if (err instanceof CloudError && err.code === 'AUTH_RATE_LIMITED') {
-        const raw = err.extra?.retry_after_sec;
-        startAuthCountdown(typeof raw === 'number' && raw > 0 ? Math.round(raw) : 60);
-      } else if (!(err instanceof CloudError)) {
-        showToast(message);
-      }
-    } finally {
-      setCloudBusy(false);
-    }
-  }
-
   async function handleCloudRefreshStatus() {
     if (!cloud.loggedIn || cloudBusy) return;
     setCloudBusy(true);
@@ -454,10 +420,10 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       setCloudMeta(meta);
       if (meta.cloud_rev !== cloud.syncedRev) {
         setCloudHasConflict(true);
-        showToast(`发现云端版本 rev ${meta.cloud_rev}（本机基准 ${cloud.syncedRev}）`);
+        showToast(`发现云端有更新（云端第 ${meta.cloud_rev} 版，本机第 ${cloud.syncedRev} 版）`);
       } else {
         setCloudHasConflict(false);
-        showToast(`云端已是最新 · rev ${meta.cloud_rev}`);
+        showToast('云端已是最新');
       }
     } catch (err) {
       if (err instanceof CloudError && err.status === 401) {
@@ -522,7 +488,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       }
       if (lockRun.result?.status === 'uploaded') {
         await refreshStats();
-        showToast(`已上传 · rev ${lockRun.result.cloudRev}`);
+        showToast('已上传到云端');
       }
     } catch (err) {
       if (err instanceof CloudError && err.code === 'CONFLICT_REV' && err.cloud) {
@@ -693,9 +659,9 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       setDeleteAccountBusy(false);
     }
   }
-  const [mobileSection, setMobileSection] = useState<'cloud' | 'ai' | 'skills' | 'backup' | 'all'>('cloud');
+  const [mobileSection, setMobileSection] = useState<'reading' | 'cloud' | 'ai' | 'skills' | 'backup' | 'all'>('ai');
 
-  const sectionVisibility = (key: 'cloud' | 'ai' | 'skills' | 'backup') =>
+  const sectionVisibility = (key: 'reading' | 'cloud' | 'ai' | 'skills' | 'backup') =>
     mobileSection === 'all' || mobileSection === key ? '' : 'hidden sm:block';
 
   return (
@@ -703,7 +669,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       <div className="space-y-1">
         <h2 className="text-xl font-semibold tracking-tight">设置与本地备份</h2>
         <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-          纯本地运行，BYOK 模型密钥与备份数据完全归你掌控
+          本地优先：书库与笔记保存在本机，可随时导出备份或登录云端同步
         </p>
       </div>
 
@@ -717,8 +683,9 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
       >
         {(
           [
-            { k: 'cloud', l: '云同步' },
             { k: 'ai', l: 'AI 伴读' },
+            { k: 'reading', l: '外观' },
+            { k: 'cloud', l: '云同步' },
             { k: 'backup', l: '备份管理' },
             { k: 'skills', l: '快捷技能' },
             { k: 'all', l: '全部' },
@@ -808,44 +775,39 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                 : `距上次备份 ${daysSinceBackup} 天`}
           </span>
         </span>
-      </div>
-
-      {/* v1.8 P0：本地单机·藏书>3 且 7 天未备份的一次性温和提醒 */}
-      {showLocalBackupReminder && (
-        <div
-          className="panel rounded-[24px] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-          style={{ borderColor: 'var(--tint-butter-ink)' }}
-        >
-          <div className="flex items-start gap-2.5">
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-butter-ink)' }} />
-            <div className="space-y-0.5">
-              <div className="text-sm font-semibold">建议导出一份 JSON 备份</div>
-              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                你已在仅本地单机模式下藏书 {localStats.books} 本，{daysSinceBackup === null ? '尚未导出过备份' : `距上次备份 ${daysSinceBackup} 天`}。浏览器清理缓存可能丢失本机数据，导出备份包更安心。
-              </p>
+        {showLocalBackupReminder && (
+          <div
+            className="w-full flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-3 mt-1 border-t"
+            style={{ borderColor: 'var(--border)' }}
+          >
+            <div className="flex items-start gap-2 text-xs">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-butter-ink)' }} />
+              <span style={{ color: 'var(--text-muted)' }}>
+                仅本地单机模式下已藏书 {localStats.books} 本且 7 天未备份，建议导出一份 JSON 备份防丢失。
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  void handleExport().then(() => dismissBackupReminder());
+                }}
+                className="btn-primary px-3 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>导出 JSON 备份</span>
+              </button>
+              <button
+                type="button"
+                onClick={dismissBackupReminder}
+                className="btn-ghost px-2.5 py-1.5 rounded-xl text-xs"
+              >
+                不再提示
+              </button>
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                void handleExport().then(() => dismissBackupReminder());
-              }}
-              className="btn-primary px-3.5 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>导出 JSON 备份</span>
-            </button>
-            <button
-              type="button"
-              onClick={dismissBackupReminder}
-              className="btn-ghost px-3 py-2 rounded-xl text-xs"
-            >
-              不再提示
-            </button>
-          </div>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* Admin Dashboard Entry (only visible to admin) */}
       {isAdmin && (
@@ -868,6 +830,125 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
           </button>
         </div>
       )}
+
+      {/* 阅读与外观（v1.9：与阅读器「排版」共用同一组偏好） */}
+      <div className={`panel rounded-[24px] p-5 sm:p-6 space-y-4 ${sectionVisibility('reading')}`}>
+        <div className="space-y-0.5">
+          <h3 className="text-sm font-semibold">阅读与外观</h3>
+          <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+            与阅读器「排版」面板共用设置，长期生效
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="text-xs font-medium">深色模式</div>
+            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              低饱和阶梯暗色主题
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={darkMode}
+            onClick={toggleDarkMode}
+            className="w-11 h-6 rounded-full p-0.5 transition flex items-center"
+            style={{
+              backgroundColor: darkMode ? 'var(--accent)' : 'var(--border-strong)',
+              justifyContent: darkMode ? 'flex-end' : 'flex-start',
+            }}
+          >
+            <span className="w-5 h-5 rounded-full bg-white shadow-sm" />
+          </button>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 text-xs">
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <span style={{ color: 'var(--text-muted)' }}>字号</span>
+              <span className="font-mono tabular-nums">{fontSize.toFixed(1)}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setFontSize(fontSize - 0.5)}
+                className="btn-ghost px-2.5 py-1 rounded-lg"
+                aria-label="减小字号"
+              >
+                A−
+              </button>
+              <input
+                type="range"
+                min={13.5}
+                max={24}
+                step={0.5}
+                value={fontSize}
+                onChange={(e) => setFontSize(Number(e.target.value))}
+                className="w-full"
+              />
+              <button
+                type="button"
+                onClick={() => setFontSize(fontSize + 0.5)}
+                className="btn-ghost px-2.5 py-1 rounded-lg"
+                aria-label="增大字号"
+              >
+                A+
+              </button>
+            </div>
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <span style={{ color: 'var(--text-muted)' }}>字体</span>
+            </div>
+            <div className="inline-flex p-0.5 rounded-lg" style={{ backgroundColor: 'var(--surface-2)' }}>
+              {(['serif', 'sans'] as const).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => {
+                    if (fontStyle !== f) toggleFontStyle();
+                  }}
+                  className="px-3 py-1 rounded-md"
+                  style={{
+                    backgroundColor: fontStyle === f ? 'var(--surface)' : 'transparent',
+                    color: fontStyle === f ? 'var(--text)' : 'var(--text-muted)',
+                  }}
+                >
+                  {f === 'serif' ? '衬线' : '无衬线'}
+                </button>
+              ))}
+            </div>
+          </div>
+          <label className="space-y-1 block">
+            <div className="flex items-center justify-between">
+              <span style={{ color: 'var(--text-muted)' }}>行距</span>
+              <span className="font-mono tabular-nums">{lineHeight.toFixed(2)}</span>
+            </div>
+            <input
+              type="range"
+              min={1.4}
+              max={2.4}
+              step={0.05}
+              value={lineHeight}
+              onChange={(e) => setLineHeight(Number(e.target.value))}
+              className="w-full"
+            />
+          </label>
+          <label className="space-y-1 block">
+            <div className="flex items-center justify-between">
+              <span style={{ color: 'var(--text-muted)' }}>段距</span>
+              <span className="font-mono tabular-nums">{paragraphGap.toFixed(2)}</span>
+            </div>
+            <input
+              type="range"
+              min={0.4}
+              max={2}
+              step={0.1}
+              value={paragraphGap}
+              onChange={(e) => setParagraphGap(Number(e.target.value))}
+              className="w-full"
+            />
+          </label>
+        </div>
+      </div>
 
       {/* 3-Layer BYOK AI Architecture (Routing & Profiles -> Companion Guardrails -> Eval Lab) */}
       <form onSubmit={handleSaveAI} className={`panel rounded-[24px] p-5 sm:p-6 space-y-5 ${sectionVisibility('ai')}`}>
@@ -903,7 +984,7 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
             <div style={{ color: 'var(--text-muted)' }}>
               {cloudLoggedIn
                 ? capabilities
-                  ? `今日已用 ${capabilities.ai.daily_used} 次${capabilities.ai.daily_limit > 0 ? ` / 上限 ${capabilities.ai.daily_limit} 次` : '（不限次数）'} · 默认模型 ${capabilities.ai.default_model}`
+                  ? `${capabilities.ai.daily_limit > 0 ? `今日剩余 ${Math.max(0, capabilities.ai.daily_limit - capabilities.ai.daily_used)} 次（上限 ${capabilities.ai.daily_limit} 次）` : '云端 AI 不限次数'} · 默认模型 ${capabilities.ai.default_model}`
                   : '已连接云端 AI 服务，可在阅读页直接使用。'
                 : '登录云端账号后即可在阅读页直接使用内置 AI 伴读。'}
             </div>
@@ -918,23 +999,32 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                       ? cloudModel.trim()
                       : capabilities.ai.default_model;
                     const active = activeModel === mid;
+                    const modelMeta = cloudModelsList.find((m) => m.id === mid);
+                    const label =
+                      modelMeta && modelMeta.name && modelMeta.name !== mid ? modelMeta.name : mid;
                     return (
                       <button
                         key={mid}
                         type="button"
+                        title={mid}
                         onClick={() => {
                           setCloudModel(mid);
                           setAIConfig({ ...buildDraftAIConfig(), cloudModel: mid });
-                          showToast(`已切换云端模型：${mid}`);
+                          showToast(`已切换云端模型：${label}`);
                         }}
-                        className="px-2.5 py-1 rounded-full text-[11px] font-mono border transition"
+                        className="px-2.5 py-1 rounded-full text-[11px] border transition text-left"
                         style={{
                           backgroundColor: active ? 'var(--text)' : 'var(--surface)',
                           color: active ? 'var(--surface)' : 'var(--text)',
                           borderColor: active ? 'var(--text)' : 'var(--border)',
                         }}
                       >
-                        {mid}
+                        <span className="block leading-tight">{label}</span>
+                        {label !== mid && (
+                          <span className="block font-mono text-[9px] opacity-65 leading-tight">
+                            {mid}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
@@ -1519,10 +1609,25 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
                 </span>
               )}
             </div>
-            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              {cloudLoggedIn
-                ? `本机设备：${deviceName()} · 整体快照 + 冲突人工二选一，绝不自动覆盖`
-                : '登录后可在多台设备间同步（数据仍以本机为准）'}
+            <p className="text-xs flex flex-wrap items-center gap-x-2 gap-y-1" style={{ color: 'var(--text-muted)' }}>
+              {cloudLoggedIn ? (
+                <>
+                  <span className="inline-flex items-center gap-1">
+                    <span
+                      className="w-1.5 h-1.5 rounded-full inline-block"
+                      style={{
+                        backgroundColor: realtimeConnected
+                          ? 'var(--tint-matcha)'
+                          : 'var(--tint-butter-ink)',
+                      }}
+                    />
+                    {realtimeConnected ? '实时同步已连接' : '实时同步重连中…'}
+                  </span>
+                  <span>· 本机设备：{deviceName()} · 冲突需人工二选一，绝不自动覆盖</span>
+                </>
+              ) : (
+                '登录后可在多台设备间同步（数据仍以本机为准）'
+              )}
             </p>
           </div>
           {cloudLoggedIn && (
@@ -1538,66 +1643,24 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
         </div>
 
         {!cloudLoggedIn ? (
-          <form onSubmit={(e) => void handleCloudLogin(e)} className="space-y-3" noValidate>
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-                私人访问口令（输一次永久记住）
-              </label>
-              <div className="relative">
-                <input
-                  type={cloudShowPassword ? 'text' : 'password'}
-                  value={cloudInvite}
-                  onChange={(e) => setCloudInvite(e.target.value)}
-                  placeholder="请输入访问口令"
-                  autoComplete="current-password"
-                  className="input-field w-full px-3 py-2 pr-9 rounded-xl text-xs font-mono"
-                />
-                <button
-                  type="button"
-                  onClick={() => setCloudShowPassword((v) => !v)}
-                  aria-label={cloudShowPassword ? '隐藏口令' : '显示口令'}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-full inline-flex items-center justify-center"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  {cloudShowPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                </button>
-              </div>
-            </div>
-
-            {cloudError && (
-              <div
-                role="alert"
-                className="rounded-xl px-3 py-2 text-[11px] font-medium"
-                style={{
-                  backgroundColor: 'var(--tint-coral-soft)',
-                  color: 'var(--tint-coral-ink)',
-                }}
-              >
-                {cloudError}
-              </div>
-            )}
-
+          <div className="space-y-3">
+            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+              使用云端账号登录后，可多设备同步书架、笔记与思考卡片，并使用内置云端 AI 伴读。
+            </p>
             <div className="flex flex-wrap items-center gap-2">
               <button
-                type="submit"
-                disabled={cloudBusy || authCountdown > 0}
-                className="btn-primary px-4 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
+                type="button"
+                onClick={() => onOpenCloudLogin?.()}
+                className="btn-primary px-4 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5"
               >
                 <Cloud className="w-3.5 h-3.5" />
-                <span>
-                  {cloudBusy
-                    ? '验证中...'
-                    : authCountdown > 0
-                      ? `请 ${authCountdown} 秒后重试`
-                      : '解锁并自动同步'}
-                </span>
+                <span>登录 / 注册云端账号</span>
               </button>
-              <span className="text-[11px] inline-flex items-center gap-1" style={{ color: 'var(--text-muted)' }}>
-                <CloudOff className="w-3 h-3" />
-                <span>离线仍 100% 本地可读，支持 JSON 备份</span>
+              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                离线仍 100% 本地可读，支持 JSON 备份
               </span>
             </div>
-          </form>
+          </div>
         ) : (
           <div className="space-y-3">
             <div
@@ -1609,12 +1672,12 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
               ) : (
                 <Cloud className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-sky)' }} />
               )}
-              <span className="font-mono text-[11px] break-all">
+              <span className="text-[11px] break-all">
                 {cloudMeta
                   ? cloudMeta.cloud_rev === 0 && !cloudMeta.updated_at
-                    ? `云端 rev 0 · 尚无云端存档，点击「立即同步」上传本机数据（本机基准 rev ${cloud.syncedRev}）`
-                    : `云端 rev ${cloudMeta.cloud_rev} · 由 ${cloudMeta.device_name || '未知设备'} 于 ${formatCloudTimestamp(cloudMeta.updated_at)} 上传 · ${cloudMeta.summary?.books ?? 0} 本书 / ${cloudMeta.summary?.puzzles ?? 0} 拼图 / ${cloudMeta.summary?.dominoDays ?? 0} 天`
-                  : `正在获取云端状态…（本机基准 rev ${cloud.syncedRev}）`}
+                    ? `云端暂无存档（本机已同步到 ${cloud.syncedRev} 版），点击「立即同步」上传本机数据`
+                    : `云端最新：由 ${cloudMeta.device_name || '未知设备'} 于 ${formatCloudTimestamp(cloudMeta.updated_at)} 上传 · ${cloudMeta.summary?.books ?? 0} 本书 / ${cloudMeta.summary?.puzzles ?? 0} 拼图 / ${cloudMeta.summary?.dominoDays ?? 0} 天（第 ${cloudMeta.cloud_rev} 版）`
+                  : `正在获取云端状态…（本机已同步到 ${cloud.syncedRev} 版）`}
               </span>
             </div>
 
@@ -1859,28 +1922,9 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold">本地 JSON 备份包与数据管理</h3>
-            <span
-              className="text-[11px] px-2.5 py-0.5 rounded-full font-mono"
-              style={{
-                backgroundColor:
-                  daysSinceBackup === null || daysSinceBackup >= 7
-                    ? 'var(--accent-soft)'
-                    : 'var(--sage-soft)',
-                color:
-                  daysSinceBackup === null || daysSinceBackup >= 7
-                    ? 'var(--accent)'
-                    : 'var(--sage)',
-              }}
-            >
-              {daysSinceBackup === null
-                ? '尚未导出备份'
-                : daysSinceBackup === 0
-                  ? '今日已备份'
-                  : `距上次备份 ${daysSinceBackup} 天`}
-            </span>
           </div>
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            iOS Safari 建议将应用「添加到主屏幕」并每周导出一次备份包，防系统清理缓存。
+            iOS Safari 建议将应用「添加到主屏幕」并每周导出一次备份包，防系统清理缓存。JSON 备份用于完整恢复；Markdown 导出为可读摘录（可拖入 Obsidian / Notion）。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
@@ -2004,6 +2048,10 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
 
       {deleteAccountOpen && (
         <div
+          ref={deleteAccountDialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-account-title"
           className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-md"
           style={{ backgroundColor: 'rgba(15, 23, 42, 0.36)' }}
           onClick={() => {
@@ -2015,7 +2063,9 @@ export function SettingsView({ onDataChanged }: SettingsViewProps) {
             style={{ backgroundColor: 'var(--surface)', border: '1px solid var(--line-subtle)' }}
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-sm font-semibold">注销云端账号并清空云端数据</h3>
+            <h3 id="delete-account-title" className="text-sm font-semibold">
+              注销云端账号并清空云端数据
+            </h3>
             <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
               这将永久删除你的云端账号、云端快照、书籍正文与登录态，不可恢复。本机 IndexedDB 中的书库、笔记与拼图不会被删除，仍可离线阅读与导出。
             </p>

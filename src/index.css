@@ -1024,3 +1024,27 @@ html.dark .canvas-media-comfort {
   inset: -7px;
   border-radius: 9999px;
 }
+
+/* v1.9 可访问性：尊重系统「减少动态效果」偏好 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* v1.9：卡片列表「紧凑」密度 */
+.cards-compact .spotlight-card {
+  padding: 12px 14px !important;
+  border-radius: 18px !important;
+}
+.cards-compact .spotlight-card .line-clamp-3 {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}

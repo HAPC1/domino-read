@@ -6,12 +6,14 @@ import {
   BookOpenCheck,
   Check,
   CheckCircle2,
+  Download,
   ImagePlus,
   Layers,
   RotateCw,
   Shuffle,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import { db } from '../../db/schema';
 import { generateBookSummaryFromPuzzles } from '../../services/ai';
@@ -19,7 +21,8 @@ import { playDominoClack, playPuzzleDropThud } from '../../services/sound';
 import { useAppStore } from '../../store/useAppStore';
 import type { BookRecord, Puzzle } from '../../types/domino';
 import { formatDateTime } from '../../utils/date';
-import { exportBookEpiloguePoster } from '../../utils/poster';
+import { downloadPosterDataUrl, exportBookEpiloguePoster } from '../../utils/poster';
+import { useModalA11y } from '../../hooks/useModalA11y';
 import { compressAndCropPlanImage, getPuzzleSliceStyle } from '../../utils/puzzle';
 
 interface BookEpiloguePuzzlePageProps {
@@ -141,7 +144,10 @@ export function BookEpiloguePuzzlePage({
   // Embedded Book Summary state (bidirectional with CardsView)
   const [summaryDraft, setSummaryDraft] = useState(book.bookSummary ?? '');
   const [generatingSummary, setGeneratingSummary] = useState(false);
+  const [summaryProgress, setSummaryProgress] = useState<{ done: number; total: number } | null>(null);
   const [savingSummary, setSavingSummary] = useState(false);
+  const [posterPreview, setPosterPreview] = useState<{ dataUrl: string; filename: string } | null>(null);
+  const posterDialogRef = useModalA11y<HTMLDivElement>(!!posterPreview, () => setPosterPreview(null));
 
   useEffect(() => {
     setSummaryDraft(book.bookSummary ?? '');
@@ -306,11 +312,13 @@ export function BookEpiloguePuzzlePage({
 
   async function handleGenerateSummary() {
     setGeneratingSummary(true);
+    setSummaryProgress({ done: 0, total: 0 });
     try {
       const generated = await generateBookSummaryFromPuzzles(
         aiConfig,
         book.title,
         puzzles,
+        (done, total) => setSummaryProgress({ done, total }),
       );
       setSummaryDraft(generated);
       await db.books.update(book.id, {
@@ -324,6 +332,7 @@ export function BookEpiloguePuzzlePage({
       onToast(err instanceof Error ? err.message : '生成书末总结失败');
     } finally {
       setGeneratingSummary(false);
+      setSummaryProgress(null);
     }
   }
 
@@ -350,7 +359,7 @@ export function BookEpiloguePuzzlePage({
       await onBookUpdated();
     }
     const tags = Array.from(new Set(puzzles.flatMap((p) => p.tags)));
-    exportBookEpiloguePoster({
+    const result = exportBookEpiloguePoster({
       title: book.title,
       author: book.author,
       totalChars: book.totalChars,
@@ -358,7 +367,12 @@ export function BookEpiloguePuzzlePage({
       tags,
       summary: summaryDraft,
     });
-    onToast('已生成 3:4 Ins 风书籍终章纪念海报 PNG');
+    if (result) {
+      setPosterPreview(result);
+      onToast('海报已生成，可在预览中保存到相册');
+    } else {
+      onToast('海报导出失败，请重试');
+    }
   }
 
   const gridColClass =
@@ -895,7 +909,13 @@ export function BookEpiloguePuzzlePage({
                 className="btn-primary px-2.5 py-1 rounded-full text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-50"
               >
                 <Sparkles className="w-3 h-3" />
-                <span>{generatingSummary ? '聚类中...' : 'AI 生成'}</span>
+                <span>
+                  {generatingSummary
+                    ? summaryProgress && summaryProgress.total > 1
+                      ? `正在提炼 ${summaryProgress.done}/${summaryProgress.total} 批…`
+                      : '生成中…'
+                    : 'AI 生成'}
+                </span>
               </button>
               <button
                 type="button"
@@ -984,6 +1004,68 @@ export function BookEpiloguePuzzlePage({
           </button>
         </div>
       </div>
+
+      {posterPreview && (
+        <div
+          ref={posterDialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="epilogue-poster-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm"
+          onClick={() => setPosterPreview(null)}
+        >
+          <div
+            className="panel w-full max-w-sm rounded-[26px] p-4 space-y-3 max-h-[92dvh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 id="epilogue-poster-title" className="text-sm font-semibold">
+                终章纪念海报已生成
+              </h3>
+              <button
+                type="button"
+                aria-label="关闭"
+                onClick={() => setPosterPreview(null)}
+                className="w-8 h-8 rounded-full inline-flex items-center justify-center btn-ghost"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div
+              className="rounded-2xl overflow-hidden border"
+              style={{ borderColor: 'var(--border)' }}
+            >
+              <img
+                src={posterPreview.dataUrl}
+                alt={`《${book.title}》终章纪念海报`}
+                className="w-full h-auto block"
+              />
+            </div>
+            <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              手机端可长按图片保存到相册；点下方按钮可直接下载 PNG。
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  downloadPosterDataUrl(posterPreview.dataUrl, posterPreview.filename)
+                }
+                className="btn-primary flex-1 py-2.5 rounded-full text-xs font-medium inline-flex items-center justify-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>保存图片</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPosterPreview(null)}
+                className="btn-ghost px-4 py-2.5 rounded-full text-xs"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
