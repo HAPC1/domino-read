@@ -1634,7 +1634,7 @@ export default function Bookshelf3DCarousel({
         {/* Archival Cloth Pill positioned cleanly below the 3D cover rim so it never obscures cover typography */}
         <div
           className="pointer-events-none absolute inset-x-0 flex justify-center z-20"
-          style={{ bottom: 'calc(max(var(--safe-bottom), 14px) + 116px)' }}
+          style={{ bottom: 'var(--dock-clearance-2)' }}
         >
           <button
             type="button"

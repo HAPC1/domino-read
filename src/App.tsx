@@ -754,7 +754,7 @@ export default function App() {
               <div className="flex items-center gap-3.5 min-w-0">
                 <div
                   className="w-12 h-14 rounded-xl flex items-center justify-center shrink-0 overflow-hidden"
-                  style={{ backgroundColor: 'rgba(255,255,255,0.18)' }}
+                  style={{ backgroundColor: 'var(--brand-chip-bg)' }}
                 >
                   {recentBook.coverDataUrl || recentBook.cloudCoverDataUrl ? (
                     <img
@@ -767,16 +767,19 @@ export default function App() {
                   )}
                 </div>
                 <div className="min-w-0 space-y-0.5">
-                  <div className="text-[11px] font-medium opacity-85">接着上次继续读</div>
+                  <div className="text-[11px] font-medium" style={{ color: 'var(--brand-ink-muted)' }}>接着上次继续读</div>
                   <div className="font-editorial text-lg font-semibold truncate">
                     《{recentBook.title}》
                   </div>
-                  <div className="text-[11px] opacity-80 truncate">
+                  <div className="text-[11px] truncate" style={{ color: 'var(--brand-ink-muted)' }}>
                     已读 {recentProgressPct}% · 点一下直接翻开
                   </div>
                 </div>
               </div>
-              <span className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 bg-white/18">
+              <span
+                className="w-10 h-10 rounded-full flex items-center justify-center shrink-0"
+                style={{ backgroundColor: 'var(--brand-chip-bg)' }}
+              >
                 <ArrowRight className="w-5 h-5" />
               </span>
             </button>
@@ -800,7 +803,7 @@ export default function App() {
                 <span
                   className="w-10 h-10 rounded-xl flex items-center justify-center"
                   style={{
-                    backgroundColor: recentBook ? 'var(--brand-soft)' : 'rgba(255,255,255,0.18)',
+                    backgroundColor: recentBook ? 'var(--brand-soft)' : 'var(--brand-chip-bg)',
                     color: recentBook ? 'var(--brand)' : 'var(--brand-ink)',
                   }}
                 >
@@ -809,7 +812,7 @@ export default function App() {
                 <span
                   className="text-[11px] font-medium px-2.5 py-0.5 rounded-full"
                   style={{
-                    backgroundColor: recentBook ? 'var(--surface-2)' : 'rgba(255,255,255,0.18)',
+                    backgroundColor: recentBook ? 'var(--surface-2)' : 'var(--brand-chip-bg)',
                     color: recentBook ? 'var(--text-muted)' : 'var(--brand-ink)',
                   }}
                 >
@@ -823,7 +826,7 @@ export default function App() {
                 </div>
                 <p
                   className="text-xs leading-relaxed"
-                  style={{ color: recentBook ? 'var(--text-muted)' : 'rgba(255,250,245,0.85)' }}
+                  style={{ color: recentBook ? 'var(--text-muted)' : 'var(--brand-ink-muted)' }}
                 >
                   翻书、划线、边读边问 AI
                 </p>
@@ -978,11 +981,13 @@ export default function App() {
 
       {ready && usageMode === 'local' && !cloudLoggedIn && !localBannerDismissed && tab !== 'reader' && (
         <div
-          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-40 max-w-[92vw] px-3.5 py-2 rounded-full text-[11px] flex items-center gap-2.5 shadow-lg backdrop-blur-md"
+          className="fixed left-1/2 -translate-x-1/2 z-40 max-w-[92vw] px-3.5 py-2 rounded-full text-[11px] flex items-center gap-2.5 backdrop-blur-md"
           style={{
-            backgroundColor: 'var(--surface)',
+            bottom: 'var(--dock-clearance)',
+            backgroundColor: 'color-mix(in srgb, var(--surface) 94%, transparent)',
             border: '1px solid var(--border-strong)',
             color: 'var(--text-muted)',
+            boxShadow: 'var(--panel-shadow), var(--rim)',
           }}
         >
           <span>当前数据只存在这台设备里</span>

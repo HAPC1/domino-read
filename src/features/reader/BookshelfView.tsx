@@ -467,7 +467,7 @@ export function BookshelfView() {
       {books.length > 0 && categoryStats.pills.some((p) => p.name !== '全部' && p.name !== '未分类') && (
         <div
           className="pointer-events-none fixed inset-x-0 z-20 flex justify-center px-4"
-          style={{ bottom: 'calc(max(var(--safe-bottom), 14px) + 68px)' }}
+          style={{ bottom: 'var(--dock-clearance)' }}
         >
           <div
             className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border backdrop-blur-xl max-w-full overflow-x-auto no-scrollbar"
@@ -722,8 +722,8 @@ export function BookshelfView() {
                               onClick={() => void handleDelete(book)}
                               className="px-2 py-1.5 rounded-[10px] text-[11px] inline-flex items-center gap-1 transition"
                               style={{
-                                color: isConfirmingDel ? '#ffffff' : 'var(--tint-coral-ink)',
-                                backgroundColor: isConfirmingDel ? '#c95c50' : 'transparent',
+                                color: isConfirmingDel ? 'var(--semantic-danger-ink)' : 'var(--tint-coral-ink)',
+                                backgroundColor: isConfirmingDel ? 'var(--semantic-danger)' : 'transparent',
                               }}
                               title="移入回收站"
                             >

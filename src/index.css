@@ -4,6 +4,12 @@
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
 
+  /* Unified Floating Dock Spacing System (8px grid, single source of truth across all views) */
+  --dock-height: 52px;
+  --dock-bottom: max(var(--safe-bottom), 14px);
+  --dock-clearance: calc(var(--dock-bottom) + var(--dock-height) + 16px);
+  --dock-clearance-2: calc(var(--dock-clearance) + 58px);
+
   /* Aesop Pale Nordic Plaster & Architectural Cotton Linen */
   --bg: #f3f0ea;
   --bg-glow:
@@ -25,7 +31,7 @@
   --line-subtle: rgba(34, 30, 26, 0.1);
   --text: #1c1a18;
   --text-reading: #262320;
-  --text-muted: #766f66;
+  --text-muted: #686158;
 
   /* Deep Nordic Ink / Warm Terracotta Editorial Primary */
   --accent: #222924;
@@ -34,12 +40,15 @@
   --accent-soft: rgba(34, 41, 36, 0.075);
   --accent-border: rgba(34, 41, 36, 0.22);
 
-  /* Approachable Warm Terracotta Brand CTA (20-30 Editorial Warmth × 10yo Instant Affordance) */
-  --brand: #c96442;
-  --brand-hover: #b55434;
+  /* Approachable Warm Terracotta Brand CTA (WCAG AA 4.65:1 light / 6.10:1 dark) */
+  --brand: #b85435;
+  --brand-hover: #a14629;
   --brand-ink: #fffaf5;
-  --brand-soft: rgba(201, 100, 66, 0.12);
-  --brand-border: rgba(201, 100, 66, 0.34);
+  --brand-ink-muted: color-mix(in srgb, var(--brand-ink) 82%, transparent);
+  --brand-chip-bg: color-mix(in srgb, var(--brand-ink) 16%, transparent);
+  --brand-soft: rgba(184, 84, 53, 0.11);
+  --brand-border: rgba(184, 84, 53, 0.34);
+  --brand-shadow: 0 10px 24px -10px rgba(184, 84, 53, 0.36);
 
   /* Bookbinding & Botanical Editorial Palette (Deep Moss · Archival Indigo · Caramel Kraft · Terracotta · Smoked Plum) */
   --tint-matcha: #3a5a48;
@@ -68,6 +77,7 @@
   --semantic-lock: #a66728;
   --semantic-lock-soft: rgba(166, 103, 40, 0.15);
   --semantic-danger: #a83c32;
+  --semantic-danger-ink: #fffaf5;
   --card-radius: 22px;
   --card-inner-radius: 12px;
 
@@ -84,6 +94,14 @@
     0 1px 0 #d6cbb9,
     0 2px 6px -2px rgba(46, 38, 30, 0.08);
   --spring-snappy: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@media (min-width: 640px) {
+  :root {
+    --dock-bottom: max(var(--safe-bottom), 20px);
+    --dock-clearance: calc(var(--dock-bottom) + var(--dock-height) + 18px);
+    --dock-clearance-2: calc(var(--dock-clearance) + 60px);
+  }
 }
 
 html.dark {
@@ -103,12 +121,12 @@ html.dark {
   --surface: #1e1b18;
   --surface-2: #27231f;
   --surface-3: #332d27;
-  --border: rgba(238, 228, 212, 0.085);
-  --border-strong: rgba(238, 228, 212, 0.16);
-  --line-subtle: rgba(238, 228, 212, 0.11);
+  --border: rgba(238, 228, 212, 0.11);
+  --border-strong: rgba(238, 228, 212, 0.21);
+  --line-subtle: rgba(238, 228, 212, 0.13);
   --text: #efe9df;
   --text-reading: #e3dcd0;
-  --text-muted: #968c7f;
+  --text-muted: #a69c8e;
 
   --accent: #e4d8c4;
   --accent-hover: #efe6d7;
@@ -116,11 +134,14 @@ html.dark {
   --accent-soft: rgba(228, 216, 196, 0.1);
   --accent-border: rgba(228, 216, 196, 0.24);
 
-  --brand: #dc7e5d;
-  --brand-hover: #e88d6d;
-  --brand-ink: #181411;
-  --brand-soft: rgba(220, 126, 93, 0.18);
-  --brand-border: rgba(220, 126, 93, 0.38);
+  --brand: #d97a58;
+  --brand-hover: #e38867;
+  --brand-ink: #161210;
+  --brand-ink-muted: color-mix(in srgb, var(--brand-ink) 78%, transparent);
+  --brand-chip-bg: color-mix(in srgb, var(--brand-ink) 13%, transparent);
+  --brand-soft: rgba(217, 122, 88, 0.18);
+  --brand-border: rgba(217, 122, 88, 0.4);
+  --brand-shadow: 0 12px 28px -10px rgba(0, 0, 0, 0.58);
 
   --tint-matcha: #7aa38a;
   --tint-matcha-soft: rgba(122, 163, 138, 0.16);
@@ -144,7 +165,8 @@ html.dark {
   --semantic-focus: #7da6cc;
   --semantic-lock: #d89a56;
   --semantic-lock-soft: rgba(216, 154, 86, 0.2);
-  --semantic-danger: #d46a60;
+  --semantic-danger: #b8443b;
+  --semantic-danger-ink: #fffaf5;
   --highlight-bg: rgba(207, 160, 109, 0.24);
 
   --panel-shadow: 0 16px 38px -14px rgba(0, 0, 0, 0.62);
@@ -222,8 +244,59 @@ label {
 button:focus-visible,
 a:focus-visible,
 select:focus-visible {
-  outline: 2px solid var(--tint-matcha);
+  outline: 2px solid var(--brand);
   outline-offset: 2px;
+}
+
+/* Warm Harmonized Range Sliders (replaces harsh default OS blue track/thumb in Light & Dark modes) */
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  accent-color: var(--brand);
+  background: transparent;
+  cursor: pointer;
+  height: 24px;
+}
+
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--brand);
+  border: 2px solid var(--surface);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.24);
+  margin-top: -7px;
+  transition: transform 0.15s ease, background-color 0.15s ease;
+}
+
+input[type="range"]:hover::-webkit-slider-thumb {
+  background: var(--brand-hover);
+  transform: scale(1.08);
+}
+
+input[type="range"]::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  border: 1px solid var(--border);
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--brand);
+  border: 2px solid var(--surface);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.24);
 }
 
 .tabular-nums {
@@ -912,13 +985,12 @@ html.dark .reader-spread-gutter {
 .btn-brand {
   background-color: var(--brand);
   color: var(--brand-ink);
-  box-shadow: 0 8px 20px -8px color-mix(in srgb, var(--brand) 55%, transparent);
+  box-shadow: var(--brand-shadow);
   transition: background-color 0.16s ease, transform 0.15s var(--spring-snappy), box-shadow 0.18s ease, opacity 0.16s ease;
 }
 
 .btn-brand:hover:not(:disabled) {
   background-color: var(--brand-hover);
-  box-shadow: 0 10px 24px -8px color-mix(in srgb, var(--brand) 65%, transparent);
 }
 
 .btn-brand:active:not(:disabled) {

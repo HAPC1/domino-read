@@ -3064,11 +3064,10 @@ export const InspirationCanvas = forwardRef<
             activeDraftStroke ? 'opacity-15 pointer-events-none' : 'opacity-100'
           }`}
           style={{
-            bottom: 'calc(max(var(--safe-bottom), 14px) + 128px)',
-            backgroundColor: darkMode
-              ? 'rgba(22,22,26,0.92)'
-              : 'rgba(255,255,255,0.94)',
+            bottom: 'var(--dock-clearance-2)',
+            backgroundColor: 'color-mix(in srgb, var(--surface) 95%, transparent)',
             borderColor: 'var(--border-strong)',
+            boxShadow: 'var(--panel-shadow), var(--rim)',
           }}
         >
           {(
@@ -3171,7 +3170,7 @@ export const InspirationCanvas = forwardRef<
       {/* E. Minimal Hardware Undo/Redo + Zoom & Recenter Pill (top-right on narrow mobile so bottom console & dock stay 100% clear; bottom-right on tablet/desktop) */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className={`fixed right-3 sm:right-4 z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-full border backdrop-blur-md text-[10.5px] font-mono tabular-nums top-[54px] sm:top-auto sm:bottom-[20px] transition-opacity duration-150 ${
+        className={`fixed right-3 sm:right-5 z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-full border backdrop-blur-md text-[10.5px] font-mono tabular-nums top-[54px] md:top-auto md:bottom-[20px] transition-opacity duration-150 ${
           keyboardOpen || isManipulating || Boolean(activeDraftStroke)
             ? 'opacity-0 pointer-events-none'
             : 'opacity-100'
@@ -3179,8 +3178,9 @@ export const InspirationCanvas = forwardRef<
         style={{
           marginTop: 'var(--safe-top)',
           marginBottom: 'var(--safe-bottom)',
-          backgroundColor: 'color-mix(in srgb, var(--surface) 90%, transparent)',
+          backgroundColor: 'color-mix(in srgb, var(--surface) 92%, transparent)',
           borderColor: 'var(--border-strong)',
+          boxShadow: 'var(--panel-shadow), var(--rim)',
         }}
       >
         {onUndo && (

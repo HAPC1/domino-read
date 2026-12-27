@@ -818,7 +818,7 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
     mobileSection === 'all' || mobileSection === key ? '' : 'hidden sm:block';
 
   return (
-    <section className="space-y-4 sm:space-y-5 max-w-2xl">
+    <section className="space-y-5 sm:space-y-6 max-w-2xl mx-auto pb-8">
       <div className="space-y-1">
         <h2 className="font-editorial text-2xl font-semibold tracking-tight">设置</h2>
         <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
@@ -887,7 +887,7 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
           </span>
           {storageQuota && (
             <span
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full font-mono tabular-nums"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full"
               style={{
                 backgroundColor: storageQuota.nearLimit
                   ? 'var(--tint-coral-soft)'
@@ -895,14 +895,12 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
                 color: storageQuota.nearLimit ? 'var(--tint-coral-ink)' : undefined,
               }}
               title={
-                storagePersisted
-                  ? '浏览器已授予持久化存储权限，不易被静默清理'
-                  : '浏览器暂未授予持久化存储权限，建议定期导出备份或开启云存档'
+                `${storagePersisted ? '已开启持久存储保护' : '建议定期导出备份或开启云端同步'}（已用 ${formatBytesCompact(storageQuota.usageBytes)}）`
               }
             >
               <HardDrive className="w-3.5 h-3.5" style={{ color: 'var(--tint-matcha)' }} />
               <span>
-                {formatBytesCompact(storageQuota.usageBytes)}
+                {storageQuota.nearLimit ? '本地空间偏紧' : '本地空间充足'}
                 {storagePersisted ? ' · 持久保护' : ''}
               </span>
             </span>
@@ -2201,9 +2199,9 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
               onClick={() => void handleClearAll()}
               className="btn-ghost px-3 py-1.5 rounded-xl text-xs inline-flex items-center gap-1.5"
               style={{
-                color: confirmClear ? '#ffffff' : '#d47a7a',
-                backgroundColor: confirmClear ? '#b54949' : undefined,
-                borderColor: confirmClear ? '#b54949' : undefined,
+                color: confirmClear ? 'var(--semantic-danger-ink)' : 'var(--tint-coral-ink)',
+                backgroundColor: confirmClear ? 'var(--semantic-danger)' : undefined,
+                borderColor: confirmClear ? 'var(--semantic-danger)' : undefined,
               }}
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -2528,8 +2526,11 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
                 type="button"
                 disabled={deleteAccountBusy || !deleteAccountPassword.trim()}
                 onClick={() => void handleDeleteAccount()}
-                className="px-4 py-2 rounded-xl text-xs font-medium text-white disabled:opacity-60"
-                style={{ backgroundColor: '#b54949' }}
+                className="px-4 py-2 rounded-xl text-xs font-medium disabled:opacity-60"
+                style={{
+                  backgroundColor: 'var(--semantic-danger)',
+                  color: 'var(--semantic-danger-ink)',
+                }}
               >
                 {deleteAccountBusy ? '注销中…' : '确认注销并清空云端'}
               </button>

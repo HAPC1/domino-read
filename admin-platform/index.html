@@ -5,169 +5,332 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <meta name="robots" content="noindex,nofollow" />
 <title>DominoRead 管理平台</title>
+<script>
+(() => {
+  try {
+    const saved = localStorage.getItem('domino_admin_theme_v1');
+    if (saved === 'dark') document.documentElement.classList.add('dark');
+    else if (saved === 'light') document.documentElement.classList.add('light');
+  } catch {}
+})();
+</script>
 <style>
   :root {
-    --bg: #F4F4F1; --surface: #FFFFFF; --surface-2: #F0F0EC; --line: rgba(24,24,27,.10);
-    --text: #18181B; --muted: #6B6B72; --accent: #6E8F7C; --accent-ink: #FFFFFF;
-    --danger: #B54949; --danger-soft: rgba(181,73,73,.12);
-    --warn: #9A7B2F; --warn-soft: rgba(214,178,90,.18);
-    --ok: #4F8C66; --ok-soft: rgba(79,140,102,.14);
-    --sky: #4C7EA8; --sky-soft: rgba(138,180,216,.20);
-    --radius: 16px; --shadow: 0 8px 30px -12px rgba(24,24,27,.18);
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --bg: #f3f0ea;
+    --bg-glow: radial-gradient(ellipse 85% 50% at 16% -6%, rgba(255, 254, 250, 0.9), transparent 66%);
+    --surface: #faf8f4;
+    --surface-2: #ece7de;
+    --surface-3: #e0d9cd;
+    --line: rgba(34, 30, 26, 0.09);
+    --line-strong: rgba(34, 30, 26, 0.18);
+    --text: #1c1a18;
+    --muted: #686158;
+    --accent: #b85435;
+    --accent-hover: #a14629;
+    --accent-ink: #fffaf5;
+    --accent-soft: rgba(184, 84, 53, 0.11);
+    --accent-ring: rgba(184, 84, 53, 0.24);
+    --danger: #a83c32;
+    --danger-solid: #a83c32;
+    --danger-ink: #fffaf5;
+    --danger-soft: rgba(168, 60, 50, 0.12);
+    --warn: #6e4a24;
+    --warn-soft: rgba(166, 117, 67, 0.16);
+    --ok: #233b2e;
+    --ok-soft: rgba(58, 90, 72, 0.14);
+    --sky: #223447;
+    --sky-soft: rgba(46, 67, 90, 0.13);
+    --radius: 20px;
+    --shadow: 0 12px 30px -14px rgba(46, 38, 30, 0.13), 0 2px 6px -1px rgba(46, 38, 30, 0.055);
+    --rim: inset 0 1px 0 rgba(255, 252, 245, 0.9);
   }
   @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0D0D0C; --surface: #151413; --surface-2: #1E1D1B; --line: rgba(255,255,255,.10);
-      --text: #EDEBE6; --muted: #9B978F; --accent: #8FB89D; --accent-ink: #101010;
-      --danger: #D47A7A; --danger-soft: rgba(212,122,122,.14);
-      --warn: #D6B25A; --warn-soft: rgba(214,178,90,.16);
-      --ok: #8FB89D; --ok-soft: rgba(143,184,157,.16);
-      --sky: #8AB4D8; --sky-soft: rgba(138,180,216,.16);
-      --shadow: 0 8px 30px -12px rgba(0,0,0,.5);
+    :root:not(.light) {
+      --bg: #151311;
+      --bg-glow: radial-gradient(ellipse 80% 42% at 22% -8%, rgba(226, 206, 176, 0.055), transparent 65%);
+      --surface: #1e1b18;
+      --surface-2: #27231f;
+      --surface-3: #332d27;
+      --line: rgba(238, 228, 212, 0.11);
+      --line-strong: rgba(238, 228, 212, 0.22);
+      --text: #efe9df;
+      --muted: #a69c8e;
+      --accent: #d97a58;
+      --accent-hover: #e38867;
+      --accent-ink: #161210;
+      --accent-soft: rgba(217, 122, 88, 0.18);
+      --accent-ring: rgba(217, 122, 88, 0.30);
+      --danger: #e5b0a3;
+      --danger-solid: #b8443b;
+      --danger-ink: #fffaf5;
+      --danger-soft: rgba(201, 128, 110, 0.18);
+      --warn: #e8c79e;
+      --warn-soft: rgba(207, 160, 109, 0.18);
+      --ok: #b0d1bc;
+      --ok-soft: rgba(122, 163, 138, 0.18);
+      --sky: #b3cae0;
+      --sky-soft: rgba(125, 154, 184, 0.18);
+      --shadow: 0 16px 38px -14px rgba(0, 0, 0, 0.62);
+      --rim: inset 0 1px 0 rgba(255, 248, 236, 0.065);
     }
+  }
+  html.dark {
+    --bg: #151311;
+    --bg-glow: radial-gradient(ellipse 80% 42% at 22% -8%, rgba(226, 206, 176, 0.055), transparent 65%);
+    --surface: #1e1b18;
+    --surface-2: #27231f;
+    --surface-3: #332d27;
+    --line: rgba(238, 228, 212, 0.11);
+    --line-strong: rgba(238, 228, 212, 0.22);
+    --text: #efe9df;
+    --muted: #a69c8e;
+    --accent: #d97a58;
+    --accent-hover: #e38867;
+    --accent-ink: #161210;
+    --accent-soft: rgba(217, 122, 88, 0.18);
+    --accent-ring: rgba(217, 122, 88, 0.30);
+    --danger: #e5b0a3;
+    --danger-solid: #b8443b;
+    --danger-ink: #fffaf5;
+    --danger-soft: rgba(201, 128, 110, 0.18);
+    --warn: #e8c79e;
+    --warn-soft: rgba(207, 160, 109, 0.18);
+    --ok: #b0d1bc;
+    --ok-soft: rgba(122, 163, 138, 0.18);
+    --sky: #b3cae0;
+    --sky-soft: rgba(125, 154, 184, 0.18);
+    --shadow: 0 16px 38px -14px rgba(0, 0, 0, 0.62);
+    --rim: inset 0 1px 0 rgba(255, 248, 236, 0.065);
   }
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; }
   body {
-    background: var(--bg); color: var(--text);
+    background: var(--bg);
+    background-image: var(--bg-glow);
+    background-attachment: fixed;
+    color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
-    font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased;
-    min-height: 100vh;
+    font-size: 14px; line-height: 1.55; -webkit-font-smoothing: antialiased;
+    min-height: 100dvh;
   }
   button, input, select, textarea { font: inherit; color: inherit; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
   .hidden { display: none !important; }
 
   /* ---------- login ---------- */
   #loginView {
-    min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;
+    min-height: 100dvh; display: flex; align-items: center; justify-content: center;
+    padding: calc(24px + var(--safe-top)) 20px calc(24px + var(--safe-bottom));
   }
   .login-card {
-    width: 100%; max-width: 380px; background: var(--surface); border: 1px solid var(--line);
-    border-radius: 24px; padding: 28px 24px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 18px;
+    width: 100%; max-width: 400px; background: var(--surface); border: 1px solid var(--line);
+    border-radius: 26px; padding: 28px 24px; box-shadow: var(--shadow), var(--rim);
+    display: flex; flex-direction: column; gap: 18px;
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
+  .login-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
   .brand-dot {
-    width: 34px; height: 34px; border-radius: 11px; background: var(--surface-2);
-    display: inline-flex; align-items: center; justify-content: center; font-size: 17px;
+    width: 38px; height: 38px; border-radius: 13px; background: var(--accent-soft);
+    color: var(--accent); border: 1px solid var(--line);
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
-  .brand h1 { font-size: 17px; margin: 0; letter-spacing: -.01em; }
+  .brand h1 { font-size: 17px; font-weight: 700; margin: 0; letter-spacing: -.015em; }
   .brand small { color: var(--muted); font-size: 12px; }
   .field { display: flex; flex-direction: column; gap: 6px; }
   .field label { font-size: 12px; color: var(--muted); font-weight: 600; }
   .input {
-    width: 100%; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line);
-    background: var(--surface-2); outline: none;
+    width: 100%; padding: 10px 13px; border-radius: 13px; border: 1px solid var(--line-strong);
+    background: var(--surface-2); outline: none; transition: border-color .15s, box-shadow .15s;
   }
-  .input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(110,143,124,.18); }
+  .input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
   .btn {
-    border: 1px solid var(--line); background: var(--surface); border-radius: 12px;
-    padding: 8px 14px; cursor: pointer; font-weight: 600; font-size: 13px; transition: opacity .15s;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border: 1px solid var(--line-strong); background: var(--surface); border-radius: 13px;
+    padding: 9px 15px; cursor: pointer; font-weight: 600; font-size: 13px;
+    transition: background-color .15s, border-color .15s, opacity .15s, transform .1s;
+    white-space: nowrap;
   }
-  .btn:hover { opacity: .85; }
-  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .btn:hover:not(:disabled) { background: var(--surface-2); }
+  .btn:active:not(:disabled) { transform: scale(.98); }
+  .btn:disabled { opacity: .48; cursor: not-allowed; }
   .btn-primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
   .btn-danger { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
-  .btn-ghost { background: transparent; }
-  .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 10px; }
+  .btn-danger:hover:not(:disabled) { filter: brightness(0.95); }
+  .btn-danger-solid { background: var(--danger-solid); color: var(--danger-ink); border-color: transparent; }
+  .btn-danger-solid:hover:not(:disabled) { opacity: .9; }
+  .btn-ghost { background: transparent; border-color: var(--line); }
+  .btn-sm { padding: 7px 12px; font-size: 12.5px; border-radius: 11px; }
+  .btn-icon { width: 36px; height: 36px; padding: 0; border-radius: 12px; }
   .error-box {
-    background: var(--danger-soft); color: var(--danger); border-radius: 12px;
-    padding: 9px 12px; font-size: 12.5px; font-weight: 500;
+    background: var(--danger-soft); color: var(--danger); border-radius: 13px;
+    padding: 10px 13px; font-size: 12.5px; font-weight: 500; line-height: 1.5;
   }
 
   /* ---------- shell ---------- */
-  #appView { max-width: 1080px; margin: 0 auto; padding: 20px 16px 60px; }
+  #appView {
+    max-width: 1040px; margin: 0 auto;
+    padding: calc(20px + var(--safe-top)) 18px calc(64px + var(--safe-bottom));
+  }
   .topbar {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    flex-wrap: wrap; margin-bottom: 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+    flex-wrap: wrap; margin-bottom: 18px;
   }
-  .topbar .who { font-size: 12px; color: var(--muted); }
-  .topbar .who b { color: var(--text); font-size: 13px; }
+  .topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .topbar .who { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .topbar .who b { color: var(--text); font-size: 12.5px; }
   .tabs {
-    display: inline-flex; gap: 4px; padding: 4px; border-radius: 14px;
-    background: var(--surface); border: 1px solid var(--line); margin-bottom: 18px;
-    flex-wrap: wrap;
+    display: inline-flex; gap: 4px; padding: 5px; border-radius: 16px;
+    background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow), var(--rim);
+    margin-bottom: 20px; max-width: 100%; overflow-x: auto; scrollbar-width: none;
   }
+  .tabs::-webkit-scrollbar { display: none; }
   .tab-btn {
-    border: 0; background: transparent; padding: 8px 14px; border-radius: 11px;
+    border: 0; background: transparent; padding: 9px 16px; border-radius: 12px;
     cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted);
+    white-space: nowrap; transition: background-color .15s, color .15s;
   }
+  .tab-btn:hover:not(.active) { color: var(--text); background: var(--surface-2); }
   .tab-btn.active { background: var(--accent); color: var(--accent-ink); }
   .view { display: flex; flex-direction: column; gap: 14px; }
   .card {
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
-    padding: 16px; box-shadow: var(--shadow);
+    padding: 18px; box-shadow: var(--shadow), var(--rim);
   }
-  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
-  .stat-card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; }
-  .stat-label { font-size: 12px; color: var(--muted); }
-  .stat-value { font-size: 26px; font-weight: 700; margin-top: 4px; font-family: ui-monospace, Menlo, monospace; }
-  .stat-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 14px; }
+  .stat-card {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 18px; box-shadow: var(--shadow), var(--rim);
+  }
+  .stat-label { font-size: 12px; color: var(--muted); font-weight: 500; }
+  .stat-value {
+    font-size: 26px; font-weight: 700; margin-top: 6px; letter-spacing: -.02em;
+    font-family: ui-monospace, Menlo, monospace; font-variant-numeric: tabular-nums;
+  }
+  .stat-sub { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
 
-  .search-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .search-row .input { max-width: 260px; }
+  .search-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .search-row .input { max-width: 280px; flex: 1 1 200px; }
   .user-card {
     background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
-    padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+    padding: 16px 18px; box-shadow: var(--shadow), var(--rim);
+    display: flex; flex-direction: column; gap: 12px;
   }
-  .user-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-  .user-name { font-weight: 700; font-family: ui-monospace, Menlo, monospace; font-size: 14px; }
-  .badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .user-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .user-name { font-weight: 700; font-family: ui-monospace, Menlo, monospace; font-size: 14.5px; }
+  .badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; }
   .badge-admin { background: var(--sky-soft); color: var(--sky); }
   .badge-user { background: var(--surface-2); color: var(--muted); }
   .badge-off { background: var(--danger-soft); color: var(--danger); }
   .badge-ok { background: var(--ok-soft); color: var(--ok); }
-  .user-meta { font-size: 12px; color: var(--muted); display: flex; gap: 14px; flex-wrap: wrap; }
-  .user-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .user-meta { font-size: 12.5px; color: var(--muted); display: flex; gap: 14px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+  .user-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 
   .settings-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
   .settings-form .full { grid-column: 1 / -1; }
-  .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 0; border-bottom: 1px solid var(--line); }
   .toggle-row:last-child { border-bottom: 0; }
-  .toggle-row .desc { font-size: 12px; color: var(--muted); }
-  input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); }
-  .hint { font-size: 11.5px; color: var(--muted); }
+  .toggle-row .desc { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  input[type="checkbox"].switch {
+    appearance: none; -webkit-appearance: none; flex-shrink: 0;
+    width: 44px; height: 26px; border-radius: 999px; position: relative;
+    background: var(--surface-3); border: 1px solid var(--line-strong);
+    cursor: pointer; transition: background-color .18s, border-color .18s;
+  }
+  input[type="checkbox"].switch::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 20px; height: 20px; border-radius: 999px;
+    background: var(--surface); box-shadow: 0 2px 4px rgba(0, 0, 0, 0.22);
+    transition: transform .18s;
+  }
+  input[type="checkbox"].switch:checked {
+    background: var(--accent); border-color: var(--accent);
+  }
+  input[type="checkbox"].switch:checked::after {
+    transform: translateX(18px);
+    background: var(--accent-ink);
+  }
+  .hint { font-size: 12px; color: var(--muted); line-height: 1.5; }
 
-  .log-item { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; font-size: 12.5px; }
-  .log-meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 4px; }
-  .log-time { color: var(--muted); font-size: 11px; font-family: ui-monospace, Menlo, monospace; }
-  .log-action { background: var(--surface-2); color: var(--muted); padding: 1px 6px; border-radius: 6px; font-size: 10.5px; font-family: ui-monospace, Menlo, monospace; }
-  .log-summary { color: var(--text); line-height: 1.55; word-break: break-word; }
-  .empty { color: var(--muted); font-size: 13px; text-align: center; padding: 26px 0; }
+  .log-item {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 15px;
+    padding: 13px 15px; font-size: 12.5px; box-shadow: var(--shadow), var(--rim);
+  }
+  .log-meta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 6px; }
+  .log-time { color: var(--muted); font-size: 11.5px; font-family: ui-monospace, Menlo, monospace; }
+  .log-action { background: var(--surface-2); color: var(--text); padding: 2px 8px; border-radius: 7px; font-size: 11px; font-weight: 600; }
+  .log-summary { color: var(--text); line-height: 1.6; word-break: break-word; }
+  .empty { color: var(--muted); font-size: 13px; text-align: center; padding: 30px 0; }
 
   /* ---------- modal ---------- */
   .modal-backdrop {
-    position: fixed; inset: 0; background: rgba(15,23,42,.4); backdrop-filter: blur(4px);
-    display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50;
+    position: fixed; inset: 0; background: rgba(15, 13, 11, 0.52); backdrop-filter: blur(6px);
+    display: flex; align-items: center; justify-content: center;
+    padding: calc(16px + var(--safe-top)) 16px calc(16px + var(--safe-bottom)); z-index: 50;
   }
   .modal {
-    width: 100%; max-width: 400px; background: var(--surface); border: 1px solid var(--line);
-    border-radius: 20px; padding: 20px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 12px;
+    width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--line-strong);
+    border-radius: 24px; padding: 22px; box-shadow: var(--shadow), var(--rim);
+    display: flex; flex-direction: column; gap: 14px;
   }
-  .modal h3 { margin: 0; font-size: 15px; }
+  .modal h3 { margin: 0; font-size: 16px; font-weight: 700; }
   .modal p { margin: 0; font-size: 12.5px; color: var(--muted); line-height: 1.6; }
-  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; flex-wrap: wrap; }
 
   /* ---------- toast ---------- */
   #toast {
-    position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%) translateY(20px);
-    background: var(--text); color: var(--bg); padding: 9px 16px; border-radius: 999px;
+    position: fixed; left: 50%; bottom: calc(24px + var(--safe-bottom));
+    transform: translateX(-50%) translateY(20px);
+    background: var(--text); color: var(--bg); padding: 10px 18px; border-radius: 999px;
     font-size: 12.5px; font-weight: 600; opacity: 0; pointer-events: none;
-    transition: opacity .2s, transform .2s; z-index: 80; max-width: 86vw; text-align: center;
+    transition: opacity .2s, transform .2s; z-index: 80; max-width: 88vw; text-align: center;
+    box-shadow: var(--shadow);
   }
   #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* ---------- mobile & touch ergonomics (UI/UX Pro Max) ---------- */
+  @media (pointer: coarse) {
+    .btn, .tab-btn, .input, select.input { min-height: 44px; }
+    .btn-sm { padding: 8px 13px; }
+    .btn-icon { width: 44px; height: 44px; }
+    .input, select.input { font-size: 16px; }
+  }
+  @media (max-width: 640px) {
+    #appView { padding: calc(16px + var(--safe-top)) 14px calc(52px + var(--safe-bottom)); }
+    .tabs { display: flex; width: 100%; }
+    .tab-btn { flex: 1 0 auto; text-align: center; padding: 9px 12px; }
+    .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .stat-card { padding: 14px; }
+    .stat-value { font-size: 22px; }
+    .search-row .input, #auditAction, #auditSearch { max-width: 100% !important; width: 100%; }
+    .topbar-actions { width: 100%; justify-content: flex-end; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+  }
 </style>
 </head>
 <body>
 
 <div id="loginView">
   <form class="login-card" id="loginForm" autocomplete="on">
-    <div class="brand">
-      <span class="brand-dot">⚙️</span>
-      <div>
-        <h1>DominoRead 管理平台</h1>
-        <small id="loginVersion">独立后台管理</small>
+    <div class="login-head">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="3"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="12" cy="7.5" r="1.2" fill="currentColor"/><circle cx="9.5" cy="16.5" r="1.2" fill="currentColor"/><circle cx="14.5" cy="16.5" r="1.2" fill="currentColor"/></svg>
+        </span>
+        <div>
+          <h1>DominoRead 管理平台</h1>
+          <small id="loginVersion">独立后台管理</small>
+        </div>
       </div>
+      <button class="btn btn-ghost btn-icon" data-theme-toggle type="button" title="切换浅色/深色模式" aria-label="切换浅色/深色模式"></button>
     </div>
     <div class="field">
       <label for="loginUser">管理员用户名</label>
@@ -186,14 +349,17 @@
 <div id="appView" class="hidden">
   <div class="topbar">
     <div class="brand">
-      <span class="brand-dot">⚙️</span>
+      <span class="brand-dot" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3" width="16" height="18" rx="3"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="12" cy="7.5" r="1.2" fill="currentColor"/><circle cx="9.5" cy="16.5" r="1.2" fill="currentColor"/><circle cx="14.5" cy="16.5" r="1.2" fill="currentColor"/></svg>
+      </span>
       <div>
         <h1 style="font-size:16px;margin:0">DominoRead 管理平台</h1>
         <div class="who">当前管理员：<b id="meName">—</b> · <span id="serverVersion" class="mono">—</span></div>
       </div>
     </div>
-    <div style="display:flex;gap:8px">
-      <button class="btn btn-sm" id="refreshAllBtn" type="button">↻ 刷新</button>
+    <div class="topbar-actions">
+      <button class="btn btn-ghost btn-icon" data-theme-toggle type="button" title="切换浅色/深色模式" aria-label="切换浅色/深色模式"></button>
+      <button class="btn btn-sm" id="refreshAllBtn" type="button">刷新</button>
       <button class="btn btn-sm btn-ghost" id="changePwBtn" type="button">修改密码</button>
       <button class="btn btn-sm btn-ghost" id="logoutBtn" type="button">退出登录</button>
     </div>
@@ -216,6 +382,33 @@
 (() => {
   const API = '/api/v1';
   const TOKEN_KEY = 'domino_admin_token_v1';
+  const THEME_KEY = 'domino_admin_theme_v1';
+  const SUN_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+  const MOON_SVG = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
+  const isDarkActive = () => {
+    const root = document.documentElement;
+    if (root.classList.contains('dark')) return true;
+    if (root.classList.contains('light')) return false;
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  };
+  const syncThemeButtons = () => {
+    const dark = isDarkActive();
+    document.querySelectorAll('[data-theme-toggle]').forEach((btn) => {
+      btn.innerHTML = dark ? SUN_SVG : MOON_SVG;
+      btn.title = dark ? '切换到浅色模式' : '切换到深色模式';
+      btn.setAttribute('aria-label', btn.title);
+    });
+  };
+  document.querySelectorAll('[data-theme-toggle]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = isDarkActive() ? 'light' : 'dark';
+      document.documentElement.classList.toggle('dark', next === 'dark');
+      document.documentElement.classList.toggle('light', next === 'light');
+      try { localStorage.setItem(THEME_KEY, next); } catch {}
+      syncThemeButtons();
+    });
+  });
+  syncThemeButtons();
   const ACTION_LABELS = {
     update_user: '更新用户',
     update_settings: '修改全局配置',
@@ -550,14 +743,14 @@
             <div style="font-weight:600;font-size:13px">开放公开注册</div>
             <div class="desc">开启后阅读器登录弹窗显示「注册新账号」</div>
           </div>
-          <input type="checkbox" id="cfg_register" ${s.register_enabled ? 'checked' : ''} />
+          <input type="checkbox" class="switch" id="cfg_register" ${s.register_enabled ? 'checked' : ''} />
         </div>
         <div class="toggle-row">
           <div>
             <div style="font-weight:600;font-size:13px">允许普通用户使用 BYOK（自带密钥）</div>
             <div class="desc">关闭时仅管理员可在阅读器设置页配置第三方 Base URL / API Key</div>
           </div>
-          <input type="checkbox" id="cfg_byok" ${s.allow_byok ? 'checked' : ''} />
+          <input type="checkbox" class="switch" id="cfg_byok" ${s.allow_byok ? 'checked' : ''} />
         </div>
         <div class="settings-form">
           <div class="field">
@@ -841,7 +1034,7 @@
         </div>
         <div class="modal-actions">
           <button class="btn btn-ghost" id="mCancel" type="button">取消</button>
-          <button class="btn btn-danger" id="mDelete" type="button" disabled>确认删除</button>
+          <button class="btn btn-danger-solid" id="mDelete" type="button" disabled>确认删除</button>
         </div>
       </div>`);
     const confirmInput = $('#delConfirm');

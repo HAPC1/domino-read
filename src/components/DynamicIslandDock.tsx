@@ -81,20 +81,19 @@ export function DynamicIslandDock({
       )}
 
       <div
-        className={`fixed bottom-3.5 sm:bottom-5 inset-x-0 z-50 flex flex-col items-center gap-2 px-3 pointer-events-none transition-[transform,opacity] duration-250 ${
+        className={`fixed inset-x-0 z-50 flex flex-col items-center gap-2.5 px-3 pointer-events-none transition-[transform,opacity] duration-250 ${
           effectiveHidden ? 'translate-y-24 opacity-0' : 'translate-y-0 opacity-100'
         }`}
-        style={{ paddingBottom: 'var(--safe-bottom)' }}
+        style={{ bottom: 'var(--dock-bottom)' }}
       >
         {/* Quick Utilities Popover (opened only when tapping the live goal pill) */}
         {quickOpen && (
           <div
-            className="pointer-events-auto pop-reward w-full max-w-[332px] rounded-[24px] border backdrop-blur-md p-3 space-y-2.5"
+            className="pointer-events-auto pop-reward w-full max-w-[332px] rounded-[24px] border backdrop-blur-md p-3.5 space-y-3"
             style={{
               backgroundColor: 'color-mix(in srgb, var(--surface) 96%, transparent)',
               borderColor: 'var(--border-strong)',
-              boxShadow:
-                '0 20px 44px -14px rgba(46, 38, 30, 0.25), inset 0 1px 0 rgba(255, 252, 245, 0.8)',
+              boxShadow: 'var(--panel-shadow), var(--rim)',
             }}
           >
             <div className="flex items-center justify-between px-1">
@@ -170,10 +169,9 @@ export function DynamicIslandDock({
           aria-label="主导航"
           className="pointer-events-auto flex items-center gap-1 p-1.5 rounded-full border backdrop-blur-md select-none max-w-full"
           style={{
-            backgroundColor: 'color-mix(in srgb, var(--surface) 92%, transparent)',
+            backgroundColor: 'color-mix(in srgb, var(--surface) 94%, transparent)',
             borderColor: 'var(--border-strong)',
-            boxShadow:
-              '0 14px 36px -10px rgba(46, 38, 30, 0.22), 0 2px 6px rgba(46, 38, 30, 0.06), inset 0 1px 0 rgba(255, 252, 245, 0.78)',
+            boxShadow: 'var(--panel-shadow), var(--rim)',
           }}
         >
           {PRIMARY_TABS.map((item) => {
@@ -193,7 +191,7 @@ export function DynamicIslandDock({
                   setTab(item.key);
                   setQuickOpen(false);
                 }}
-                className="relative flex items-center gap-1.5 px-3 sm:px-3.5 h-10 rounded-full text-xs transition-all duration-150 active:scale-95 whitespace-nowrap"
+                className="relative flex items-center gap-1.5 px-2.5 sm:px-3.5 h-10 rounded-full text-xs transition-all duration-150 active:scale-95 whitespace-nowrap"
                 style={{
                   backgroundColor: active ? 'var(--brand)' : 'transparent',
                   color: active ? 'var(--brand-ink)' : 'var(--text-muted)',

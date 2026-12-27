@@ -723,8 +723,8 @@ export function DominoView() {
       {/* Single Unified Bottom-Centered Console above Dynamic Island Dock */}
       {activePlan && (!isMobileViewport || mobileForce3D) && (
         <div
-          className="pointer-events-none fixed inset-x-0 z-20 flex flex-col items-center gap-1.5 px-3 sm:px-4"
-          style={{ bottom: 'calc(max(var(--safe-bottom), 14px) + 68px)' }}
+          className="pointer-events-none fixed inset-x-0 z-20 flex flex-col items-center gap-2 px-3 sm:px-4"
+          style={{ bottom: 'var(--dock-clearance)' }}
         >
           {/* Subtle Hover Whisper Pill (3D Stage) */}
           {stageMode === '3d' && hoverInfo3D && (
