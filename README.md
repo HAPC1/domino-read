@@ -1,10 +1,19 @@
-# DominoRead (`domino-read`) · v1.9.0
+# DominoRead (`domino-read`) · v2.0.0
 
 Local-first PWA e-book reader (EPUB / PDF / TXT) with a personal cloud AI partner & BYOK support, immutable daily thought cards, domino reading plans, an infinite inspiration canvas, and personal cloud snapshot sync.
 
 - **Repository**: https://github.com/HAPC1/domino-read
-- **Product & Technical Spec**: [`SPEC.md`](./SPEC.md)
+- **Product & Technical Spec (Constitution v0.3)**: [`SPEC.md`](./SPEC.md)
+- **PRD v2.0**: [`docs/PRD-v2.0.md`](./docs/PRD-v2.0.md)
+- **Frontend Taskbook v2.0**: [`docs/FRONTEND-TASKBOOK-v2.0.md`](./docs/FRONTEND-TASKBOOK-v2.0.md)
 - **Agent & Contributor Guidelines**: [`AGENTS.md`](./AGENTS.md)
+
+## v2.0.0 — 校方交付版（宪法 v0.3 重写）
+
+- **产品定位改为「面向学校 AI 平台的读书工具」**：本地单机 / 云端账号双模式由前端首启引导；原个人站 `read.hapc.store` 不动；交付 GitHub 代码给校方部署人员。
+- **后端整改（本次）**：`/auth/config` 下发 `limits`（单书/快照/用户正文/`ai_max_tokens`）；`/ai/chat` 支持 `turn_id` 按提问轮次计费；登录限速改「IP+用户名」双桶（可环境变量配置）；新增 `DELETE /books/{id}/content`；`api_tokens.expires_at` + `TOKEN_TTL_DAYS`；API 安全响应头（nosniff/X-Frame-Options/CSP frame-ancestors）；`backend/requirements.txt`；systemd 模板并发 128/内存 256M/访问日志；`scripts/check_licenses.py`；CI 全分支 + 后端测试 + 零 GPL 扫描；新增 `test_v20_backend.py`（21 项）。
+- **前端改造任务**：见 `docs/FRONTEND-TASKBOOK-v2.0.md`（冲突二选一/软删回收站/划线拆出/快照 schemaVersion/字数幂等/移除 AdminView/去硬编码等）。
+- **文档**：`SPEC.md` 重写为宪法 v0.3；新增 `docs/PRD-v2.0.md`、`docs/DEPLOYMENT-GUIDE.md`、`docs/FRONTEND-TASKBOOK-v2.0.md`；`AGENTS.md` 按新宪法重写；`backend/deploy/env.example` 补全。
 
 ## Admin Platform (`admin-platform/`)
 

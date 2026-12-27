@@ -31,7 +31,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 
-VERSION = "v1.9.0"
+VERSION = "v2.0.0"
 
 DB_PATH = os.environ.get("DOMINO_DB", "/var/lib/domino/domino.db")
 MAGPIE_BASE = os.environ.get("MAGPIE_BASE_URL", "http://127.0.0.1:3425/v1").rstrip("/")
@@ -64,9 +64,13 @@ USERNAME_MIN, USERNAME_MAX = 3, 24
 PASSWORD_MIN, PASSWORD_MAX = 8, 128
 # 防剪枝式用户名枚举 + 爆破：按 IP 限速。单 worker 进程内字典即可，重启清零可接受。
 AUTH_WINDOW_SEC = 60
-AUTH_LOGIN_MAX_PER_WINDOW = 10
-AUTH_REGISTER_MAX_PER_WINDOW = 3
+# v2.0：登录限速改为「IP+用户名」桶 + 每 IP 总桶，避免校园网 NAT 下全班共用一个桶
+AUTH_LOGIN_MAX_PER_WINDOW = int(os.environ.get("AUTH_LOGIN_MAX_PER_WINDOW", "10"))
+AUTH_LOGIN_IP_MAX_PER_WINDOW = int(os.environ.get("AUTH_LOGIN_IP_MAX_PER_WINDOW", "60"))
+AUTH_REGISTER_MAX_PER_WINDOW = int(os.environ.get("AUTH_REGISTER_MAX_PER_WINDOW", "3"))
 AUTH_BUCKETS_MAX = 10_000
+# v2.0：token 可选过期（天）。0 = 永不过期（默认，保持旧行为）。
+TOKEN_TTL_DAYS = int(os.environ.get("TOKEN_TTL_DAYS", "0"))
 
 PBKDF2_ITERATIONS = 240_000
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{%d,%d}$" % (USERNAME_MIN - 1, USERNAME_MAX - 1))
@@ -157,9 +161,9 @@ def _client_ip(request: Request) -> str:
     return (request.client.host if request.client else "?")[:64]
 
 
-def auth_rate_limit(request: Request, kind: str, limit: int) -> None:
-    """滑动窗口限速。超限返回 429 + Retry-After，不透露是登录还是注册被限。"""
-    key = f"{kind}|{_client_ip(request)}"
+def auth_rate_limit(request: Request, kind: str, limit: int, scope: str = "") -> None:
+    """滑动窗口限速（v2.0 支持加 scope，如用户名）。超限返回 429 + Retry-After。"""
+    key = f"{kind}|{scope}|{_client_ip(request)}"
     now = time.monotonic()
     with _auth_rate_lock:
         bucket = _auth_rate.get(key)
@@ -212,6 +216,13 @@ class NoStoreMiddleware:
                 headers = MutableHeaders(scope=message)
                 headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
                 headers["Pragma"] = "no-cache"
+                # v2.0：基础安全响应头（与 Caddy 静态站头互补）
+                if "x-content-type-options" not in headers:
+                    headers["X-Content-Type-Options"] = "nosniff"
+                if "x-frame-options" not in headers:
+                    headers["X-Frame-Options"] = "DENY"
+                if "content-security-policy" not in headers:
+                    headers["Content-Security-Policy"] = "frame-ancestors 'none'"
             await send(message)
 
         await self.app(scope, receive, send_wrapper)
@@ -288,8 +299,9 @@ def require_user(request: Request) -> sqlite3.Row:
         row = conn.execute(
             "SELECT u.id, u.username, u.role, u.is_active, u.max_content_bytes, u.ai_daily_limit"
             " FROM api_tokens t JOIN users u ON u.id = t.user_id"
-            " WHERE t.token_hash = ? AND t.revoked_at IS NULL",
-            (_token_hash(token),),
+            " WHERE t.token_hash = ? AND t.revoked_at IS NULL"
+            " AND (t.expires_at IS NULL OR t.expires_at > ?)",
+            (_token_hash(token), int(time.time())),
         ).fetchone()
     finally:
         conn.close()
@@ -502,10 +514,11 @@ def _issue_token(conn: sqlite3.Connection, user_id: str, device: str) -> str:
     """签发登录态并只保留最近 N 个有效的。调用方负责事务。"""
     token = secrets.token_urlsafe(32)
     now = int(time.time())
+    expires_at = now + TOKEN_TTL_DAYS * 86400 if TOKEN_TTL_DAYS > 0 else None
     conn.execute(
-        "INSERT INTO api_tokens (id, user_id, token_hash, device_name, created_at)"
-        " VALUES (?, ?, ?, ?, ?)",
-        (secrets.token_hex(8), user_id, _token_hash(token), device, now),
+        "INSERT INTO api_tokens (id, user_id, token_hash, device_name, created_at, expires_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (secrets.token_hex(8), user_id, _token_hash(token), device, now, expires_at),
     )
     conn.execute(
         "UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL"
@@ -594,12 +607,18 @@ def auth_config():
     can_register = bool(cfg["register_enabled"]) and (max_users <= 0 or total < max_users)
     return {"register_enabled": can_register, "max_users": max_users,
             "username_min": USERNAME_MIN, "username_max": USERNAME_MAX,
-            "password_min": PASSWORD_MIN, "password_max": PASSWORD_MAX}
+            "password_min": PASSWORD_MIN, "password_max": PASSWORD_MAX,
+            # v2.0：限额单一来源，前端不再各自写死 50MB/16MB/5GB
+            "limits": {
+                "max_book_bytes": MAX_CONTENT_BYTES,
+                "max_snapshot_bytes": MAX_SNAPSHOT_BYTES,
+                "max_user_content_bytes": MAX_USER_CONTENT_BYTES,
+                "ai_max_tokens_cap": AI_MAX_TOKENS_CAP,
+            }}
 
 
 @app.post("/api/v1/auth/login")
 async def login(request: Request):
-    auth_rate_limit(request, "login", AUTH_LOGIN_MAX_PER_WINDOW)
     body = await _json_body(request, 8 * 1024)
     username = str(body.get("username") or "").strip().lower()
     # 新前端传 password；老前端/老账号传 invite_code。两者都当「凭据」收下，
@@ -610,6 +629,9 @@ async def login(request: Request):
     if not username or not credential:
         raise ApiError(400, "BAD_REQUEST", "需要 username 与 password")
 
+    # v2.0：每 IP 总桶（防扫号）+ 每 IP+用户名 桶（防定向爆破，校园网 NAT 不再全班连坐）
+    auth_rate_limit(request, "login_ip", AUTH_LOGIN_IP_MAX_PER_WINDOW)
+    auth_rate_limit(request, "login", AUTH_LOGIN_MAX_PER_WINDOW, scope=username[:64])
     return await run_in_threadpool(_login_db, username, credential, device)
 
 
@@ -1115,15 +1137,66 @@ def content_get(book_id: str, request: Request):
     )
 
 
+@app.delete("/api/v1/books/{book_id}/content")
+async def content_delete(book_id: str, request: Request):
+    """v2.0：彻底删除一本书时，一并清掉云端的书正文（软删→回收站→彻底清理时调用）。"""
+    user = await require_user_async(request)
+    if not book_id or len(book_id) > 256:
+        raise ApiError(400, "BAD_REQUEST", "book_id 非法")
+
+    def _delete():
+        conn = db()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            deleted = conn.execute(
+                "DELETE FROM book_contents WHERE user_id = ? AND book_id = ?",
+                (user["id"], book_id),
+            ).rowcount
+            conn.execute("COMMIT")
+            return {"ok": True, "deleted": int(deleted)}
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    return await run_in_threadpool(_delete)
+
+
 # ---------------------------------------------------------------- 公共测试 AI
 
 _ai_lock = threading.Lock()
 _ai_usage: dict[str, dict] = {}
+# v2.0：按「提问轮次」去重计费（turn_id -> 首次计费时间戳）
+_ai_turn_seen: dict[str, float] = {}
+AI_TURN_CACHE_MAX = 4096
 
 
-def _ai_check_quota(user: sqlite3.Row) -> None:
+def _ai_turn_key(user_id: str, turn_id: str | None) -> str | None:
+    if not turn_id:
+        return None
+    return f"{user_id}|{_today_key()}|{turn_id}"
+
+
+def _ai_check_quota(user: sqlite3.Row, turn_id: str | None = None) -> None:
+    """v2.0：额度按「提问轮次」计——同一 turn_id 的附带调用（格式修复/提炼/分批总结）不重复扣次数。
+
+    turn_id 为空（旧客户端）时退化为按请求计。
+    """
     user_id = user["id"]
     is_admin = user["role"] == "admin"
+    turn_key = _ai_turn_key(user_id, turn_id)
+
+    if turn_key:
+        with _ai_lock:
+            now_ts = time.time()
+            if len(_ai_turn_seen) > AI_TURN_CACHE_MAX:
+                cutoff = now_ts - 86400
+                for k in [k for k, v in _ai_turn_seen.items() if v < cutoff]:
+                    _ai_turn_seen.pop(k, None)
+            if turn_key in _ai_turn_seen:
+                return  # 同一轮已计过，附带调用直接放行
 
     if not is_admin and AI_BURST_PER_MIN > 0:
         now = time.time()
@@ -1182,10 +1255,20 @@ def _ai_check_quota(user: sqlite3.Row) -> None:
     finally:
         conn.close()
 
+    if turn_key:
+        with _ai_lock:
+            _ai_turn_seen[turn_key] = time.time()
 
-def _ai_refund(user_id: str) -> None:
-    """上游故障 / 模型没有产出正文时退还额度：失败的请求不该算用户头上。"""
+
+def _ai_refund(user_id: str, turn_id: str | None = None) -> None:
+    """上游故障 / 模型没有产出正文时退还额度：失败的请求不该算用户头上。
+
+    v2.0：同时清掉 turn 去重标记，避免同一轮重试成功后被「已计费」跳过。
+    """
+    turn_key = _ai_turn_key(user_id, turn_id)
     with _ai_lock:
+        if turn_key:
+            _ai_turn_seen.pop(turn_key, None)
         st = _ai_usage.get(user_id)
         if st:
             st["min_count"] = max(0, st["min_count"] - 1)
@@ -1234,6 +1317,7 @@ def _sse(obj: dict) -> str:
 
 
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+_TURN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 
 @app.get("/api/v1/ai/models")
@@ -1310,11 +1394,18 @@ async def ai_chat(request: Request):
         raise ApiError(400, "BAD_REQUEST", "max_tokens 必须是整数")
     max_tokens = max(1, min(max_tokens, AI_MAX_TOKENS_CAP))
 
+    raw_turn_id = body.get("turn_id")
+    turn_id: str | None = None
+    if raw_turn_id is not None:
+        if not isinstance(raw_turn_id, str) or not _TURN_ID_RE.match(raw_turn_id):
+            raise ApiError(400, "BAD_REQUEST", "turn_id 必须是 4-64 位字母数字/_/-")
+        turn_id = raw_turn_id
+
     if not MAGPIE_KEY:
         # 必须在扣额度之前：否则未配置时每调一次就白扣一次次数
         raise ApiError(503, "AI_NOT_CONFIGURED", "云端 AI 服务未配置")
 
-    await run_in_threadpool(_ai_check_quota, user)
+    await run_in_threadpool(_ai_check_quota, user, turn_id)
 
     payload = {"model": target_model, "messages": messages,
                "max_tokens": max_tokens, "stream": stream}
@@ -1328,15 +1419,15 @@ async def ai_chat(request: Request):
             async with httpx.AsyncClient(timeout=timeout) as client:
                 resp = await client.post(url, json=p, headers=headers)
         except httpx.HTTPError:
-            _ai_refund(user["id"])
+            _ai_refund(user["id"], turn_id)
             raise ApiError(502, "AI_UPSTREAM", "云端 AI 服务暂时不可用")
         if resp.status_code != 200:
-            _ai_refund(user["id"])
+            _ai_refund(user["id"], turn_id)
             raise ApiError(502, "AI_UPSTREAM", "云端 AI 服务暂时不可用")
         try:
             return resp.json()
         except Exception:
-            _ai_refund(user["id"])
+            _ai_refund(user["id"], turn_id)
             raise ApiError(502, "AI_UPSTREAM", "云端 AI 服务返回异常")
 
     if not stream:
@@ -1355,7 +1446,7 @@ async def ai_chat(request: Request):
                 usage = obj.get("usage") or {}
 
         if not (message.get("content") or "") and choice.get("finish_reason") == "length":
-            _ai_refund(user["id"])
+            _ai_refund(user["id"], turn_id)
             raise ApiError(502, "AI_TRUNCATED",
                            "模型未产出正文（token 预算被推理占用），请重试或调大 max_tokens")
         return {
@@ -1402,7 +1493,7 @@ async def ai_chat(request: Request):
                 if kind == "error":
                     failed = True
                     if not produced:
-                        _ai_refund(user["id"])
+                        _ai_refund(user["id"], turn_id)
                     yield _sse({"error": {"code": "AI_UPSTREAM",
                                           "message": "云端 AI 服务暂时不可用"}})
                     break
@@ -1423,7 +1514,7 @@ async def ai_chat(request: Request):
                 if isinstance(obj, dict) and obj.get("error"):
                     failed = True
                     if not produced:
-                        _ai_refund(user["id"])
+                        _ai_refund(user["id"], turn_id)
                     yield _sse({"error": {"code": "AI_UPSTREAM",
                                           "message": "云端 AI 服务暂时不可用"}})
                     break
@@ -1439,7 +1530,7 @@ async def ai_chat(request: Request):
                 elif finish == "length" and not produced:
                     # 全是 reasoning、正文 0 字：明确告诉前端，而不是回一个空气泡
                     failed = True
-                    _ai_refund(user["id"])
+                    _ai_refund(user["id"], turn_id)
                     yield _sse({"error": {"code": "AI_TRUNCATED",
                                           "message": "模型未产出正文（token 预算被推理占用），请重试"}})
                     break
@@ -1462,7 +1553,7 @@ async def ai_chat(request: Request):
         if not produced and not failed:
             # 上游"正常"结束（eof / [DONE]）却一个字正文都没有：
             # 不能默默回一个空气泡，额度也要退回去
-            _ai_refund(user["id"])
+            _ai_refund(user["id"], turn_id)
             yield _sse({"error": {"code": "AI_EMPTY",
                                   "message": "模型没有返回正文，请重试"}})
 

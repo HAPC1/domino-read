@@ -1,13 +1,24 @@
-# DominoRead 云存档 API v1.9.0
+# DominoRead 云存档 API v2.0.0
 
-入口：`https://read.hapc.store/api/v1`（Caddy 反代 `127.0.0.1:18300`，cloudflared 回源到 `:80`）
+入口：`https://<你的域名>/api/v1`（反代到 `127.0.0.1:18300`，TLS 可在边缘或自建反代终结）
 
-- 服务：`systemctl {status,restart} domino-api`，代码 `/opt/domino/app.py`，数据 `/var/lib/domino/domino.db`（SQLite WAL）
+- 服务：`systemctl {status,restart} domino-api`，代码目录 `/opt/domino/`，数据 `/var/lib/domino/domino.db`（SQLite WAL）
 - 表结构：`schema.py`（`app.py` 与 `manage.py` 共用，含 `MIGRATIONS`）
 - 配置：`/etc/domino/env`（`chmod 640 root:domino`），云端内置 AI 的 Key 只在这里，**永不下发前端**
-- 内存硬限：`MemoryMax=256M`（`MemoryHigh=200M`）；大请求体串行化 + `--limit-concurrency 8`
+- 内存硬限：`MemoryMax=256M`（`MemoryHigh=200M`）；大请求体串行化 + `--limit-concurrency 128`（多设备 SSE 常连会占并发槽，见 deploy 模板注释）
 - 所有 API 响应带 `Cache-Control: no-store`（浏览器/Cloudflare/SW 都不该缓存；但 **Cache API 不认这个头**，前端 SW 仍必须显式放行 `/api/`）
 - 备份：`domino-backup.timer` 每天 03:30，`/var/backups/domino/`，保留 7 份
+
+## v2.0.0 变更（校方交付版 · 后端）
+
+- `GET /api/v1/auth/config` 新增 `limits`：`{max_book_bytes, max_snapshot_bytes, max_user_content_bytes, ai_max_tokens_cap}`（限额单一来源，前端不再写死 50MB/16MB/5GB）。
+- `POST /api/v1/ai/chat` 接受可选 `turn_id`（4–64 位 `[A-Za-z0-9_-]`）：**同一轮提问只计 1 次额度**（同一 `turn_id` 的附带调用不重复扣）；失败退款同时释放 turn 标记；缺省 `turn_id` 退化为按请求计（兼容旧客户端）。请求体样例：`{"messages":[…],"stream":true,"turn_id":"chat-1712345678-abcd"}`。
+- 登录限速改为双桶：`IP+用户名`（`AUTH_LOGIN_MAX_PER_WINDOW`，默认 10/分）+ 每 IP 总桶（`AUTH_LOGIN_IP_MAX_PER_WINDOW`，默认 60/分），校园网 NAT 下不连坐；`AUTH_REGISTER_MAX_PER_WINDOW` 等均可环境变量配置。
+- 新增 `DELETE /api/v1/books/{book_id}/content`：清空该用户这本书的云端正文，返回 `{ok, deleted}`（回收站彻底清理时调用）。
+- 新增 `api_tokens.expires_at` 列（MIGRATIONS 增量）与 `TOKEN_TTL_DAYS`（默认 0=永不过期）；`require_user` 校验未过期。
+- 所有 API 响应新增安全头：`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Content-Security-Policy: frame-ancestors 'none'`（叠加 no-store）。
+- 部署模板：`deploy/env.example` 补全全部 env 键；`deploy/domino-api.service` 默认 `--limit-concurrency 128`、`MemoryMax=256M`、打开访问日志；新增 `backend/requirements.txt`。
+- 仓库新增 `scripts/check_licenses.py`（零 GPL 扫描）；CI 改为全分支触发并含后端测试与许可扫描；新增测试 `backend/tests/test_v20_backend.py`（21 项）。
 
 ## v1.9.0 变更（后台建号与 UI/UX 落地）
 
@@ -148,7 +159,7 @@ Token 存的是 sha256 哈希；同一用户名下只保留最近 20 个有效�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v1.9.0"}` |
+| GET | `/health` | 免鉴权，`{"status":"ok","db":"wal","version":"v2.0.0"}` |
 | GET | `/auth/config` | 免鉴权，注册开关与用户名/密码长度约束 |
 | POST | `/auth/register` | 开放注册，直接返回 token（受 `MAX_USERS` 与 IP 限速约束） |
 | POST | `/auth/login` | 换 token（`password` 或 `invite_code`） |

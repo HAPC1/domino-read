@@ -1,5 +1,5 @@
 [Unit]
-Description=DominoRead cloud-save API (read.hapc.store /api/v1)
+Description=DominoRead cloud-save API (v2.0 · 校方部署模板)
 Documentation=file:///opt/domino/README.md
 After=network-online.target
 Wants=network-online.target
@@ -15,11 +15,15 @@ Environment=PYTHONUNBUFFERED=1
 Environment=MALLOC_ARENA_MAX=2
 Environment=MALLOC_TRIM_THRESHOLD_=131072
 Environment=MALLOC_MMAP_THRESHOLD_=131072
-ExecStart=/opt/domino/venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 18300 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1 --no-access-log --limit-concurrency 8
+# v2.0 部署要点：
+#  - --limit-concurrency 128：多设备 SSE 长连会占并发槽，50 人（MAX_USERS=50）规模请按设备数上调。
+#  - 打开访问日志（去掉 --no-access-log），否则线上排障无请求日志可看。
+#  - MemoryMax 256M：16MB 快照 JSON 解析峰值较高；容器内存充足时可再上调。
+ExecStart=/opt/domino/venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 18300 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1 --limit-concurrency 128
 Restart=always
 RestartSec=3
-MemoryMax=180M
-MemoryHigh=150M
+MemoryMax=256M
+MemoryHigh=200M
 TasksMax=64
 LimitNOFILE=4096
 NoNewPrivileges=true

@@ -1,4 +1,4 @@
-# DominoRead 后端 v1.5.0 · 安装与还原
+# DominoRead 后端 v2.0.0 · 安装与还原
 
 线上实例：`https://read.hapc.store/api/v1`（单 worker FastAPI + SQLite WAL，`MemoryMax=180M`）
 

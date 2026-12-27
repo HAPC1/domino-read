@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     token_hash  TEXT UNIQUE NOT NULL,
     device_name TEXT,
     created_at  INTEGER NOT NULL,
-    revoked_at  INTEGER
+    revoked_at  INTEGER,
+    expires_at  INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_tokens_user ON api_tokens(user_id);
 
@@ -86,4 +87,5 @@ MIGRATIONS = (
     "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE users ADD COLUMN max_content_bytes INTEGER",
     "ALTER TABLE users ADD COLUMN ai_daily_limit INTEGER",
+    "ALTER TABLE api_tokens ADD COLUMN expires_at INTEGER",
 )
