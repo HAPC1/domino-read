@@ -1833,7 +1833,7 @@ export const InspirationCanvas = forwardRef<
       }}
       className={`${
         landscapeActive
-          ? 'fixed top-0 left-0 z-50 overflow-hidden select-none touch-none'
+          ? 'fixed top-0 left-0 z-[70] overflow-hidden select-none touch-none'
           : 'relative w-full h-dvh overflow-hidden select-none touch-none'
       }`}
       style={{
@@ -1879,17 +1879,40 @@ export const InspirationCanvas = forwardRef<
         }}
       />
 
+      {/* Landscape-mode dedicated 1-tap exit pill (always reachable, never covered by bottom dock) */}
+      {landscapeActive && (
+        <button
+          type="button"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={toggleLandscape}
+          className="fixed z-30 h-9 px-3.5 rounded-full border backdrop-blur-md text-xs font-semibold inline-flex items-center gap-1.5 active:scale-95 transition"
+          style={{
+            top: '14px',
+            left: 'max(var(--safe-top), 14px)',
+            backgroundColor: 'var(--text)',
+            color: 'var(--surface)',
+            borderColor: 'var(--border-strong)',
+            boxShadow: 'var(--panel-shadow)',
+          }}
+          title="退出横屏"
+          aria-label="退出横屏"
+        >
+          <Minimize2 className="w-3.5 h-3.5" />
+          <span>退出横屏</span>
+        </button>
+      )}
+
       {/* Subtle Mode & Lens Status Indicator (Quiet Chrome: hidden while manipulating so backdrop-blur stops compositing) */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className={`fixed left-1/2 -translate-x-1/2 z-20 px-3 sm:px-3.5 py-1.5 rounded-full border backdrop-blur-md text-[11px] font-medium flex items-center gap-2 shadow-sm pointer-events-none max-w-[calc(100vw-24px)] transition-opacity duration-150 ${
+        className={`fixed left-1/2 -translate-x-1/2 z-20 px-3 sm:px-3.5 py-1.5 rounded-full border backdrop-blur-md text-[11px] font-medium flex items-center gap-2 shadow-sm pointer-events-none ${
+          landscapeActive ? 'max-w-[calc(100%-260px)]' : 'max-w-[calc(100vw-24px)]'
+        } transition-opacity duration-150 ${
           isManipulating || Boolean(activeDraftStroke) ? 'opacity-0 invisible' : 'opacity-100'
         }`}
         style={{
-          top: 'max(var(--safe-top), 14px)',
-          backgroundColor: darkMode
-            ? 'rgba(22,22,26,0.82)'
-            : 'rgba(255,255,255,0.86)',
+          top: landscapeActive ? '14px' : 'max(var(--safe-top), 14px)',
+          backgroundColor: 'color-mix(in srgb, var(--surface) 92%, transparent)',
           borderColor: 'var(--border-strong)',
         }}
       >
@@ -3167,17 +3190,28 @@ export const InspirationCanvas = forwardRef<
         </div>
       )}
 
-      {/* E. Minimal Hardware Undo/Redo + Zoom & Recenter Pill (top-right on narrow mobile so bottom console & dock stay 100% clear; bottom-right on tablet/desktop) */}
+      {/* E. Minimal Hardware Undo/Redo + Zoom & Recenter Pill (top-right on narrow mobile & landscape so bottom console & dock stay 100% clear; bottom-right on tablet/desktop) */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className={`fixed right-3 sm:right-5 z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-full border backdrop-blur-md text-[10.5px] font-mono tabular-nums top-[54px] md:top-auto md:bottom-[20px] transition-opacity duration-150 ${
+        className={`fixed z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-full border backdrop-blur-md text-[10.5px] font-mono tabular-nums ${
+          landscapeActive
+            ? ''
+            : 'right-3 sm:right-5 top-[54px] md:top-auto md:bottom-[20px]'
+        } transition-opacity duration-150 ${
           keyboardOpen || isManipulating || Boolean(activeDraftStroke)
             ? 'opacity-0 pointer-events-none'
             : 'opacity-100'
         }`}
         style={{
-          marginTop: 'var(--safe-top)',
-          marginBottom: 'var(--safe-bottom)',
+          ...(landscapeActive
+            ? {
+                top: '14px',
+                right: 'max(var(--safe-bottom), 14px)',
+              }
+            : {
+                marginTop: 'var(--safe-top)',
+                marginBottom: 'var(--safe-bottom)',
+              }),
           backgroundColor: 'color-mix(in srgb, var(--surface) 92%, transparent)',
           borderColor: 'var(--border-strong)',
           boxShadow: 'var(--panel-shadow), var(--rim)',
@@ -3260,7 +3294,11 @@ export const InspirationCanvas = forwardRef<
 
       {/* Empty Canvas Gentle Invitation */}
       {nodes.length === 0 && (
-        <div className="pointer-events-none fixed inset-0 flex flex-col items-center justify-center text-center px-6 pb-24">
+        <div
+          className={`pointer-events-none fixed inset-0 flex flex-col items-center justify-center text-center px-6 ${
+            landscapeActive ? 'pb-6' : 'pb-24'
+          }`}
+        >
           <p className="text-sm font-medium opacity-75">全局无限灵感画幕已就绪</p>
           <p
             className="text-xs max-w-xs mt-1.5 leading-relaxed"

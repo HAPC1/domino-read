@@ -217,7 +217,6 @@ export function BookshelfView() {
         title: parsed.title,
         author: parsed.author,
         format: parsed.format,
-        fileBlob: file,
         coverDataUrl: parsed.coverDataUrl,
         chapters: parsed.chapters,
         totalChars: parsed.totalChars,

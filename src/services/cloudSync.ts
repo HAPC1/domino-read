@@ -817,7 +817,6 @@ export async function downloadAndApplyCloudSnapshot(): Promise<DownloadedCloudSn
             sanitizedBooks.push({
               ...b,
               chapters: canKeepLocalChapters ? prev!.chapters : incomingChapters,
-              fileBlob: prev?.fileBlob,
               coverDataUrl: safeCover,
               cloudCoverDataUrl:
                 safeCloudCover ?? sanitizeImageDataUrl(prev?.cloudCoverDataUrl),
