@@ -38,6 +38,7 @@ import { db } from '../../db/schema';
 import {
   clearAllCanvasStrokes,
   deletePuzzleAndUnlinkDomino,
+  getAllActiveHighlights,
   saveDistilledUserMemories,
   saveSnapshotDetail,
   softDeleteCanvasEdge,
@@ -50,6 +51,7 @@ import {
   upsertCanvasStroke,
 } from '../../db/repository';
 import {
+  createAITurnId,
   distillUserPreferences,
   generateBookSummaryFromPuzzles,
   summarizeDailyThought,
@@ -62,6 +64,7 @@ import type {
 } from '../../services/canvasAdvisor';
 import { findRelatedCrossBookPuzzles } from '../../services/rag';
 import { playDominoClack, playPuzzleDropThud } from '../../services/sound';
+import { recordDiagnostic } from '../../services/storageGuard';
 import { useAppStore } from '../../store/useAppStore';
 import type {
   BookRecord,
@@ -226,25 +229,40 @@ export function CardsView() {
   const [distillingMemory, setDistillingMemory] = useState(false);
 
   const loadAll = useCallback(async () => {
-    const [cardList, bookList, puzzleList, memList, planList, tileList] = await Promise.all([
-      db.dailyThoughtSnapshots.orderBy('dateKey').reverse().toArray(),
-      db.books.toArray(),
-      db.puzzles.orderBy('createdAt').reverse().toArray(),
-      db.userMemories.orderBy('updatedAt').reverse().toArray(),
-      db.readingPlans.toArray(),
-      db.dominoTiles.toArray(),
-    ]);
-    setCards(cardList);
+    const [cardList, bookList, puzzleList, memList, planList, tileList, activeHighlights] =
+      await Promise.all([
+        db.dailyThoughtSnapshots.orderBy('dateKey').reverse().toArray(),
+        db.books.toArray(),
+        db.puzzles.orderBy('createdAt').reverse().toArray(),
+        db.userMemories.orderBy('updatedAt').reverse().toArray(),
+        db.readingPlans.toArray(),
+        db.dominoTiles.toArray(),
+        getAllActiveHighlights(),
+      ]);
+    const hlByDate = new Map<string, typeof activeHighlights>();
+    for (const h of activeHighlights) {
+      const arr = hlByDate.get(h.dateKey) ?? [];
+      arr.push(h);
+      hlByDate.set(h.dateKey, arr);
+    }
+    const activeCards = cardList
+      .filter((c) => !c.deletedAt)
+      .map((c) => ({
+        ...c,
+        highlights: hlByDate.get(c.dateKey) ?? [],
+      }));
+    setCards(activeCards);
     const activeBooks = bookList.filter((b) => !b.deletedAt);
+    const activePuzzles = puzzleList.filter((p) => !p.deletedAt);
     setBooks(activeBooks);
-    setPuzzles(puzzleList);
+    setPuzzles(activePuzzles);
     setMemories(memList);
     const activePlans = planList.filter((p) => !p.deletedAt);
     const activePlanIds = new Set(activePlans.map((p) => p.id));
     setDominoPlans(activePlans);
     setDominoTiles(tileList.filter((t) => activePlanIds.has(t.planId)));
 
-    const syncedCanvas = await syncPuzzlesToGlobalCanvas(puzzleList);
+    const syncedCanvas = await syncPuzzlesToGlobalCanvas(activePuzzles);
     canvasStateRef.current = {
       nodes: syncedCanvas.nodes,
       edges: syncedCanvas.edges,
@@ -728,7 +746,7 @@ export function CardsView() {
     setEditingPuzzle(false);
     setConfirmDeletePuzzle(false);
     await loadAll();
-    showToast('已删除该思考拼图');
+    showToast('已移入回收站，随时可在设置里恢复');
   }
 
   function handleJumpToSource(
@@ -761,7 +779,7 @@ export function CardsView() {
   }
 
   async function handleDigest() {
-    if (!selected) return;
+    if (!selected || selected.sealed) return;
     const targetCardId = selected.id;
     setDigesting(true);
     try {
@@ -769,6 +787,7 @@ export function CardsView() {
         aiConfig,
         selected.highlights.map((h) => h.text),
         selected.aiChatSnapshot,
+        createAITurnId('digest'),
       );
       if (selected?.id !== targetCardId) return;
       if (res) {
@@ -779,10 +798,10 @@ export function CardsView() {
           selected.highlights[0]?.text.slice(0, 18) || '今日精读与对话复盘',
         );
         setSummary(
-          `• 今日累计阅读 ${selected.readingWords} 字，记录 ${selected.highlights.length} 条摘录\n• 与 AI 完成 ${Math.floor(selected.aiChatSnapshot.length / 2)} 轮深度对话\n• 填入个人 API Key 后可由大模型自动提炼`,
+          `• 今日累计阅读 ${selected.readingWords} 字，记录 ${selected.highlights.length} 条摘录\n• 与 AI 完成 ${Math.floor(selected.aiChatSnapshot.length / 2)} 轮深度对话`,
         );
       }
-      showToast('提炼完成，可微调后点击封存');
+      showToast('提炼完成，微调后点「保存并封存」就行');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '提炼失败');
     } finally {
@@ -792,24 +811,34 @@ export function CardsView() {
 
   async function handleSave() {
     if (!selected) return;
+    if (selected.sealed) {
+      showToast('这张卡片已经封存啦，标题、摘要和感想已锁定');
+      return;
+    }
     const snapCopy = selected;
     const savedHeadline = headline.trim() || `${selected.dateKey} 思考卡片`;
-    await saveSnapshotDetail(selected.id, {
-      headline: savedHeadline,
-      aiSummary: summary,
-      userReflection: reflection,
-      sealed: true,
-    });
+    try {
+      await saveSnapshotDetail(selected.id, {
+        headline: savedHeadline,
+        aiSummary: summary,
+        userReflection: reflection,
+        sealed: true,
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '保存失败');
+      return;
+    }
     setSelected(null);
     await loadAll();
     showToast('今日思考卡片已封存');
 
-    // Async User RAG preference distillation on daily settlement
+    // Async User RAG preference distillation on daily settlement (with single turn_id)
     void distillUserPreferences(
       aiConfig,
       savedHeadline,
       snapCopy.highlights.map((h) => h.text),
       snapCopy.aiChatSnapshot,
+      createAITurnId('seal'),
     )
       .then(async (items) => {
         if (items.length > 0) {
@@ -2463,8 +2492,12 @@ export function CardsView() {
                     const next = !prev;
                     try {
                       localStorage.setItem('domino_cards_density_v1', next ? 'compact' : 'cozy');
-                    } catch {
-                      // ignore
+                    } catch (err) {
+                      recordDiagnostic(
+                        'warn',
+                        'cards.storage',
+                        `Failed to persist card density: ${err instanceof Error ? err.message : 'unknown'}`,
+                      );
                     }
                     return next;
                   });
@@ -2705,6 +2738,20 @@ export function CardsView() {
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {selected.sealed && (
+                <div
+                  className="rounded-2xl px-3.5 py-2.5 text-xs flex items-center gap-2 border"
+                  style={{
+                    backgroundColor: 'var(--tint-matcha-soft)',
+                    borderColor: 'var(--border)',
+                    color: 'var(--tint-matcha-ink)',
+                  }}
+                >
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                  <span>这张卡片已封存（标题、摘要和感想已锁定）；你仍然可以在书里继续新增划线。</span>
+                </div>
+              )}
+
               <div className="space-y-1.5">
                 <label
                   className="text-xs font-medium"
@@ -2714,8 +2761,9 @@ export function CardsView() {
                 </label>
                 <input
                   value={headline}
+                  disabled={Boolean(selected.sealed)}
                   onChange={(e) => setHeadline(e.target.value)}
-                  className="input-field w-full px-3 py-2 rounded-xl text-sm"
+                  className="input-field w-full px-3 py-2 rounded-xl text-sm disabled:opacity-70"
                 />
               </div>
 
@@ -2727,21 +2775,24 @@ export function CardsView() {
                   >
                     AI 思考摘要
                   </label>
-                  <button
-                    type="button"
-                    disabled={digesting}
-                    onClick={() => void handleDigest()}
-                    className="btn-primary px-2.5 py-1 rounded-lg text-xs font-medium inline-flex items-center gap-1 disabled:opacity-50"
-                  >
-                    <Sparkles className="w-3 h-3" />
-                    <span>{digesting ? '提炼中...' : 'AI 提炼'}</span>
-                  </button>
+                  {!selected.sealed && (
+                    <button
+                      type="button"
+                      disabled={digesting}
+                      onClick={() => void handleDigest()}
+                      className="btn-brand px-2.5 py-1 rounded-lg text-xs font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>{digesting ? '提炼中...' : 'AI 提炼'}</span>
+                    </button>
+                  )}
                 </div>
                 <textarea
                   rows={3}
                   value={summary}
+                  disabled={Boolean(selected.sealed)}
                   onChange={(e) => setSummary(e.target.value)}
-                  className="input-field w-full px-3 py-2 rounded-xl text-xs leading-relaxed"
+                  className="input-field w-full px-3 py-2 rounded-xl text-xs leading-relaxed disabled:opacity-70"
                 />
               </div>
 
@@ -2755,8 +2806,9 @@ export function CardsView() {
                 <textarea
                   rows={2}
                   value={reflection}
+                  disabled={Boolean(selected.sealed)}
                   onChange={(e) => setReflection(e.target.value)}
-                  className="input-field w-full px-3 py-2 rounded-xl text-xs leading-relaxed"
+                  className="input-field w-full px-3 py-2 rounded-xl text-xs leading-relaxed disabled:opacity-70"
                 />
               </div>
 
@@ -2912,13 +2964,26 @@ export function CardsView() {
                   <span>分享图</span>
                 </button>
               </div>
-              <button
-                type="button"
-                onClick={() => void handleSave()}
-                className="btn-primary px-4 py-2 rounded-xl text-xs font-medium"
-              >
-                保存并封存
-              </button>
+              {selected.sealed ? (
+                <span
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1"
+                  style={{
+                    backgroundColor: 'var(--tint-matcha-soft)',
+                    color: 'var(--tint-matcha-ink)',
+                  }}
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>已封存</span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleSave()}
+                  className="btn-brand px-4 py-2 rounded-xl text-xs font-semibold"
+                >
+                  保存并封存
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -3053,9 +3118,9 @@ export function CardsView() {
                         type="button"
                         onClick={() => void handleDeletePuzzle()}
                         className="px-3 py-1.5 rounded-xl text-xs font-medium text-white"
-                        style={{ backgroundColor: '#c95b50' }}
+                        style={{ backgroundColor: 'var(--semantic-danger)' }}
                       >
-                        确认删除
+                        确认移入回收站（1 块拼图，可恢复）
                       </button>
                       <button
                         type="button"
@@ -3336,9 +3401,9 @@ export function CardsView() {
                         type="button"
                         onClick={() => void handleDeletePuzzle()}
                         className="px-3 py-1.5 rounded-xl text-xs font-medium text-white"
-                        style={{ backgroundColor: '#c95b50' }}
+                        style={{ backgroundColor: 'var(--semantic-danger)' }}
                       >
-                        确认删除
+                        确认移入回收站（1 块拼图，可恢复）
                       </button>
                       <button
                         type="button"

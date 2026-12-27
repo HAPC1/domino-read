@@ -1,12 +1,28 @@
 import { create } from 'zustand';
 import { DEFAULT_ACTIVE_READING_SKILLS } from '../data/readingSkills';
 import { cloud, type CloudMeta, type UserCapabilities } from '../lib/domino-cloud';
-import type { AIConfig, ReadingSkill } from '../types/domino';
+import { recordDiagnostic } from '../services/storageGuard';
+import {
+  DEFAULT_DAILY_GOAL,
+  type AIConfig,
+  type CloudSyncedSettings,
+  type ReadingSkill,
+} from '../types/domino';
 
-export type TabKey = 'bookshelf' | 'reader' | 'domino' | 'cards' | 'settings' | 'paper_ai' | 'admin';
+export type TabKey = 'bookshelf' | 'reader' | 'domino' | 'cards' | 'settings' | 'paper_ai';
 export type UsageMode = 'unset' | 'local' | 'cloud';
 export type PageMode = 'curl' | 'slide' | 'scroll';
 export type PaperTheme = 'auto' | 'snow' | 'fog' | 'sage' | 'parchment' | 'ink';
+
+export { DEFAULT_DAILY_GOAL };
+export const DEFAULT_BYOK_MODEL = 'gpt-4o-mini';
+
+export interface IndexingStatus {
+  active: boolean;
+  done: number;
+  total: number;
+  title: string;
+}
 
 export interface ReaderJumpTarget {
   bookId: string;
@@ -22,6 +38,39 @@ export const CLOUD_LAST_SYNC_KEY = 'domino.cloud.lastSyncAt';
 export const CLOUD_PENDING_KEY = 'domino.cloud.pending';
 export const USAGE_MODE_KEY = 'domino_read_usage_mode_v1';
 export const LOCAL_BANNER_KEY = 'domino_read_local_banner_dismissed_v1';
+export const LOW_POWER_MODE_KEY = 'domino_read_low_power_v1';
+
+function safeSetLocalStorage(key: string, value: string, scope: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch (err) {
+    recordDiagnostic(
+      'warn',
+      scope,
+      `localStorage.setItem(${key}) failed: ${err instanceof Error ? err.message : 'unknown'}`,
+    );
+  }
+}
+
+function safeRemoveLocalStorage(key: string, scope: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch (err) {
+    recordDiagnostic(
+      'warn',
+      scope,
+      `localStorage.removeItem(${key}) failed: ${err instanceof Error ? err.message : 'unknown'}`,
+    );
+  }
+}
+
+function loadInitialLowPowerMode(): boolean {
+  try {
+    return localStorage.getItem(LOW_POWER_MODE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
 
 function loadInitialLocalBannerDismissed(): boolean {
   try {
@@ -56,10 +105,10 @@ function createDefaultAIConfig(): AIConfig {
   return {
     baseUrl: 'https://api.openai.com/v1',
     apiKey: '',
-    model: 'gpt-4o-mini',
+    model: DEFAULT_BYOK_MODEL,
     fastModel: '',
     embeddingModel: '',
-    dailyGoal: 1500,
+    dailyGoal: DEFAULT_DAILY_GOAL,
     persona: 'editor',
     replyLength: 'standard',
     antiSpoiler: true,
@@ -123,11 +172,7 @@ function loadInitialSkills(): ReadingSkill[] {
 }
 
 function persistSkills(skills: ReadingSkill[]) {
-  try {
-    localStorage.setItem(SKILLS_KEY, JSON.stringify(skills));
-  } catch {
-    // ignore
-  }
+  safeSetLocalStorage(SKILLS_KEY, JSON.stringify(skills), 'store.skills');
 }
 
 interface AppState {
@@ -157,11 +202,18 @@ interface AppState {
   cloudMeta: CloudMeta | null;
   cloudHasConflict: boolean;
   cloudPending: boolean;
+  cloudOverBudget: boolean;
+  indexingStatus: IndexingStatus | null;
+  lowPowerMode: boolean;
   usageMode: UsageMode;
   localBannerDismissed: boolean;
   capabilities: UserCapabilities | null;
   realtimeConnected: boolean;
   setRealtimeConnected: (connected: boolean) => void;
+  setCloudOverBudget: (overBudget: boolean) => void;
+  setIndexingStatus: (status: IndexingStatus | null) => void;
+  toggleLowPowerMode: () => void;
+  applySyncedSettings: (settings?: CloudSyncedSettings) => void;
   setTab: (tab: TabKey) => void;
   setUsageMode: (mode: UsageMode) => void;
   dismissLocalBanner: () => void;
@@ -227,30 +279,62 @@ export const useAppStore = create<AppState>((set) => ({
   cloudMeta: null,
   cloudHasConflict: false,
   cloudPending: loadInitialCloudPending(),
+  cloudOverBudget: false,
+  indexingStatus: null,
+  lowPowerMode: loadInitialLowPowerMode(),
   usageMode: loadInitialUsageMode(),
   localBannerDismissed: loadInitialLocalBannerDismissed(),
   capabilities: null,
   realtimeConnected: false,
   setRealtimeConnected: (realtimeConnected) => set({ realtimeConnected }),
+  setCloudOverBudget: (cloudOverBudget) => set({ cloudOverBudget }),
+  setIndexingStatus: (indexingStatus) => set({ indexingStatus }),
+  toggleLowPowerMode: () =>
+    set((s) => {
+      const next = !s.lowPowerMode;
+      safeSetLocalStorage(LOW_POWER_MODE_KEY, next ? '1' : '0', 'store.lowPower');
+      return { lowPowerMode: next };
+    }),
+  applySyncedSettings: (settings) => {
+    if (!settings) return;
+    set((s) => {
+      const nextSkills =
+        Array.isArray(settings.readingSkills) && settings.readingSkills.length > 0
+          ? settings.readingSkills
+          : s.readingSkills;
+      if (nextSkills !== s.readingSkills) {
+        persistSkills(nextSkills);
+      }
+      const nextDailyGoal =
+        typeof settings.dailyGoal === 'number' &&
+        Number.isFinite(settings.dailyGoal) &&
+        settings.dailyGoal >= 100
+          ? Math.round(settings.dailyGoal)
+          : s.aiConfig.dailyGoal;
+      const nextAIConfig =
+        nextDailyGoal !== s.aiConfig.dailyGoal
+          ? { ...s.aiConfig, dailyGoal: nextDailyGoal }
+          : s.aiConfig;
+      if (nextAIConfig !== s.aiConfig) {
+        safeSetLocalStorage(AI_CONFIG_KEY, JSON.stringify(nextAIConfig), 'store.aiConfig');
+      }
+      return {
+        readingSkills: nextSkills,
+        aiConfig: nextAIConfig,
+      };
+    });
+  },
   setTab: (tab) => set({ tab, immersiveReader: false, shelfCatalogOpen: false }),
   setUsageMode: (usageMode) => {
-    try {
-      if (usageMode === 'unset') {
-        localStorage.removeItem(USAGE_MODE_KEY);
-      } else {
-        localStorage.setItem(USAGE_MODE_KEY, usageMode);
-      }
-    } catch {
-      // ignore
+    if (usageMode === 'unset') {
+      safeRemoveLocalStorage(USAGE_MODE_KEY, 'store.usageMode');
+    } else {
+      safeSetLocalStorage(USAGE_MODE_KEY, usageMode, 'store.usageMode');
     }
     set({ usageMode });
   },
   dismissLocalBanner: () => {
-    try {
-      localStorage.setItem(LOCAL_BANNER_KEY, '1');
-    } catch {
-      // ignore
-    }
+    safeSetLocalStorage(LOCAL_BANNER_KEY, '1', 'store.banner');
     set({ localBannerDismissed: true });
   },
   setCapabilities: (capabilities) => set({ capabilities }),
@@ -261,56 +345,42 @@ export const useAppStore = create<AppState>((set) => ({
   setCloudMeta: (cloudMeta) => set({ cloudMeta }),
   setCloudHasConflict: (cloudHasConflict) => set({ cloudHasConflict }),
   setCloudPending: (cloudPending) => {
-    try {
-      if (cloudPending) {
-        localStorage.setItem(CLOUD_PENDING_KEY, '1');
-      } else {
-        localStorage.removeItem(CLOUD_PENDING_KEY);
-      }
-    } catch {
-      // ignore
+    if (cloudPending) {
+      safeSetLocalStorage(CLOUD_PENDING_KEY, '1', 'store.cloudPending');
+    } else {
+      safeRemoveLocalStorage(CLOUD_PENDING_KEY, 'store.cloudPending');
     }
     set({ cloudPending });
   },
   markCloudSynced: (meta) => {
-    try {
-      localStorage.setItem(CLOUD_LAST_SYNC_KEY, String(Date.now()));
-      localStorage.removeItem(CLOUD_PENDING_KEY);
-    } catch {
-      // ignore
-    }
+    safeSetLocalStorage(CLOUD_LAST_SYNC_KEY, String(Date.now()), 'store.cloudSync');
+    safeRemoveLocalStorage(CLOUD_PENDING_KEY, 'store.cloudSync');
     set((s) => ({
       cloudPending: false,
       cloudHasConflict: false,
+      cloudOverBudget: false,
       cloudMeta: meta !== undefined ? meta : s.cloudMeta,
     }));
   },
   resetCloudState: () => {
-    try {
-      localStorage.removeItem(CLOUD_LAST_SYNC_KEY);
-      localStorage.removeItem(CLOUD_PENDING_KEY);
-    } catch {
-      // ignore
-    }
+    safeRemoveLocalStorage(CLOUD_LAST_SYNC_KEY, 'store.cloudReset');
+    safeRemoveLocalStorage(CLOUD_PENDING_KEY, 'store.cloudReset');
     set((s) => ({
       cloudLoggedIn: false,
       cloudMeta: null,
       cloudHasConflict: false,
       cloudPending: false,
+      cloudOverBudget: false,
+      indexingStatus: null,
       capabilities: null,
       realtimeConnected: false,
       usageMode: s.usageMode === 'cloud' ? 'local' : s.usageMode,
-      tab: s.tab === 'admin' ? 'bookshelf' : s.tab,
     }));
   },
   toggleDarkMode: () =>
     set((s) => {
       const next = !s.darkMode;
-      try {
-        localStorage.setItem(THEME_KEY, next ? 'dark' : 'light');
-      } catch {
-        // ignore
-      }
+      safeSetLocalStorage(THEME_KEY, next ? 'dark' : 'light', 'store.theme');
       return { darkMode: next };
     }),
   setFontSize: (fontSize) =>
@@ -335,11 +405,7 @@ export const useAppStore = create<AppState>((set) => ({
   toggleImmersiveReader: () =>
     set((s) => ({ immersiveReader: !s.immersiveReader })),
   setAIConfig: (aiConfig) => {
-    try {
-      localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(aiConfig));
-    } catch {
-      // ignore
-    }
+    safeSetLocalStorage(AI_CONFIG_KEY, JSON.stringify(aiConfig), 'store.aiConfig');
     set({ aiConfig });
   },
   addReadingSkill: (skill) =>

@@ -1,5 +1,5 @@
 import MiniSearch from 'minisearch';
-import { db } from '../db/schema';
+import { db, runWithoutDirtyTracking } from '../db/schema.ts';
 import type {
   AIConfig,
   BookChunk,
@@ -12,12 +12,12 @@ import {
   rankByBM25,
   rankHybridBM25AndVector,
   tokenizeText,
-} from '../utils/tokenizer';
+} from '../utils/tokenizer.ts';
 import {
   buildBookChunks,
   type RagWorkerResponse,
-} from '../workers/ragWorker';
-import { requestEmbeddings } from './ai';
+} from '../workers/ragWorker.ts';
+import { requestEmbeddings } from './ai.ts';
 
 export type QueryIntent = 'book_fact' | 'past_thought' | 'hybrid';
 
@@ -128,7 +128,9 @@ export async function indexBookInBackground(
   activeIndexing.add(book.id);
 
   try {
-    await db.books.update(book.id, { ragStatus: 'indexing' });
+    await runWithoutDirtyTracking(async () => {
+      await db.books.update(book.id, { ragStatus: 'indexing' });
+    });
     const chunks = await runWorkerChunking(book);
 
     // Optional BYOK embedding generation in batches of 20
@@ -152,23 +154,27 @@ export async function indexBookInBackground(
       }
     }
 
-    await db.transaction('rw', db.bookChunks, db.books, async () => {
-      const stillExists = await db.books.get(book.id);
-      if (!stillExists || stillExists.deletedAt) return;
-      await db.bookChunks.where('bookId').equals(book.id).delete();
-      if (chunks.length > 0) {
-        await db.bookChunks.bulkPut(chunks);
-      }
-      await db.books.update(book.id, {
-        ragStatus: 'ready',
-        updatedAt: Date.now(),
+    await runWithoutDirtyTracking(async () => {
+      await db.transaction('rw', db.bookChunks, db.books, async () => {
+        const stillExists = await db.books.get(book.id);
+        if (!stillExists || stillExists.deletedAt) return;
+        await db.bookChunks.where('bookId').equals(book.id).delete();
+        if (chunks.length > 0) {
+          await db.bookChunks.bulkPut(chunks);
+        }
+        await db.books.update(book.id, {
+          ragStatus: 'ready',
+          updatedAt: Date.now(),
+        });
       });
     });
 
     bookSearchIndexCache.delete(book.id);
     return chunks.length;
   } catch (err) {
-    await db.books.update(book.id, { ragStatus: 'error' }).catch(() => {});
+    await runWithoutDirtyTracking(async () => {
+      await db.books.update(book.id, { ragStatus: 'error' }).catch(() => {});
+    });
     throw err;
   } finally {
     activeIndexing.delete(book.id);
@@ -233,7 +239,7 @@ export async function searchPuzzles(
   topK = 3,
   queryEmbedding?: number[] | null,
 ): Promise<Puzzle[]> {
-  const puzzles = await db.puzzles.toArray();
+  const puzzles = (await db.puzzles.toArray()).filter((p) => !p.deletedAt);
   if (puzzles.length === 0) return [];
   const ranked = rankHybridBM25AndVector(
     query,
@@ -262,7 +268,7 @@ export function findRelatedCrossBookPuzzles(
   allPuzzles: Puzzle[],
   topK = 3,
 ): RelatedPuzzleMatch[] {
-  const candidates = allPuzzles.filter((p) => p.id !== target.id);
+  const candidates = allPuzzles.filter((p) => p.id !== target.id && !p.deletedAt);
   if (candidates.length === 0) return [];
 
   const query = [

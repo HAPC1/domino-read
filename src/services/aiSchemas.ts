@@ -41,8 +41,3 @@ export const ChapterOutlineSchema = z.object({
   summary: z.string().trim().optional(),
   keyPoints: cleanStringArray.optional().default([]),
 });
-
-export type DailyDigestPayload = z.infer<typeof DailyDigestSchema>;
-export type DistilledPuzzlePayload = z.infer<typeof DistilledPuzzleSchema>;
-export type UserPreferencesPayload = z.infer<typeof UserPreferencesSchema>;
-export type ChapterOutlinePayload = z.infer<typeof ChapterOutlineSchema>;

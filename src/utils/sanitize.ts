@@ -189,3 +189,13 @@ export function sanitizeReadingSkills(raw: unknown): ReadingSkill[] | undefined 
   }
   return cleaned.length > 0 ? cleaned : undefined;
 }
+
+export function isRecordWithId(row: unknown): row is Record<string, unknown> & { id: string } {
+  return Boolean(
+    row &&
+      typeof row === 'object' &&
+      !Array.isArray(row) &&
+      typeof (row as Record<string, unknown>).id === 'string' &&
+      ((row as Record<string, unknown>).id as string).trim().length > 0,
+  );
+}

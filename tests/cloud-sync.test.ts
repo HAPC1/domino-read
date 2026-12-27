@@ -23,9 +23,16 @@ Object.defineProperty(globalThis, 'localStorage', {
 const {
   CloudError,
   DominoCloud,
+  SNAPSHOT_SCHEMA_VERSION,
+  SNAPSHOT_TABLES,
+  buildSnapshot,
   contentKeyFor,
+  createAITurnId,
   decodeText,
+  getCachedCloudLimits,
+  setCachedCloudLimits,
   slimPayload,
+  summarizeSnapshot,
 } = await import('../src/lib/domino-cloud.ts');
 
 describe('DominoCloud SDK & Sync Contract', () => {
@@ -281,6 +288,113 @@ describe('DominoCloud SDK & Sync Contract', () => {
           return true;
         },
       );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('caches limits from /auth/config, stamps schemaVersion & unified summary, and sends turn_id & DELETE content (v2.0 contract)', async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      let capturedChatBody: Record<string, unknown> | null = null;
+      let deletedPath: string | null = null;
+
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        if (u.endsWith('/auth/config')) {
+          return new Response(
+            JSON.stringify({
+              register_enabled: true,
+              max_users: 100,
+              username_min: 3,
+              username_max: 24,
+              password_min: 8,
+              password_max: 128,
+              limits: {
+                max_book_bytes: 20 * 1024 * 1024,
+                max_snapshot_bytes: 2048,
+                max_user_content_bytes: 500 * 1024 * 1024,
+                ai_max_tokens_cap: 4096,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (u.endsWith('/ai/chat')) {
+          capturedChatBody = JSON.parse(String(init?.body ?? '{}'));
+          const sse = 'data: {"choices":[{"delta":{"content":"你好"}}]}\n\ndata: [DONE]\n\n';
+          return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        }
+        if (u.includes('/books/') && init?.method === 'DELETE') {
+          deletedPath = u;
+          return new Response(JSON.stringify({ ok: true, deleted: 1 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      const c = new DominoCloud('/api/v1');
+      await c.authConfig();
+      const limits = getCachedCloudLimits();
+      assert.equal(limits.max_book_bytes, 20 * 1024 * 1024);
+      assert.equal(limits.max_snapshot_bytes, 2048);
+      assert.equal(limits.ai_max_tokens_cap, 4096);
+
+      // slimPayload defaults to cached max_snapshot_bytes (2048)
+      const hugePayload = { books: [{ id: 'b1', title: 'X'.repeat(3000) }] };
+      assert.equal(slimPayload(hugePayload).overBudget, true);
+
+      // Reset to defaults for clean state
+      setCachedCloudLimits(null);
+
+      // buildSnapshot emits schemaVersion=2, all 10 SNAPSHOT_TABLES, and unified summarizeSnapshot metrics
+      const fakeDb: Record<string, { toArray: () => Promise<unknown[]> }> = {};
+      for (const t of SNAPSHOT_TABLES) {
+        fakeDb[t] = { toArray: async () => [] };
+      }
+      fakeDb.books = {
+        toArray: async () => [
+          { id: 'b1', totalChars: 12345, deletedAt: null },
+          { id: 'b_del', totalChars: 99999, deletedAt: 1000 },
+        ],
+      };
+      fakeDb.puzzles = {
+        toArray: async () => [
+          { id: 'p1', aiSummary: '好观点', deletedAt: null },
+          { id: 'p_del', aiSummary: '已删除', deletedAt: 1000 },
+        ],
+      };
+      const built = await buildSnapshot(fakeDb);
+      assert.equal(built.payload.schemaVersion, SNAPSHOT_SCHEMA_VERSION);
+      assert.equal(built.summary.books, 1);
+      assert.equal(built.summary.chars, 12345);
+      assert.equal(built.summary.puzzles, 1);
+      assert.equal(built.summary.notes, 1);
+      assert.deepEqual(
+        built.summary,
+        summarizeSnapshot({
+          books: built.payload.books as unknown[],
+          puzzles: built.payload.puzzles as unknown[],
+          readingPlans: [],
+          dominoTiles: [],
+        }),
+      );
+
+      // chat() attaches valid turn_id and clamps max_tokens to server cap
+      const turnId = createAITurnId('chat');
+      const reply = await c.chat([{ role: 'user', content: 'hi' }], {
+        turnId,
+        maxTokens: 99999,
+      });
+      assert.equal(reply, '你好');
+      assert.equal((capturedChatBody as Record<string, unknown> | null)?.turn_id, turnId);
+
+      // deleteContent() calls DELETE /books/{id}/content
+      const delRes = await c.deleteContent('sha256:abc');
+      assert.equal(delRes.ok, true);
+      assert.ok(deletedPath?.includes('/books/sha256%3Aabc/content'));
     } finally {
       globalThis.fetch = origFetch;
     }

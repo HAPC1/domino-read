@@ -166,7 +166,7 @@
       <span class="brand-dot">⚙️</span>
       <div>
         <h1>DominoRead 管理平台</h1>
-        <small>测试实例 · read-test.hapc.store</small>
+        <small id="loginVersion">独立后台管理</small>
       </div>
     </div>
     <div class="field">
@@ -189,7 +189,7 @@
       <span class="brand-dot">⚙️</span>
       <div>
         <h1 style="font-size:16px;margin:0">DominoRead 管理平台</h1>
-        <div class="who">测试实例 · <b id="meName">—</b> · <span id="serverVersion" class="mono">—</span></div>
+        <div class="who">当前管理员：<b id="meName">—</b> · <span id="serverVersion" class="mono">—</span></div>
       </div>
     </div>
     <div style="display:flex;gap:8px">
@@ -314,6 +314,8 @@
       const health = await fetch(API + '/health').then((r) => r.json()).catch(() => null);
       state.version = health && health.version ? health.version : '';
       $('#serverVersion').textContent = state.version || '';
+      const loginVer = $('#loginVersion');
+      if (loginVer && state.version) loginVer.textContent = `独立后台 · ${state.version}`;
     } catch {}
     if (!state.token) { showLogin(); return; }
     try {

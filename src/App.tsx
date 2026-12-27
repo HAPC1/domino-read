@@ -1,5 +1,16 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowRight, CheckCircle2, Cloud } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  BookMarked,
+  BookOpen,
+  CheckCircle2,
+  Cloud,
+  Flame,
+  Library,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { DynamicIslandDock } from './components/DynamicIslandDock';
 import { MysticGlyphIcon } from './components/MysticGlyphs';
@@ -10,17 +21,26 @@ import {
 } from './db/boot';
 import { db, subscribeLocalMutations } from './db/schema';
 import { cloud, CloudError, deviceName } from './lib/domino-cloud';
+import { registerAIAuthContext } from './services/ai';
+import {
+  cleanupLargeLocalImages,
+  computeLocalCloudSummary,
+  evaluateSyncResolution,
+  isLocalDatabaseEmpty,
+  refreshCloudLimits,
+  type ConflictState,
+} from './services/cloudSync';
 import { playDominoClack } from './services/sound';
 import {
   broadcastTabEvent,
   ensurePersistentStorage,
-  formatBytesCompact,
   getStorageQuotaInfo,
   recordDiagnostic,
   subscribeTabEvents,
   withCloudSyncLock,
 } from './services/storageGuard';
-import { CLOUD_LAST_SYNC_KEY, useAppStore } from './store/useAppStore';
+import { CLOUD_LAST_SYNC_KEY, DEFAULT_DAILY_GOAL, useAppStore } from './store/useAppStore';
+import type { BookRecord } from './types/domino';
 import {
   loadBookshelf3DCarousel,
   loadBookshelfView,
@@ -37,14 +57,14 @@ const CloudLoginModal = lazy(() =>
     default: m.CloudLoginModal,
   })),
 );
+const CloudConflictModal = lazy(() =>
+  import('./components/CloudConflictModal').then((m) => ({
+    default: m.CloudConflictModal,
+  })),
+);
 const ModeOnboardingModal = lazy(() =>
   import('./components/ModeOnboardingModal').then((m) => ({
     default: m.ModeOnboardingModal,
-  })),
-);
-const AdminView = lazy(() =>
-  import('./features/admin/AdminView').then((m) => ({
-    default: m.AdminView,
   })),
 );
 const BookshelfView = lazy(() =>
@@ -66,17 +86,27 @@ const SettingsView = lazy(() =>
   loadSettingsView().then((m) => ({ default: m.SettingsView })),
 );
 
+// P1: Register AI auth callbacks without letting services/ai.ts import useAppStore
+registerAIAuthContext({
+  getCapabilities: () => useAppStore.getState().capabilities,
+  onUnauthorized: () => useAppStore.getState().resetCloudState(),
+});
+
 export default function App() {
   const {
     tab,
     setTab,
+    setActiveBookId,
     darkMode,
+    lowPowerMode,
     aiConfig,
     immersiveReader,
     toastMessage,
     cloudLoggedIn,
     cloudMeta,
     cloudHasConflict,
+    cloudOverBudget,
+    indexingStatus,
     usageMode,
     localBannerDismissed,
     setUsageMode,
@@ -90,12 +120,29 @@ export default function App() {
     tab === 'domino' ||
     tab === 'cards';
   const [todayWords, setTodayWords] = useState(0);
+  const [recentBook, setRecentBook] = useState<BookRecord | null>(null);
+  const [bookCount, setBookCount] = useState(0);
   const [ready, setReady] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
   const [showGateway, setShowGateway] = useState(true);
   const [showCloudModal, setShowCloudModal] = useState(false);
-  const [threePreloaded, setThreePreloaded] = useState(false);
+  const [activeConflict, setActiveConflict] = useState<ConflictState | null>(null);
+  const [conflictDismissedForRev, setConflictDismissedForRev] = useState<number | null>(null);
+  const [cleaningImages, setCleaningImages] = useState(false);
   const bgSyncRunningRef = useRef(false);
+
+  const openConflictModal = useCallback(async () => {
+    const store = useAppStore.getState();
+    try {
+      const [local, remote] = await Promise.all([
+        computeLocalCloudSummary(),
+        store.cloudMeta ? Promise.resolve(store.cloudMeta) : cloud.status(),
+      ]);
+      setActiveConflict({ local, remote });
+    } catch {
+      // ignore if offline
+    }
+  }, []);
 
   const runForegroundCloudSync = useCallback(async (forceCheck = false) => {
     if (!cloud.loggedIn || bgSyncRunningRef.current) return;
@@ -121,86 +168,73 @@ export default function App() {
           if (err instanceof CloudError && err.code === 'ACCOUNT_DISABLED') {
             cloud.logout();
             useAppStore.getState().resetCloudState();
-            useAppStore.getState().showToast('账号已被停用，请联系管理员');
+            useAppStore.getState().showToast('这个账号已被停用，请联系管理员');
             return;
           }
         }
         const remote = await cloud.status();
         useAppStore.getState().setCloudMeta(remote);
 
-        if (remote.cloud_rev !== cloud.syncedRev) {
-          const [bookCount, puzzleCount, planCount] = await Promise.all([
-            db.books.count(),
-            db.puzzles.count(),
-            db.readingPlans.count(),
-          ]);
-          const localEmpty = bookCount === 0 && puzzleCount === 0 && planCount === 0;
-          const hasLocalChanges = useAppStore.getState().cloudPending && !localEmpty;
+        const localEmpty = await isLocalDatabaseEmpty();
+        const decision = evaluateSyncResolution({
+          remoteRev: remote.cloud_rev,
+          syncedRev: cloud.syncedRev,
+          localEmpty,
+          cloudPending: useAppStore.getState().cloudPending,
+        });
 
-          const {
-            downloadAndApplyCloudSnapshot,
-            hydrateCloudBooksAfterPull,
-            mergeCloudAndLocalAndUpload,
-          } = await import('./services/cloudSync');
-
-          if (!hasLocalChanges && remote.cloud_rev > 0) {
-            // 另一台设备更新了云端，本机无未同步改动 → 自动静默拉取最新云端数据
-            const pulled = await downloadAndApplyCloudSnapshot();
-            if (pulled) {
-              useAppStore.getState().markCloudSynced(pulled);
-              void hydrateCloudBooksAfterPull().catch(() => undefined);
-              broadcastTabEvent('cloud_synced', { cloudRev: pulled.cloud_rev, pulled: true });
-              useAppStore.getState().showToast('已自动同步云端最新数据');
-            }
-            return;
-          }
-
-          if (hasLocalChanges && remote.cloud_rev > 0) {
-            // 双方都有改动 → 自动双向智能合并并上传
-            const merged = await mergeCloudAndLocalAndUpload();
-            if (merged) {
-              useAppStore.getState().markCloudSynced({
-                cloud_rev: merged.cloudRev,
-                device_name: deviceName(),
-                updated_at: merged.updatedAt,
-                summary: merged.summary,
-              });
-              void hydrateCloudBooksAfterPull().catch(() => undefined);
-              broadcastTabEvent('cloud_synced', { cloudRev: merged.cloudRev });
-              useAppStore.getState().showToast('已自动合并跨设备数据');
-            }
-            return;
-          }
-
+        // T1 + T2: NEVER auto-merge, NEVER silently overwrite non-empty local data!
+        if (decision === 'conflict') {
           useAppStore.getState().setCloudHasConflict(true);
           return;
         }
 
-        // Only upload in background when local mutations actually marked state dirty;
-        // prevents freshly opened/re-seeded devices from overwriting newer cloud snapshots.
-        if (!useAppStore.getState().cloudPending) {
+        if (decision === 'auto_pull') {
+          // Only reached when local DB is completely empty and cloud has data
+          const {
+            downloadAndApplyCloudSnapshot,
+            hydrateCloudBooksAfterPull,
+          } = await import('./services/cloudSync');
+          const pulled = await downloadAndApplyCloudSnapshot();
+          if (pulled) {
+            if (pulled.syncedSettings) {
+              useAppStore.getState().applySyncedSettings(pulled.syncedSettings);
+            }
+            useAppStore.getState().markCloudSynced(pulled);
+            void hydrateCloudBooksAfterPull(undefined, (done, total, title) => {
+              useAppStore
+                .getState()
+                .setIndexingStatus(done < total ? { active: true, done, total, title } : null);
+            }).catch(() => undefined);
+            broadcastTabEvent('cloud_synced', { cloudRev: pulled.cloud_rev, pulled: true });
+            useAppStore.getState().showToast('已从云端同步你的书和笔记');
+          }
           return;
         }
 
-        // Extra safety guard against silent cloud wipe after browser IndexedDB eviction
-        if (cloud.syncedRev > 0) {
-          const [bookCount, puzzleCount, planCount] = await Promise.all([
-            db.books.count(),
-            db.puzzles.count(),
-            db.readingPlans.count(),
-          ]);
-          if (bookCount === 0 && puzzleCount === 0 && planCount === 0) {
-            useAppStore.getState().setCloudHasConflict(true);
-            return;
-          }
+        if (decision !== 'upload_pending') {
+          return;
         }
 
         const { syncPendingBookContents, buildPreparedCloudSnapshot } = await import(
           './services/cloudSync'
         );
         await syncPendingBookContents();
-        const prepared = await buildPreparedCloudSnapshot();
-        if (prepared.overBudget) return;
+        const currentStore = useAppStore.getState();
+        const prepared = await buildPreparedCloudSnapshot({
+          readingSkills: currentStore.readingSkills,
+          dailyGoal: currentStore.aiConfig.dailyGoal,
+        });
+
+        // T3: Never fail silently when over budget after automatic extra-slim retry!
+        if (prepared.overBudget) {
+          useAppStore.getState().setCloudOverBudget(true);
+          useAppStore
+            .getState()
+            .showToast('这次内容太多，没能上传，点「清理大图片」就能解决');
+          return;
+        }
+        useAppStore.getState().setCloudOverBudget(false);
 
         const res = await cloud.upload({
           payload: prepared.payload,
@@ -219,6 +253,11 @@ export default function App() {
       if (err instanceof CloudError && err.code === 'CONFLICT_REV') {
         if (err.cloud) useAppStore.getState().setCloudMeta(err.cloud);
         useAppStore.getState().setCloudHasConflict(true);
+      } else if (err instanceof CloudError && err.status === 413) {
+        useAppStore.getState().setCloudOverBudget(true);
+        useAppStore
+          .getState()
+          .showToast('这次内容太多，没能上传，点「清理大图片」再试试');
       } else if (err instanceof CloudError && err.status === 401) {
         useAppStore.getState().resetCloudState();
       } else {
@@ -233,6 +272,19 @@ export default function App() {
       bgSyncRunningRef.current = false;
     }
   }, []);
+
+  // Automatically open the manual 2-choice Conflict Modal whenever conflict is detected
+  useEffect(() => {
+    if (!cloudHasConflict) {
+      setActiveConflict(null);
+      setConflictDismissedForRev(null);
+      return;
+    }
+    const remoteRev = cloudMeta?.cloud_rev ?? -1;
+    if (!activeConflict && conflictDismissedForRev !== remoteRev) {
+      void openConflictModal();
+    }
+  }, [cloudHasConflict, cloudMeta?.cloud_rev, activeConflict, conflictDismissedForRev, openConflictModal]);
 
   useEffect(() => {
     let debounceTimer: number | null = null;
@@ -267,12 +319,11 @@ export default function App() {
       }
     };
     const onOnline = () => {
+      void refreshCloudLimits();
       void runForegroundCloudSync(true);
     };
     const unsubscribeTabs = subscribeTabEvents((ev) => {
       if (ev.pulled) {
-        // Another tab performed a full cloud restore or replace-mode backup import;
-        // reload so stale React state in this tab can never overwrite fresh IndexedDB data.
         window.location.reload();
         return;
       }
@@ -289,9 +340,7 @@ export default function App() {
             useAppStore.getState().setCloudMeta(meta);
             useAppStore.getState().setCloudHasConflict(meta.cloud_rev !== cloud.syncedRev);
           })
-          .catch(() => {
-            // ignore offline tab broadcast refresh
-          });
+          .catch(() => undefined);
       }
     });
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -303,7 +352,7 @@ export default function App() {
     };
   }, [ready, cloudLoggedIn, runForegroundCloudSync]);
 
-  // v1.8.1：SSE 实时同步 —— 其他设备上传新快照后 1~2 秒内自动拉取/合并
+  // SSE 实时同步 —— 其他设备上传新版本后即时触发检查（严格遵循 T1/T2，不自动合并/不静默覆盖）
   useEffect(() => {
     if (!ready || !cloudLoggedIn || !cloud.loggedIn) return;
     const controller = new AbortController();
@@ -326,7 +375,7 @@ export default function App() {
           await cloud.subscribeCloudEvents({
             signal: attemptController.signal,
             onEvent: (ev) => {
-              attempt = 0; // 收到事件说明连接正常，重置重连退避
+              attempt = 0;
               useAppStore.getState().setRealtimeConnected(true);
               onCloudEvent(ev);
             },
@@ -338,7 +387,6 @@ export default function App() {
             useAppStore.getState().resetCloudState();
             break;
           }
-          // 网络断开/超时：走下方退避重连
         } finally {
           controller.signal.removeEventListener('abort', onAbort);
           useAppStore.getState().setRealtimeConnected(false);
@@ -364,10 +412,26 @@ export default function App() {
     setTodayWords((prev) => (prev === snap.readingWords ? prev : snap.readingWords));
   }, []);
 
+  const refreshRecentBook = useCallback(async () => {
+    try {
+      const all = (await db.books.toArray()).filter((b) => !b.deletedAt);
+      setBookCount(all.length);
+      if (all.length === 0) {
+        setRecentBook(null);
+        return;
+      }
+      const sorted = [...all].sort(
+        (a, b) => (b.lastReadAt ?? b.updatedAt ?? 0) - (a.lastReadAt ?? a.updatedAt ?? 0),
+      );
+      setRecentBook(sorted[0] ?? null);
+    } catch {
+      setRecentBook(null);
+    }
+  }, []);
+
   const triggerThreePreload = useCallback(() => {
-    void Promise.all([loadBookshelfView(), loadBookshelf3DCarousel()])
-      .then(() => setThreePreloaded(true))
-      .catch(() => setThreePreloaded(true));
+    if (useAppStore.getState().lowPowerMode) return;
+    void Promise.all([loadBookshelfView(), loadBookshelf3DCarousel()]).catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -379,24 +443,25 @@ export default function App() {
   }, [darkMode]);
 
   useEffect(() => {
+    document.documentElement.classList.toggle('low-power-mode', lowPowerMode);
+  }, [lowPowerMode]);
+
+  useEffect(() => {
+    void refreshCloudLimits();
     void (async () => {
       try {
-        // Returning users run seed verification & today snapshot read in parallel
         if (isAlreadySeededFast()) {
-          await Promise.all([ensureSeedData(), refreshTodayWords()]);
+          await Promise.all([ensureSeedData(), refreshTodayWords(), refreshRecentBook()]);
         } else {
           await ensureSeedData();
-          await refreshTodayWords();
+          await Promise.all([refreshTodayWords(), refreshRecentBook()]);
         }
-        // Request persistent storage & check browser quota safely in background
         void ensurePersistentStorage();
         void getStorageQuotaInfo().then((quota) => {
           if (quota.nearLimit) {
             useAppStore
               .getState()
-              .showToast(
-                `本地存储已使用 ${Math.round(quota.ratio * 100)}%（${formatBytesCompact(quota.usageBytes)}），建议前往设置导出备份`,
-              );
+              .showToast('这台设备的存储快满啦，建议去设置导出备份或清理回收站');
           }
         });
       } catch (err) {
@@ -408,14 +473,13 @@ export default function App() {
         setInitError(
           err instanceof Error
             ? err.message
-            : '本地数据库初始化失败（请检查浏览器存储权限或退出无痕模式）',
+            : '本地书库暂时打不开（请检查浏览器存储权限或退出无痕模式）',
         );
       } finally {
         setReady(true);
       }
     })();
 
-    // Defer 535 kB Three.js chunk preload until browser is idle (or user hovers the 3D Bookshelf card)
     const idleApi = window as Window & {
       requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
       cancelIdleCallback?: (id: number) => void;
@@ -435,18 +499,163 @@ export default function App() {
         window.clearTimeout(timerId);
       }
     };
-  }, [refreshTodayWords, triggerThreePreload]);
+  }, [refreshTodayWords, refreshRecentBook, triggerThreePreload]);
 
-  const goal = aiConfig.dailyGoal || 1500;
-
-  const handleGatewaySpotlight = (e: React.PointerEvent<HTMLButtonElement>) => {
-    if (e.pointerType === 'touch') return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    e.currentTarget.style.setProperty('--mx', `${(e.clientX - rect.left).toFixed(1)}px`);
-    e.currentTarget.style.setProperty('--my', `${(e.clientY - rect.top).toFixed(1)}px`);
+  const handleCleanupLargeImages = async () => {
+    if (cleaningImages) return;
+    setCleaningImages(true);
+    try {
+      const res = await cleanupLargeLocalImages();
+      useAppStore.getState().setCloudOverBudget(false);
+      useAppStore
+        .getState()
+        .showToast(
+          res.cleanedCount > 0
+            ? `已清理 ${res.cleanedCount} 张大图，正在重新同步…`
+            : '正在重新尝试同步…',
+        );
+      await runForegroundCloudSync(true);
+    } finally {
+      setCleaningImages(false);
+    }
   };
 
+  const goal = aiConfig.dailyGoal || DEFAULT_DAILY_GOAL;
+  const goalPct = Math.min(100, Math.round((todayWords / Math.max(1, goal)) * 100));
+
+  const sharedOverlays = (
+    <>
+      {showCloudModal && (
+        <Suspense fallback={null}>
+          <CloudLoginModal
+            open={showCloudModal}
+            onClose={() => setShowCloudModal(false)}
+            onGoToSettings={() => {
+              setTab('settings');
+              setShowGateway(false);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {activeConflict && (
+        <Suspense fallback={null}>
+          <CloudConflictModal
+            conflict={activeConflict}
+            onCancel={() => {
+              setConflictDismissedForRev(activeConflict.remote.cloud_rev);
+              setActiveConflict(null);
+            }}
+            onResolved={async () => {
+              setActiveConflict(null);
+              await Promise.all([refreshTodayWords(), refreshRecentBook()]);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {ready && usageMode === 'unset' && !cloudLoggedIn && (
+        <Suspense fallback={null}>
+          <ModeOnboardingModal
+            open
+            onSelectLocal={() => setUsageMode('local')}
+            onSelectCloud={() => {
+              setUsageMode('cloud');
+              setShowCloudModal(true);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {/* T3: Non-silent Over-Budget Banner with 1-tap "清理大图片" action */}
+      {cloudOverBudget && (
+        <div
+          className="fixed top-4 left-1/2 -translate-x-1/2 z-[55] max-w-[92vw] px-4 py-2.5 rounded-2xl border flex items-center gap-3 shadow-xl pop-reward"
+          style={{
+            marginTop: 'var(--safe-top)',
+            backgroundColor: 'var(--surface)',
+            borderColor: 'var(--brand)',
+          }}
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" style={{ color: 'var(--brand)' }} />
+          <span className="text-xs font-medium">这次内容太多，没能上传</span>
+          <button
+            type="button"
+            disabled={cleaningImages}
+            onClick={() => void handleCleanupLargeImages()}
+            className="btn-brand px-3 py-1.5 rounded-xl text-[11px] font-semibold inline-flex items-center gap-1 shrink-0"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>{cleaningImages ? '清理中…' : '清理大图片'}</span>
+          </button>
+        </div>
+      )}
+
+      {/* T1/T2: Persistent clickable conflict reminder if user dismissed modal */}
+      {cloudHasConflict && !activeConflict && !cloudOverBudget && (
+        <button
+          type="button"
+          onClick={() => void openConflictModal()}
+          className="fixed top-4 left-1/2 -translate-x-1/2 z-[55] max-w-[92vw] px-4 py-2 rounded-full border flex items-center gap-2 text-xs font-semibold shadow-lg pop-reward"
+          style={{
+            marginTop: 'var(--safe-top)',
+            backgroundColor: 'var(--brand)',
+            color: 'var(--brand-ink)',
+            borderColor: 'transparent',
+          }}
+        >
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span>云端和本机内容不一样 · 点这里二选一</span>
+        </button>
+      )}
+
+      {/* T9: Background search index progress pill */}
+      {indexingStatus?.active && (
+        <div
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-[52] px-3.5 py-1.5 rounded-full text-[11px] font-medium border backdrop-blur-md flex items-center gap-2"
+          style={{
+            marginTop: 'var(--safe-top)',
+            backgroundColor: 'color-mix(in srgb, var(--surface) 92%, transparent)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-muted)',
+          }}
+        >
+          <Sparkles className="w-3.5 h-3.5 animate-pulse" style={{ color: 'var(--brand)' }} />
+          <span>
+            正在整理书内搜索 ({indexingStatus.done}/{indexingStatus.total})…
+          </span>
+        </div>
+      )}
+
+      {toastMessage && (
+        <div
+          className="fixed top-6 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-full text-xs font-medium backdrop-blur-xl pop-reward"
+          style={{
+            marginTop: 'var(--safe-top)',
+            backgroundColor: 'color-mix(in srgb, var(--text) 92%, transparent)',
+            color: 'var(--surface)',
+            boxShadow: '0 8px 24px -6px rgba(24, 24, 27, 0.25)',
+          }}
+        >
+          {toastMessage}
+        </div>
+      )}
+    </>
+  );
+
+  // Instant-Hook "Today's Reading Desk" Gateway (20-30 warm editorial + 10yo 1-tap clarity + 10% fast rhythm)
   if (showGateway) {
+    const recentProgressPct =
+      recentBook && recentBook.chapters?.length
+        ? Math.min(
+            100,
+            Math.max(
+              1,
+              Math.round(((recentBook.lastChapterIndex + 1) / recentBook.chapters.length) * 100),
+            ),
+          )
+        : 0;
+
     return (
       <div
         className="relative min-h-dvh w-full flex flex-col items-center justify-center p-5 sm:p-10 select-none overflow-hidden transition-colors duration-300"
@@ -455,321 +664,218 @@ export default function App() {
           paddingBottom: 'max(var(--safe-bottom), 24px)',
         }}
       >
-        {/* Quiet Naoshima Nordic Natural Window Sunlight */}
         <div className="gallery-window-light" aria-hidden="true" />
 
-        {/* Pale Nordic Skylight Ambient Wash (pure radial gradient, zero GPU blur-3xl) */}
-        <div
-          className="pointer-events-none absolute top-[10%] left-1/2 -translate-x-1/2 w-[700px] h-[360px] rounded-full z-0 opacity-85"
-          style={{
-            background:
-              'radial-gradient(circle, rgba(255, 253, 248, 0.72) 0%, var(--tint-matcha-soft) 45%, transparent 74%)',
-          }}
-        />
-
-        <div className="relative z-10 w-full max-w-[650px] space-y-9 sm:space-y-10 text-center">
-          {/* Bold Minimalist Monolith Totem & Aesop Nordic Wordmark */}
-          <div className="space-y-4 view-stage-enter">
-            {/* Sculptural Heavy Minimalist Monolith Brand Sigil */}
-            <div className="inline-flex flex-col items-center gap-3">
+        <div className="relative z-10 w-full max-w-[540px] space-y-6 text-left">
+          {/* Warm Editorial Header + Live Today Goal Chip */}
+          <div className="flex items-center justify-between gap-3 view-stage-enter">
+            <div className="flex items-center gap-3">
               <div
-                className="w-14 h-14 rounded-[18px] flex items-center justify-center border"
+                className="w-11 h-11 rounded-2xl flex items-center justify-center border"
                 style={{
                   backgroundColor: 'var(--surface)',
                   borderColor: 'var(--border-strong)',
-                  color: 'var(--text)',
-                  boxShadow:
-                    '0 12px 28px -12px rgba(34, 30, 26, 0.16), inset 0 1px 0 rgba(255, 254, 250, 0.9)',
+                  color: 'var(--brand)',
+                  boxShadow: '0 8px 20px -10px rgba(34, 30, 26, 0.16)',
                 }}
               >
-                <MysticGlyphIcon kind="monolith" size={32} />
+                <MysticGlyphIcon kind="monolith" size={22} />
               </div>
-            </div>
-
-            <div className="space-y-2.5">
-              <h1 className="font-editorial letterpress-ink text-3xl sm:text-[42px] leading-none font-normal tracking-[0.04em]">
-                DominoRead
-              </h1>
-              <div className="flex items-center justify-center gap-3.5 pt-0.5">
-                <span
-                  className="text-[11px] opacity-40"
-                  aria-hidden="true"
-                >
-                  ◐
-                </span>
-                <p
-                  className="text-xs sm:text-[13px] tracking-[0.14em]"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  选择此刻的阅读方式
+              <div>
+                <h1 className="font-editorial text-2xl sm:text-[28px] leading-tight font-semibold tracking-tight">
+                  DominoRead
+                </h1>
+                <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  点一下，马上开始今天的好奇心
                 </p>
-                <span
-                  className="text-[11px] opacity-40"
-                  aria-hidden="true"
-                >
-                  ✦
-                </span>
               </div>
             </div>
-          </div>
 
-          {/* Dual Gateway Cards: Pale Nordic Stone Trays × Bold Mystical Symbols */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-5 text-left">
-            <div className="bezel-tray rounded-[30px] spring-enter">
-              <button
-                type="button"
-                onPointerEnter={triggerThreePreload}
-                onFocus={triggerThreePreload}
-                onTouchStart={triggerThreePreload}
-                onPointerMove={handleGatewaySpotlight}
-                onClick={() => {
-                  playDominoClack(2);
-                  setTab('bookshelf');
-                  setShowGateway(false);
-                }}
-                className="bezel-core spotlight-card group w-full rounded-[24px] p-6 sm:p-7 flex flex-col justify-between min-h-[222px] text-left relative"
-              >
-                <div className="relative z-[3] flex items-start justify-between gap-3">
-                  {/* Bold Architectural Portal Glyph */}
-                  <div
-                    className="w-12 h-12 rounded-[15px] flex items-center justify-center transition-transform duration-300 group-hover:scale-105"
-                    style={{
-                      backgroundColor: 'var(--accent)',
-                      color: 'var(--accent-ink)',
-                      boxShadow: '0 10px 22px -10px rgba(34, 41, 36, 0.5)',
-                    }}
-                  >
-                    <MysticGlyphIcon kind="portal" size={26} />
-                  </div>
-
-                  <div className="flex flex-col items-end gap-1.5">
-                    <span
-                      className="font-editorial text-xs tracking-[0.18em]"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      I
-                    </span>
-                    <span
-                      className="text-[10px] font-mono px-2.5 py-0.5 rounded-full inline-flex items-center gap-1.5 border"
-                      style={{
-                        backgroundColor: threePreloaded
-                          ? 'var(--tint-matcha-soft)'
-                          : 'var(--surface-2)',
-                        borderColor: 'var(--border)',
-                        color: threePreloaded
-                          ? 'var(--tint-matcha-ink)'
-                          : 'var(--text-muted)',
-                      }}
-                    >
-                      <span
-                        className="w-1.5 h-1.5 rounded-full"
-                        style={{
-                          backgroundColor: threePreloaded
-                            ? 'var(--tint-matcha)'
-                            : 'var(--tint-butter)',
-                        }}
-                      />
-                      {threePreloaded ? '3D 已就绪' : '铺陈中…'}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Quiet Nordic Hairline Rule */}
-                <div
-                  className="relative z-[3] w-full h-px my-4"
-                  style={{ backgroundColor: 'var(--border)' }}
-                />
-
-                <div className="relative z-[3] space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-editorial letterpress-ink text-[20px] font-semibold tracking-[0.02em]">
-                      进入 3D 书廊
-                    </span>
-                    <span
-                      className="w-8 h-8 rounded-full flex items-center justify-center border transition-all duration-300 group-hover:translate-x-1"
-                      style={{
-                        backgroundColor: 'var(--surface-2)',
-                        borderColor: 'var(--border)',
-                      }}
-                    >
-                      <ArrowRight className="w-3.5 h-3.5 opacity-80" strokeWidth={1.75} />
-                    </span>
-                  </div>
-                  <p className="text-xs leading-[1.72]" style={{ color: 'var(--text-muted)' }}>
-                    沉浸式双页电子书精读、划词覆对页伴读与终章拼图
-                  </p>
-                </div>
-              </button>
-            </div>
-
-            <div
-              className="bezel-tray rounded-[30px] spring-enter"
-              style={{ animationDelay: '70ms' }}
-            >
-              <button
-                type="button"
-                onPointerEnter={() => preloadTab('paper_ai')}
-                onFocus={() => preloadTab('paper_ai')}
-                onTouchStart={() => preloadTab('paper_ai')}
-                onPointerMove={handleGatewaySpotlight}
-                onClick={() => {
-                  playDominoClack(4);
-                  setTab('paper_ai');
-                  setShowGateway(false);
-                }}
-                className="bezel-core spotlight-card group w-full rounded-[24px] p-6 sm:p-7 flex flex-col justify-between min-h-[222px] text-left relative"
-              >
-                <div className="relative z-[3] flex items-start justify-between gap-3">
-                  {/* Bold Celestial Oracle Star Glyph */}
-                  <div
-                    className="w-12 h-12 rounded-[15px] flex items-center justify-center transition-transform duration-300 group-hover:scale-105"
-                    style={{
-                      backgroundColor: '#96613d',
-                      color: '#faf6ef',
-                      boxShadow: '0 10px 22px -10px rgba(150, 97, 61, 0.45)',
-                    }}
-                  >
-                    <MysticGlyphIcon kind="oracle" size={26} />
-                  </div>
-
-                  <div className="flex flex-col items-end gap-1.5">
-                    <span
-                      className="font-editorial text-xs tracking-[0.18em]"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      II
-                    </span>
-                    <span
-                      className="text-[10px] font-mono px-2.5 py-0.5 rounded-full border"
-                      style={{
-                        backgroundColor: 'var(--tint-butter-soft)',
-                        borderColor: 'var(--border)',
-                        color: 'var(--tint-butter-ink)',
-                      }}
-                    >
-                      免导电子书
-                    </span>
-                  </div>
-                </div>
-
-                {/* Quiet Nordic Hairline Rule */}
-                <div
-                  className="relative z-[3] w-full h-px my-4"
-                  style={{ backgroundColor: 'var(--border)' }}
-                />
-
-                <div className="relative z-[3] space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-editorial letterpress-ink text-[20px] font-semibold tracking-[0.02em]">
-                      实体书 · 直接问 AI
-                    </span>
-                    <span
-                      className="w-8 h-8 rounded-full flex items-center justify-center border transition-all duration-300 group-hover:translate-x-1"
-                      style={{
-                        backgroundColor: 'var(--surface-2)',
-                        borderColor: 'var(--border)',
-                      }}
-                    >
-                      <ArrowRight className="w-3.5 h-3.5 opacity-80" strokeWidth={1.75} />
-                    </span>
-                  </div>
-                  <p className="text-xs leading-[1.72]" style={{ color: 'var(--text-muted)' }}>
-                    边读纸质书边联网问答，一键存为思考拼图并点亮今日多米诺
-                  </p>
-                </div>
-              </button>
-            </div>
-          </div>
-
-          {/* Direct Cloud Sync Entry & Quiet Mystic Symbol Cadence */}
-          <div
-            className="flex flex-col items-center justify-center gap-4 pt-1 spring-enter"
-            style={{ animationDelay: '130ms' }}
-          >
             <button
               type="button"
               onClick={() => setShowCloudModal(true)}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs font-medium transition-all hover:opacity-90 active:scale-[0.98]"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border transition active:scale-95"
               style={{
                 backgroundColor: 'var(--surface)',
-                border: '1px solid var(--border-strong)',
+                borderColor: 'var(--border-strong)',
                 color: cloudLoggedIn ? 'var(--tint-matcha-ink)' : 'var(--text)',
-                boxShadow:
-                  '0 8px 22px -12px rgba(34, 30, 26, 0.2), inset 0 1px 0 rgba(255, 254, 250, 0.85)',
               }}
             >
               {cloudLoggedIn ? (
                 <CheckCircle2 className="w-3.5 h-3.5" />
               ) : (
-                <Cloud className="w-3.5 h-3.5" style={{ color: 'var(--tint-sky-ink)' }} />
+                <Cloud className="w-3.5 h-3.5" style={{ color: 'var(--brand)' }} />
               )}
-              <span>
-                {cloudLoggedIn
-                  ? `云存档已连接${cloudMeta?.updated_at ? ` · ${new Date(cloudMeta.updated_at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} 已同步` : ''}`
-                  : '云存档登录 · 多设备同步'}
-              </span>
-              {cloudHasConflict && (
-                <span
-                  className="w-2 h-2 rounded-full"
-                  style={{ backgroundColor: 'var(--tint-coral)' }}
-                  title="云端与本地版本不一致"
+              <span>{cloudLoggedIn ? '已同步' : '登录云端'}</span>
+            </button>
+          </div>
+
+          {/* 10% Fast-Rhythm Live Today Goal Bar */}
+          <div
+            className="panel rounded-[24px] p-4 space-y-2.5 spring-enter"
+            style={{ animationDelay: '30ms' }}
+          >
+            <div className="flex items-center justify-between text-xs">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                <Flame
+                  className="w-4 h-4"
+                  style={{ color: goalPct >= 100 ? 'var(--tint-matcha)' : 'var(--brand)' }}
                 />
-              )}
+                <span>{goalPct >= 100 ? '今日目标已达成！' : '今日阅读进度'}</span>
+              </span>
+              <span className="font-mono tabular-nums text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                {todayWords.toLocaleString()} / {goal.toLocaleString()} 字（{goalPct}%）
+              </span>
+            </div>
+            <div className="h-2 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--surface-2)' }}>
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${goalPct > 0 && goalPct < 100 ? 'goal-bar-shine' : ''}`}
+                style={{
+                  width: `${Math.max(goalPct, todayWords > 0 ? 5 : 0)}%`,
+                  backgroundColor: goalPct >= 100 ? 'var(--tint-matcha)' : 'var(--brand)',
+                }}
+              />
+            </div>
+          </div>
+
+          {/* Primary 1-Tap Hero: Continue Last Book (0-second friction!) or Open Bookshelf */}
+          {recentBook ? (
+            <button
+              type="button"
+              onClick={() => {
+                playDominoClack(2);
+                setActiveBookId(recentBook.id);
+                setTab('reader');
+                setShowGateway(false);
+              }}
+              className="btn-brand w-full rounded-[26px] p-5 text-left flex items-center justify-between gap-4 spring-enter"
+              style={{ animationDelay: '60ms' }}
+            >
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div
+                  className="w-12 h-14 rounded-xl flex items-center justify-center shrink-0 overflow-hidden"
+                  style={{ backgroundColor: 'rgba(255,255,255,0.18)' }}
+                >
+                  {recentBook.coverDataUrl || recentBook.cloudCoverDataUrl ? (
+                    <img
+                      src={recentBook.coverDataUrl || recentBook.cloudCoverDataUrl}
+                      alt={recentBook.title}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <BookOpen className="w-5 h-5" />
+                  )}
+                </div>
+                <div className="min-w-0 space-y-0.5">
+                  <div className="text-[11px] font-medium opacity-85">接着上次继续读</div>
+                  <div className="font-editorial text-lg font-semibold truncate">
+                    《{recentBook.title}》
+                  </div>
+                  <div className="text-[11px] opacity-80 truncate">
+                    已读 {recentProgressPct}% · 点一下直接翻开
+                  </div>
+                </div>
+              </div>
+              <span className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 bg-white/18">
+                <ArrowRight className="w-5 h-5" />
+              </span>
+            </button>
+          ) : null}
+
+          {/* Two Ultra-Clear Action Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <button
+              type="button"
+              onPointerEnter={triggerThreePreload}
+              onTouchStart={triggerThreePreload}
+              onClick={() => {
+                playDominoClack(2);
+                setTab('bookshelf');
+                setShowGateway(false);
+              }}
+              className={`${recentBook ? 'panel' : 'btn-brand'} spotlight-card group rounded-[24px] p-5 flex flex-col justify-between min-h-[152px] text-left spring-enter`}
+              style={{ animationDelay: '90ms' }}
+            >
+              <div className="flex items-center justify-between">
+                <span
+                  className="w-10 h-10 rounded-xl flex items-center justify-center"
+                  style={{
+                    backgroundColor: recentBook ? 'var(--brand-soft)' : 'rgba(255,255,255,0.18)',
+                    color: recentBook ? 'var(--brand)' : 'var(--brand-ink)',
+                  }}
+                >
+                  <Library className="w-5 h-5" />
+                </span>
+                <span
+                  className="text-[11px] font-medium px-2.5 py-0.5 rounded-full"
+                  style={{
+                    backgroundColor: recentBook ? 'var(--surface-2)' : 'rgba(255,255,255,0.18)',
+                    color: recentBook ? 'var(--text-muted)' : 'var(--brand-ink)',
+                  }}
+                >
+                  {bookCount > 0 ? `${bookCount} 本书` : '导入电子书'}
+                </span>
+              </div>
+              <div className="space-y-1 pt-4">
+                <div className="font-editorial text-lg font-semibold flex items-center justify-between">
+                  <span>打开书架</span>
+                  <ArrowRight className="w-4 h-4 opacity-75 transition-transform group-hover:translate-x-1" />
+                </div>
+                <p
+                  className="text-xs leading-relaxed"
+                  style={{ color: recentBook ? 'var(--text-muted)' : 'rgba(255,250,245,0.85)' }}
+                >
+                  翻书、划线、边读边问 AI
+                </p>
+              </div>
             </button>
 
-            <div
-              className="inline-flex items-center gap-5 opacity-30"
-              style={{ color: 'var(--text)' }}
-              aria-hidden="true"
+            <button
+              type="button"
+              onPointerEnter={() => preloadTab('paper_ai')}
+              onTouchStart={() => preloadTab('paper_ai')}
+              onClick={() => {
+                playDominoClack(4);
+                setTab('paper_ai');
+                setShowGateway(false);
+              }}
+              className="panel spotlight-card group rounded-[24px] p-5 flex flex-col justify-between min-h-[152px] text-left spring-enter"
+              style={{ animationDelay: '130ms' }}
             >
-              <MysticGlyphIcon kind="eclipse" size={14} />
-              <MysticGlyphIcon kind="cairn" size={14} />
-              <MysticGlyphIcon kind="solstice" size={14} />
-            </div>
+              <div className="flex items-center justify-between">
+                <span
+                  className="w-10 h-10 rounded-xl flex items-center justify-center"
+                  style={{
+                    backgroundColor: 'var(--tint-butter-soft)',
+                    color: 'var(--tint-butter-ink)',
+                  }}
+                >
+                  <BookMarked className="w-5 h-5" />
+                </span>
+                <span
+                  className="text-[11px] font-medium px-2.5 py-0.5 rounded-full"
+                  style={{
+                    backgroundColor: 'var(--surface-2)',
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  免导文件
+                </span>
+              </div>
+              <div className="space-y-1 pt-4">
+                <div className="font-editorial text-lg font-semibold flex items-center justify-between">
+                  <span>读纸质书 · 问 AI</span>
+                  <ArrowRight className="w-4 h-4 opacity-75 transition-transform group-hover:translate-x-1" />
+                </div>
+                <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                  手边看纸书，直接向 AI 提问并存卡片
+                </p>
+              </div>
+            </button>
           </div>
         </div>
 
-        {showCloudModal && (
-          <Suspense fallback={null}>
-            <CloudLoginModal
-              open={showCloudModal}
-              onClose={() => setShowCloudModal(false)}
-              onGoToSettings={() => {
-                setTab('settings');
-                setShowGateway(false);
-              }}
-            />
-          </Suspense>
-        )}
-
-        {ready && usageMode === 'unset' && !cloudLoggedIn && (
-          <Suspense fallback={null}>
-            <ModeOnboardingModal
-              open
-              onSelectLocal={() => {
-                setUsageMode('local');
-              }}
-              onSelectCloud={() => {
-                setUsageMode('cloud');
-                setShowCloudModal(true);
-              }}
-            />
-          </Suspense>
-        )}
-
-        {toastMessage && (
-          <div
-            className="fixed top-6 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-full text-xs font-medium backdrop-blur-xl"
-            style={{
-              marginTop: 'var(--safe-top)',
-              backgroundColor: 'color-mix(in srgb, var(--text) 92%, transparent)',
-              color: 'var(--surface)',
-              boxShadow: '0 8px 24px -6px rgba(24, 24, 27, 0.25)',
-            }}
-          >
-            {toastMessage}
-          </div>
-        )}
+        {sharedOverlays}
       </div>
     );
   }
@@ -782,7 +888,7 @@ export default function App() {
             ? 'w-full h-dvh overflow-hidden'
             : isImmersive
               ? 'flex-1 w-full max-w-4xl mx-auto px-2 sm:px-6 py-2 sm:py-4 pb-6'
-              : 'flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 pt-6 pb-24'
+              : 'flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 pt-6 pb-28'
         }
         style={
           !isFullViewportSpace
@@ -792,14 +898,14 @@ export default function App() {
       >
         {initError ? (
           <div className="w-full h-dvh flex flex-col items-center justify-center p-8 text-center space-y-4">
-            <p className="text-sm font-semibold">本地存储暂不可用</p>
+            <p className="text-sm font-semibold">本地书库暂时打不开</p>
             <p className="text-xs max-w-sm" style={{ color: 'var(--text-muted)' }}>
               {initError}
             </p>
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="btn-primary px-5 py-2 rounded-full text-xs font-medium"
+              className="btn-brand px-5 py-2.5 rounded-full text-xs font-semibold"
             >
               重新加载
             </button>
@@ -809,18 +915,16 @@ export default function App() {
             key={tab}
             scope={
               tab === 'bookshelf'
-                ? '3D 书廊'
+                ? '书架'
                 : tab === 'reader'
-                  ? '电子书阅读器'
+                  ? '阅读器'
                   : tab === 'paper_ai'
-                    ? '实体书伴读'
+                    ? '纸质书伴读'
                     : tab === 'domino'
-                      ? '多米诺计划'
+                      ? '阅读打卡'
                       : tab === 'cards'
-                        ? '灵感画布与思考卡片'
-                        : tab === 'admin'
-                          ? '管理后台'
-                          : '设置与备份'
+                        ? '思考卡片'
+                        : '设置'
             }
             onGoHome={tab !== 'bookshelf' ? () => setTab('bookshelf') : undefined}
           >
@@ -830,9 +934,9 @@ export default function App() {
                   <div className="inline-flex items-center gap-2.5 px-4 py-2 rounded-full panel-subtle text-xs font-medium opacity-75">
                     <span
                       className="w-2 h-2 rounded-full animate-pulse"
-                      style={{ backgroundColor: 'var(--accent)' }}
+                      style={{ backgroundColor: 'var(--brand)' }}
                     />
-                    <span>展厅加载中…</span>
+                    <span>马上就好…</span>
                   </div>
                 </div>
               }
@@ -854,11 +958,12 @@ export default function App() {
                 {ready && tab === 'cards' && <CardsView />}
                 {ready && tab === 'settings' && (
                   <SettingsView
-                    onDataChanged={refreshTodayWords}
+                    onDataChanged={async () => {
+                      await Promise.all([refreshTodayWords(), refreshRecentBook()]);
+                    }}
                     onOpenCloudLogin={() => setShowCloudModal(true)}
                   />
                 )}
-                {ready && tab === 'admin' && <AdminView />}
               </div>
             </Suspense>
           </AppErrorBoundary>
@@ -876,18 +981,18 @@ export default function App() {
           className="fixed bottom-20 left-1/2 -translate-x-1/2 z-40 max-w-[92vw] px-3.5 py-2 rounded-full text-[11px] flex items-center gap-2.5 shadow-lg backdrop-blur-md"
           style={{
             backgroundColor: 'var(--surface)',
-            border: '1px solid var(--line-subtle)',
+            border: '1px solid var(--border-strong)',
             color: 'var(--text-muted)',
           }}
         >
-          <span>当前为纯本地单机模式，清除浏览器缓存会丢失数据</span>
+          <span>当前数据只存在这台设备里</span>
           <button
             type="button"
             onClick={() => setShowCloudModal(true)}
             className="font-semibold underline shrink-0"
-            style={{ color: 'var(--accent)' }}
+            style={{ color: 'var(--brand)' }}
           >
-            绑定云端
+            登录云端
           </button>
           <button
             type="button"
@@ -900,42 +1005,7 @@ export default function App() {
         </div>
       )}
 
-      {showCloudModal && (
-        <Suspense fallback={null}>
-          <CloudLoginModal
-            open={showCloudModal}
-            onClose={() => setShowCloudModal(false)}
-            onGoToSettings={() => setTab('settings')}
-          />
-        </Suspense>
-      )}
-
-      {ready && usageMode === 'unset' && !cloudLoggedIn && (
-        <Suspense fallback={null}>
-          <ModeOnboardingModal
-            open
-            onSelectLocal={() => setUsageMode('local')}
-            onSelectCloud={() => {
-              setUsageMode('cloud');
-              setShowCloudModal(true);
-            }}
-          />
-        </Suspense>
-      )}
-
-      {toastMessage && (
-        <div
-          className="fixed top-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full text-xs font-medium backdrop-blur-xl"
-          style={{
-            marginTop: 'var(--safe-top)',
-            backgroundColor: 'color-mix(in srgb, var(--text) 92%, transparent)',
-            color: 'var(--surface)',
-            boxShadow: '0 8px 24px -6px rgba(24, 24, 27, 0.25)',
-          }}
-        >
-          {toastMessage}
-        </div>
-      )}
+      {sharedOverlays}
     </div>
   );
 }

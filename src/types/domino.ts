@@ -9,7 +9,7 @@ export interface BookChapter {
   title: string;
   paragraphs: string[];
   charCount: number;
-  /** Local-only compressed inline EPUB illustrations keyed by token ID (e.g. `img_0`), omitted from 8 MB cloud snapshots */
+  /** Local-only compressed inline EPUB illustrations keyed by token ID (e.g. `img_0`), omitted from cloud snapshots */
   images?: Record<string, string>;
 }
 
@@ -84,6 +84,8 @@ export interface BookRecord {
   /** AI-generated chapter outlines keyed by chapterId */
   chapterOutlines?: Record<string, BookChapterOutline>;
   readChunkIds: string[];
+  /** Persisted idempotent page credit keys (`chapterIdx_pageIdx`) so reopening never double-counts words */
+  awardedPageKeys?: string[];
   ragStatus?: RagStatus;
   bookSummary?: string;
   /** Optional custom image uploaded for the end-of-book puzzle page */
@@ -138,6 +140,7 @@ export interface Puzzle {
   embedding?: number[];
   createdAt: number;
   updatedAt: number;
+  deletedAt?: number | null;
 }
 
 export interface UserMemory {
@@ -211,6 +214,12 @@ export interface HighlightItem {
   createdAt: number;
 }
 
+export interface HighlightRecord extends HighlightItem {
+  dateKey: string;
+  snapshotId?: string;
+  deletedAt?: number | null;
+}
+
 export interface ReadingSkill {
   id: string;
   name: string;
@@ -270,6 +279,7 @@ export interface DailyThoughtSnapshot {
   sealed?: boolean;
   createdAt: number;
   updatedAt: number;
+  deletedAt?: number | null;
 }
 
 export interface AIConfig {
@@ -278,9 +288,9 @@ export interface AIConfig {
   model: string;
   /** Optional lighter/faster model for background extraction (puzzle distill, daily digest, memory) */
   fastModel?: string;
-  /** Personal cloud AI (Magpie) model override when apiKey is empty */
+  /** Built-in cloud AI model override when apiKey is empty */
   cloudModel?: string;
-  /** Personal cloud AI (Magpie) fast model override for lightweight tasks */
+  /** Built-in cloud AI fast model override for lightweight tasks */
   cloudFastModel?: string;
   embeddingModel?: string;
   dailyGoal: number;
@@ -399,10 +409,19 @@ export interface BackupPayload {
   readingPlans: ReadingPlan[];
   dominoTiles: DominoTile[];
   dailyThoughtSnapshots: DailyThoughtSnapshot[];
+  highlights?: HighlightRecord[];
   puzzles?: Puzzle[];
   userMemories?: UserMemory[];
   readingSkills?: ReadingSkill[];
+  dailyGoal?: number;
   canvasNodes?: CanvasNodeRecord[];
   canvasEdges?: CanvasEdgeRecord[];
   canvasStrokes?: CanvasStrokeRecord[];
 }
+
+export interface CloudSyncedSettings {
+  readingSkills?: ReadingSkill[];
+  dailyGoal?: number;
+}
+
+export const DEFAULT_DAILY_GOAL = 1500;

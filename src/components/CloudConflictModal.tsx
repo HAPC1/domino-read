@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AlertTriangle, CloudDownload, CloudUpload, GitMerge, Laptop, Smartphone, X } from 'lucide-react';
+import { AlertTriangle, CloudDownload, CloudUpload, Laptop, Smartphone, X } from 'lucide-react';
 import {
   buildPreparedCloudSnapshot,
   cloud,
@@ -11,7 +11,6 @@ import {
   formatCloudErrorMessage,
   formatCloudTimestamp,
   hydrateCloudBooksAfterPull,
-  mergeCloudAndLocalAndUpload,
   syncPendingBookContents,
 } from '../services/cloudSync';
 import { broadcastTabEvent, withCloudSyncLock } from '../services/storageGuard';
@@ -27,18 +26,31 @@ interface CloudConflictModalProps {
 const METRICS: Array<{ key: keyof CloudSummary; label: string; unit: string }> = [
   { key: 'books', label: '书架藏书', unit: '本' },
   { key: 'puzzles', label: '思考拼图', unit: '块' },
-  { key: 'dominoDays', label: '多米诺天数', unit: '天' },
+  { key: 'dominoDays', label: '打卡天数', unit: '天' },
   { key: 'notes', label: '笔记条数', unit: '条' },
   { key: 'chars', label: '阅读字数', unit: '字' },
 ];
 
+/**
+ * T1: Manual two-way choice only.
+ * Zero auto-merge, zero "智能合并" button, plain 10-year-old language.
+ */
 export function CloudConflictModal({
   conflict,
   onCancel,
   onResolved,
 }: CloudConflictModalProps) {
-  const { showToast, markCloudSynced, resetCloudState } = useAppStore();
-  const [busyAction, setBusyAction] = useState<'pull' | 'push' | 'merge' | null>(null);
+  const {
+    readingSkills,
+    aiConfig,
+    showToast,
+    markCloudSynced,
+    resetCloudState,
+    setCloudOverBudget,
+    setIndexingStatus,
+    applySyncedSettings,
+  } = useAppStore();
+  const [busyAction, setBusyAction] = useState<'pull' | 'push' | null>(null);
   const [hydrateHint, setHydrateHint] = useState<string | null>(null);
 
   const localDevice = deviceName();
@@ -56,65 +68,25 @@ export function CloudConflictModal({
     if (diff > 0) remoteOnly.push(`${m.label}多 ${diff.toLocaleString()} ${m.unit}`);
     else if (diff < 0) localOnly.push(`${m.label}多 ${(-diff).toLocaleString()} ${m.unit}`);
   }
-  const suggested: 'pull' | 'push' | 'merge' =
+
+  const suggested: 'pull' | 'push' =
     remoteOnly.length > 0 && localOnly.length === 0
       ? 'pull'
       : localOnly.length > 0 && remoteOnly.length === 0
         ? 'push'
-        : 'merge';
-  const humanSummary =
-    suggested === 'pull'
-      ? `另一台设备（${conflict.remote.device_name || '其他设备'}）的内容比本机新：${remoteOnly.join('、')}。建议选择「云端覆盖本地」。`
-      : suggested === 'push'
-        ? `本机内容比云端新：${localOnly.join('、')}。建议选择「本地覆盖云端」。`
-        : remoteOnly.length === 0 && localOnly.length === 0
-          ? '两端内容量基本一致，建议「智能合并双方」。'
-          : `两端各有新增：本机${localOnly.join('、') || '无更多'}；云端${remoteOnly.join('、')}。推荐「智能合并双方」。`;
+        : Number(remoteSummary.books ?? 0) + Number(remoteSummary.puzzles ?? 0) >=
+            Number(conflict.local.books ?? 0) + Number(conflict.local.puzzles ?? 0)
+          ? 'pull'
+          : 'push';
 
-  async function handleSmartMerge() {
-    if (busyAction) return;
-    setBusyAction('merge');
-    setHydrateHint(null);
-    try {
-      const lockRun = await withCloudSyncLock(async () => {
-        const res = await mergeCloudAndLocalAndUpload((label) => setHydrateHint(label));
-        if (!res) return null;
-        markCloudSynced({
-          cloud_rev: res.cloudRev,
-          device_name: localDevice,
-          updated_at: res.updatedAt,
-          summary: res.summary,
-        });
-        broadcastTabEvent('cloud_synced', {
-          cloudRev: res.cloudRev,
-          pulled: true,
-        });
-        return res;
-      });
-      if (lockRun.skipped) {
-        showToast('另一标签页正在同步中，请稍后再试');
-        setBusyAction(null);
-        setHydrateHint(null);
-        return;
-      }
-      if (!lockRun.result) {
-        showToast('云端暂无可合并的存档');
-        setBusyAction(null);
-        setHydrateHint(null);
-        return;
-      }
-      showToast('已智能合并双端数据并同步，正在刷新...');
-      window.location.reload();
-    } catch (err) {
-      if (err instanceof CloudError && err.status === 401) {
-        cloud.logout();
-        resetCloudState();
-      }
-      showToast(formatCloudErrorMessage(err));
-      setBusyAction(null);
-      setHydrateHint(null);
-    }
-  }
+  const humanSummary =
+    remoteOnly.length > 0 && localOnly.length === 0
+      ? `云端的内容更多（${remoteOnly.join('、')}），建议用云端覆盖本机。`
+      : localOnly.length > 0 && remoteOnly.length === 0
+        ? `这台设备的内容更多（${localOnly.join('、')}），建议用本机覆盖云端。`
+        : remoteOnly.length === 0 && localOnly.length === 0
+          ? '两边内容数量差不多，请选你要保留的那一份。'
+          : `两边各有新内容：本机${localOnly.join('、') || '无新增'}；云端${remoteOnly.join('、') || '无新增'}。请选你要保留哪一份。`;
 
   async function handleUseCloud() {
     if (busyAction) return;
@@ -124,9 +96,17 @@ export function CloudConflictModal({
       const lockRun = await withCloudSyncLock(async () => {
         const snap = await downloadAndApplyCloudSnapshot();
         if (!snap) return null;
-        await hydrateCloudBooksAfterPull((done, total, title) => {
-          setHydrateHint(`正在拉取正文 (${done}/${total})《${title}》`);
-        });
+        if (snap.syncedSettings) {
+          applySyncedSettings(snap.syncedSettings);
+        }
+        await hydrateCloudBooksAfterPull(
+          (done, total, title) => {
+            setHydrateHint(`正在下载正文 (${done}/${total})《${title}》`);
+          },
+          (done, total, title) => {
+            setIndexingStatus(done < total ? { active: true, done, total, title } : null);
+          },
+        );
         markCloudSynced({
           cloud_rev: snap.cloud_rev,
           device_name: snap.device_name,
@@ -140,19 +120,19 @@ export function CloudConflictModal({
         return snap;
       });
       if (lockRun.skipped) {
-        showToast('另一标签页正在同步中，请稍后再试');
+        showToast('另一个窗口正在同步，请稍等一下再点');
         setBusyAction(null);
         setHydrateHint(null);
         return;
       }
       const snap = lockRun.result;
       if (!snap) {
-        showToast('云端暂无可恢复的快照');
+        showToast('云端还没有保存过内容');
         setBusyAction(null);
         setHydrateHint(null);
         return;
       }
-      showToast('已从云端恢复本地数据，正在刷新...');
+      showToast('已换成云端内容，马上刷新…');
       window.location.reload();
     } catch (err) {
       if (err instanceof CloudError && err.status === 401) {
@@ -171,9 +151,12 @@ export function CloudConflictModal({
     try {
       const lockRun = await withCloudSyncLock(async () => {
         await syncPendingBookContents();
-        const prepared = await buildPreparedCloudSnapshot();
+        const prepared = await buildPreparedCloudSnapshot({
+          readingSkills,
+          dailyGoal: aiConfig.dailyGoal,
+        });
         if (prepared.overBudget) {
-          return { overBudget: true as const, bytes: prepared.bytes };
+          return { overBudget: true as const };
         }
         const res = await cloud.upload({
           payload: prepared.payload,
@@ -192,19 +175,18 @@ export function CloudConflictModal({
         return { overBudget: false as const, cloudRev: res.cloud_rev };
       });
       if (lockRun.skipped) {
-        showToast('另一标签页正在同步中，请稍后再试');
+        showToast('另一个窗口正在同步，请稍等一下再点');
         setBusyAction(null);
         return;
       }
       if (lockRun.result?.overBudget) {
-        showToast(
-          `存档仍有 ${(lockRun.result.bytes / 1048576).toFixed(1)} MB，请精简后再覆盖云端`,
-        );
+        setCloudOverBudget(true);
+        showToast('这次内容太多，没能上传。请到设置里点「清理大图片」再试试');
         setBusyAction(null);
         return;
       }
       await onResolved();
-      showToast('已用本机覆盖云端');
+      showToast('已把本机内容保存到云端');
     } catch (err) {
       if (err instanceof CloudError && err.status === 401) {
         cloud.logout();
@@ -224,7 +206,7 @@ export function CloudConflictModal({
       aria-labelledby="cloud-conflict-title"
     >
       <div
-        className="panel w-full max-w-xl rounded-[26px] p-5 sm:p-6 space-y-5 my-auto"
+        className="panel w-full max-w-xl rounded-[28px] p-5 sm:p-6 space-y-5 my-auto modal-sheet-in"
         style={{
           boxShadow: '0 24px 64px -16px rgba(0, 0, 0, 0.35)',
         }}
@@ -232,20 +214,20 @@ export function CloudConflictModal({
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-start gap-2.5 min-w-0">
             <div
-              className="w-9 h-9 rounded-2xl flex items-center justify-center shrink-0 mt-0.5"
+              className="w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 mt-0.5"
               style={{
-                backgroundColor: 'var(--tint-butter-soft)',
-                color: 'var(--tint-butter-ink)',
+                backgroundColor: 'var(--brand-soft)',
+                color: 'var(--brand)',
               }}
             >
-              <AlertTriangle className="w-4 h-4" />
+              <AlertTriangle className="w-5 h-5" />
             </div>
             <div className="space-y-1 min-w-0">
-              <h3 id="cloud-conflict-title" className="text-base font-semibold tracking-tight">
-                发现云端与本机版本不一致
+              <h3 id="cloud-conflict-title" className="font-editorial text-lg font-semibold tracking-tight">
+                这台设备和云端的内容不一样
               </h3>
               <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-                为防止误删任何一条笔记或拼图，系统不会自动覆盖。请对比以下摘要后手动二选一：
+                为了不弄丢你的书和笔记，系统不会擅自替换。请看看下面哪一份是你想要的，点一个按钮就行：
               </p>
             </div>
           </div>
@@ -262,10 +244,10 @@ export function CloudConflictModal({
         </div>
 
         <div
-          className="rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed border"
+          className="rounded-2xl px-4 py-3 text-xs leading-relaxed border"
           style={{
-            backgroundColor: 'var(--tint-butter-soft)',
-            borderColor: 'var(--tint-butter-ink)',
+            backgroundColor: 'var(--brand-soft)',
+            borderColor: 'var(--brand-border)',
             color: 'var(--text)',
           }}
         >
@@ -277,33 +259,34 @@ export function CloudConflictModal({
           {/* Local card */}
           <div
             className="panel-subtle rounded-2xl p-4 space-y-3 border"
-            style={{ borderColor: 'var(--border)' }}
+            style={{
+              borderColor: suggested === 'push' ? 'var(--brand)' : 'var(--border)',
+            }}
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold">
-                <Laptop className="w-3.5 h-3.5" style={{ color: 'var(--tint-matcha)' }} />
-                <span>本机当前数据</span>
+                <Laptop className="w-4 h-4" style={{ color: 'var(--tint-matcha)' }} />
+                <span>本机里的内容</span>
               </div>
-              <span
-                className="text-[10px] font-mono px-2 py-0.5 rounded-full truncate max-w-[120px]"
-                style={{
-                  backgroundColor: 'var(--surface-2)',
-                  color: 'var(--text-muted)',
-                }}
-              >
-                {localDevice}
-              </span>
+              {suggested === 'push' && (
+                <span
+                  className="text-[10px] font-semibold px-2 py-0.5 rounded-full"
+                  style={{ backgroundColor: 'var(--brand)', color: 'var(--brand-ink)' }}
+                >
+                  推荐
+                </span>
+              )}
             </div>
-            <div className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
-              本机当前 · 已同步到 {cloud.syncedRev} 版
+            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              当前设备（{localDevice}）
             </div>
-            <dl className="space-y-1.5 pt-1 border-t" style={{ borderColor: 'var(--border)' }}>
+            <dl className="space-y-1.5 pt-2 border-t" style={{ borderColor: 'var(--border)' }}>
               {METRICS.map((m) => {
                 const val = Number(conflict.local[m.key] ?? 0);
                 return (
                   <div key={m.key} className="flex items-center justify-between text-xs">
                     <dt style={{ color: 'var(--text-muted)' }}>{m.label}</dt>
-                    <dd className="font-mono tabular-nums font-medium">
+                    <dd className="font-mono tabular-nums font-semibold">
                       {val.toLocaleString()} {m.unit}
                     </dd>
                   </div>
@@ -315,33 +298,34 @@ export function CloudConflictModal({
           {/* Cloud card */}
           <div
             className="panel-subtle rounded-2xl p-4 space-y-3 border"
-            style={{ borderColor: 'var(--tint-sky)' }}
+            style={{
+              borderColor: suggested === 'pull' ? 'var(--brand)' : 'var(--border)',
+            }}
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold">
-                <Smartphone className="w-3.5 h-3.5" style={{ color: 'var(--tint-sky)' }} />
-                <span>云端最新存档</span>
+                <Smartphone className="w-4 h-4" style={{ color: 'var(--tint-sky)' }} />
+                <span>云端存的内容</span>
               </div>
-              <span
-                className="text-[10px] font-mono px-2 py-0.5 rounded-full truncate max-w-[120px]"
-                style={{
-                  backgroundColor: 'var(--tint-sky-soft, var(--surface-2))',
-                  color: 'var(--tint-sky-ink, var(--text))',
-                }}
-              >
-                {conflict.remote.device_name || '其他设备'}
-              </span>
+              {suggested === 'pull' && (
+                <span
+                  className="text-[10px] font-semibold px-2 py-0.5 rounded-full"
+                  style={{ backgroundColor: 'var(--brand)', color: 'var(--brand-ink)' }}
+                >
+                  推荐
+                </span>
+              )}
             </div>
-            <div className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
-              第 {conflict.remote.cloud_rev} 版 · {formatCloudTimestamp(conflict.remote.updated_at)}
+            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              来自 {conflict.remote.device_name || '其他设备'} · {formatCloudTimestamp(conflict.remote.updated_at)}
             </div>
-            <dl className="space-y-1.5 pt-1 border-t" style={{ borderColor: 'var(--border)' }}>
+            <dl className="space-y-1.5 pt-2 border-t" style={{ borderColor: 'var(--border)' }}>
               {METRICS.map((m) => {
                 const val = Number(remoteSummary[m.key] ?? 0);
                 return (
                   <div key={m.key} className="flex items-center justify-between text-xs">
                     <dt style={{ color: 'var(--text-muted)' }}>{m.label}</dt>
-                    <dd className="font-mono tabular-nums font-medium">
+                    <dd className="font-mono tabular-nums font-semibold">
                       {val.toLocaleString()} {m.unit}
                     </dd>
                   </div>
@@ -351,50 +335,56 @@ export function CloudConflictModal({
           </div>
         </div>
 
-        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-end gap-2 pt-1">
-          <button
-            type="button"
-            disabled={busyAction !== null}
-            onClick={onCancel}
-            className="btn-ghost px-3.5 py-2.5 rounded-xl text-xs font-medium order-4 sm:order-1"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            disabled={busyAction !== null}
-            onClick={() => void handleForceUploadLocal()}
-            className={`${suggested === 'push' ? 'btn-primary' : 'btn-ghost'} px-3.5 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-3 sm:order-2`}
-            style={{
-              borderColor: 'var(--tint-coral)',
-              color: 'var(--tint-coral-ink, #c94a4a)',
-            }}
-          >
-            <CloudUpload className="w-3.5 h-3.5" />
-            <span>{busyAction === 'push' ? '正在覆盖云端...' : '本地覆盖云端'}</span>
-          </button>
-          <button
-            type="button"
-            disabled={busyAction !== null}
-            onClick={() => void handleUseCloud()}
-            className={`${suggested === 'pull' ? 'btn-primary' : 'btn-ghost'} px-3.5 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-2 sm:order-3`}
-          >
-            <CloudDownload className="w-3.5 h-3.5" />
-            <span>
-              {busyAction === 'pull' ? hydrateHint || '正在恢复本地...' : '云端覆盖本地'}
-            </span>
-          </button>
-          <button
-            type="button"
-            disabled={busyAction !== null}
-            onClick={() => void handleSmartMerge()}
-            className={`${suggested === 'merge' ? 'btn-primary' : 'btn-ghost'} px-4 py-2.5 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 order-1 sm:order-4`}
-          >
-            <GitMerge className="w-3.5 h-3.5" />
-            <span>
-              {busyAction === 'merge' ? hydrateHint || '正在智能合并...' : '智能合并双方（推荐）'}
-            </span>
-          </button>
+        {/* Plain-language consequence + 2 explicit choices + cancel */}
+        <div className="space-y-2.5 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => void handleUseCloud()}
+              className={`${suggested === 'pull' ? 'btn-brand' : 'btn-ghost'} px-4 py-3 rounded-2xl text-left transition flex flex-col gap-0.5 disabled:opacity-60`}
+            >
+              <span className="text-xs font-semibold inline-flex items-center gap-1.5">
+                <CloudDownload className="w-4 h-4 shrink-0" />
+                {busyAction === 'pull' ? hydrateHint || '正在换成云端内容…' : '用云端覆盖本机'}
+              </span>
+              <span
+                className="text-[11px] opacity-80"
+                style={{ color: suggested === 'pull' ? 'var(--brand-ink)' : 'var(--text-muted)' }}
+              >
+                这台设备现在的数据会被替换成云端这份
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => void handleForceUploadLocal()}
+              className={`${suggested === 'push' ? 'btn-brand' : 'btn-ghost'} px-4 py-3 rounded-2xl text-left transition flex flex-col gap-0.5 disabled:opacity-60`}
+            >
+              <span className="text-xs font-semibold inline-flex items-center gap-1.5">
+                <CloudUpload className="w-4 h-4 shrink-0" />
+                {busyAction === 'push' ? '正在替换云端…' : '用本机覆盖云端'}
+              </span>
+              <span
+                className="text-[11px] opacity-80"
+                style={{ color: suggested === 'push' ? 'var(--brand-ink)' : 'var(--text-muted)' }}
+              >
+                云端现在的数据会被替换成这台设备这份
+              </span>
+            </button>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={onCancel}
+              className="btn-ghost px-4 py-2 rounded-xl text-xs font-medium"
+            >
+              先不选，稍后再说
+            </button>
+          </div>
         </div>
       </div>
     </div>

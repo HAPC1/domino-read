@@ -8,7 +8,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { deleteBookAndCleanup } from '../../db/repository';
+import { deleteBookAndCleanup, getBookDeleteImpact } from '../../db/repository';
 import { db } from '../../db/schema';
 import {
   attachBookTextIfWithinLimit,
@@ -121,6 +121,7 @@ export function BookshelfView() {
     setActiveBookId,
     setTab,
     darkMode,
+    lowPowerMode,
     shelfCatalogOpen,
     setShelfCatalogOpen,
     showToast,
@@ -134,6 +135,10 @@ export function BookshelfView() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmDeleteImpact, setConfirmDeleteImpact] = useState<{
+    puzzleCount: number;
+    highlightCount: number;
+  } | null>(null);
   const hydratingRef = useRef(false);
 
   const loadBooks = useCallback(async () => {
@@ -243,7 +248,7 @@ export function BookshelfView() {
       setShelfCatalogOpen(false);
       await loadBooks();
       if (tooLargeForCloud) {
-        showToast('这本书超过 50MB，仅同步元数据');
+        showToast('这本书文件较大，先只同步书名和进度');
       } else if (transcodedFrom) {
         showToast(`已从 ${transcodedFrom} 转为 UTF-8，导入《${record.title}》`);
       } else {
@@ -270,6 +275,8 @@ export function BookshelfView() {
   async function handleDelete(book: BookRecord) {
     if (confirmDeleteId !== book.id) {
       setConfirmDeleteId(book.id);
+      const impact = await getBookDeleteImpact(book.id);
+      setConfirmDeleteImpact(impact);
       return;
     }
     await deleteBookAndCleanup(book.id);
@@ -277,8 +284,9 @@ export function BookshelfView() {
       setActiveBookId(null);
     }
     setConfirmDeleteId(null);
+    setConfirmDeleteImpact(null);
     await loadBooks();
-    showToast(`已从书架移除《${book.title}》`);
+    showToast(`《${book.title}》已移到回收站，随时可以在设置里恢复`);
   }
 
   async function handleSetCategory(bookId: string, category: string) {
@@ -350,12 +358,12 @@ export function BookshelfView() {
       {/* Main Full-Viewport Frameless 3D Book Gallery */}
       {books.length === 0 ? (
         <div className="w-full h-dvh flex flex-col items-center justify-center p-8 text-center space-y-4">
-          <p className="text-base font-semibold tracking-tight">书廊还是空的</p>
-          <p className="text-xs max-w-xs" style={{ color: 'var(--text-muted)' }}>
-            导入本地 EPUB / TXT / PDF 电子书，或在底部灵动岛进入设置恢复公版经典书单。
+          <p className="font-editorial text-xl font-semibold tracking-tight">书架还是空的</p>
+          <p className="text-xs max-w-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+            导入一本 EPUB、TXT 或 PDF 电子书就能马上开始阅读，也可以去「设置」一键恢复内置经典书单。
           </p>
-          <label className="btn-primary px-5 py-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer">
-            <Plus className="w-3.5 h-3.5" />
+          <label className="btn-brand px-5 py-2.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
+            <Plus className="w-4 h-4" />
             <span>导入第一本书</span>
             <input
               type="file"
@@ -365,8 +373,72 @@ export function BookshelfView() {
             />
           </label>
         </div>
+      ) : lowPowerMode ? (
+        /* P2: Fast 2D grid shelf when Low Power Mode is enabled (skips Three.js 3D) */
+        <div className="w-full h-dvh overflow-y-auto px-4 sm:px-8 pt-6 pb-28">
+          <div className="max-w-4xl mx-auto space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h2 className="font-editorial text-xl font-semibold">我的书架</h2>
+                <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  省电模式 · 共 {books.length} 本书
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShelfCatalogOpen(true)}
+                className="btn-brand px-3.5 py-2 rounded-full text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>管理 / 导入</span>
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {(booksByCategory.length > 0 ? booksByCategory : books).map((b) => {
+                const pct =
+                  b.chapters.length > 0
+                    ? Math.round(((b.lastChapterIndex + 1) / b.chapters.length) * 100)
+                    : 0;
+                return (
+                  <button
+                    key={b.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveBookId(b.id);
+                      setTab('reader');
+                    }}
+                    className="panel spotlight-card rounded-2xl p-3.5 text-left flex items-center gap-3"
+                  >
+                    <MinimalBookThumb book={b} />
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="text-sm font-semibold truncate">{b.title}</div>
+                      <div className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+                        {b.author || '本地藏书'} · 已读 {pct}%
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
       ) : (
         <Shelf3DErrorBoundary onOpenCatalog={() => setShelfCatalogOpen(true)}>
+          {/* Floating 1-Tap Import / Catalog Pill (Zero-Discovery 10yo UX × Warm Editorial) */}
+          <div
+            className="pointer-events-none fixed top-4 right-4 z-20 flex items-center gap-2"
+            style={{ paddingTop: 'var(--safe-top)' }}
+          >
+            <button
+              type="button"
+              onClick={() => setShelfCatalogOpen(true)}
+              aria-label="管理书架或导入新书"
+              className="pointer-events-auto btn-brand px-3.5 py-2 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 shadow-lg active:scale-95 transition"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>导入 / 找书</span>
+            </button>
+          </div>
           <Suspense
             fallback={
               <div
@@ -451,15 +523,15 @@ export function BookshelfView() {
               style={{ borderColor: 'var(--border)' }}
             >
               <div>
-                <h2 className="text-sm font-semibold tracking-tight">馆藏目录</h2>
+                <h2 className="font-editorial text-base font-semibold tracking-tight">我的书架</h2>
                 <p className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
-                  共 {books.length} 本本地藏书
+                  共 {books.length} 本书
                 </p>
               </div>
               <div className="flex items-center gap-2">
-                <label className="btn-primary px-3.5 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1 cursor-pointer">
+                <label className="btn-brand px-3.5 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1 cursor-pointer">
                   <Plus className="w-3.5 h-3.5" />
-                  <span>导入</span>
+                  <span>导入书</span>
                   <input
                     type="file"
                     accept=".epub,.txt,.pdf"
@@ -653,14 +725,37 @@ export function BookshelfView() {
                                 color: isConfirmingDel ? '#ffffff' : 'var(--tint-coral-ink)',
                                 backgroundColor: isConfirmingDel ? '#c95c50' : 'transparent',
                               }}
-                              title="删除书籍"
+                              title="移入回收站"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
-                              {isConfirmingDel && <span>确认</span>}
+                              {isConfirmingDel && <span>确认删除</span>}
                             </button>
                           </div>
                         )}
                       </div>
+
+                      {isConfirmingDel && (
+                        <div
+                          className="pt-2 border-t flex items-center justify-between gap-2 text-[11px]"
+                          style={{ borderColor: 'var(--border)', color: 'var(--tint-coral-ink)' }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <span>
+                            将移入回收站（关联 {confirmDeleteImpact?.puzzleCount ?? 0} 块拼图、
+                            {confirmDeleteImpact?.highlightCount ?? 0} 条划线，去设置随时可恢复）
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteId(null);
+                              setConfirmDeleteImpact(null);
+                            }}
+                            className="btn-ghost px-2 py-1 rounded-lg text-[10px] shrink-0"
+                          >
+                            取消
+                          </button>
+                        </div>
+                      )}
 
                       {/* Inline Category Picker */}
                       {isEditingCategory && (

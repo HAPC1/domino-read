@@ -1,15 +1,23 @@
-import { db, runWithoutDirtyTracking } from '../db/schema';
+import { db, runWithoutDirtyTracking } from '../db/schema.ts';
 import {
   buildSnapshot,
   cloud,
   CloudError,
   decodeText,
+  DEFAULT_CLOUD_LIMITS,
   deviceName,
+  getCachedCloudLimits,
+  setCachedCloudLimits,
   slimPayload,
+  SNAPSHOT_SCHEMA_VERSION,
+  SNAPSHOT_TABLES,
+  summarizeSnapshot,
+  type CloudLimits,
   type CloudMeta,
   type CloudSnapshot,
   type CloudSummary,
-} from '../lib/domino-cloud';
+  type SnapshotPayload,
+} from '../lib/domino-cloud.ts';
 import type {
   BookChapter,
   BookRecord,
@@ -17,37 +25,67 @@ import type {
   CanvasNodeRecord,
   CanvasStrokeRecord,
   CloudChapterManifestEntry,
+  CloudSyncedSettings,
   DailyThoughtSnapshot,
   DominoTile,
+  HighlightRecord,
   Puzzle,
   ReadingPlan,
   UserMemory,
 } from '../types/domino';
-import { createId } from '../utils/date';
-import { sanitizeImageDataUrl, stripDangerousKeys } from '../utils/sanitize';
-import { splitTextToParagraphs, splitTxtByHeadings } from '../utils/textSplit';
-import { mergeCloudAndLocalSnapshots, type SnapshotTables } from './syncMerge';
+import { createId, formatDateKey } from '../utils/date.ts';
+import {
+  isRecordWithId,
+  sanitizeImageDataUrl,
+  sanitizeReadingSkills,
+  stripDangerousKeys,
+} from '../utils/sanitize.ts';
+import { splitTextToParagraphs, splitTxtByHeadings } from '../utils/textSplit.ts';
+import { indexBookInBackground } from './rag.ts';
+import { recordDiagnostic } from './storageGuard.ts';
 
 export {
   cloud,
   CloudError,
   decodeText,
+  DEFAULT_CLOUD_LIMITS,
   deviceName,
+  getCachedCloudLimits,
+  setCachedCloudLimits,
+  SNAPSHOT_SCHEMA_VERSION,
+  SNAPSHOT_TABLES,
+  summarizeSnapshot,
+  type CloudLimits,
   type CloudMeta,
   type CloudSnapshot,
   type CloudSummary,
+  type SnapshotPayload,
 };
 
-export const MAX_BOOK_TEXT_BYTES = 50 * 1024 * 1024;
-export const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
 export const MAX_CLOUD_COVER_CHARS = 45_000;
+
+/** Reads current cloud limits (from server `/auth/config` cache, falling back to defaults). */
+export function getCloudLimits(): CloudLimits {
+  return getCachedCloudLimits();
+}
+
+export async function refreshCloudLimits(): Promise<CloudLimits> {
+  try {
+    const cfg = await cloud.authConfig();
+    if (cfg.limits) {
+      return setCachedCloudLimits(cfg.limits);
+    }
+  } catch {
+    // keep cached/default limits when offline
+  }
+  return getCachedCloudLimits();
+}
 
 const coverCompressCache = new Map<string, string>();
 
 /**
  * Compresses a book cover data URL into a compact JPEG (<= 260×360, <= 45 KB)
- * so it can travel inside `BookRecord.cloudCoverDataUrl` without being stripped
- * by `slimPayload`'s `coverDataUrl > 2KB` rule or bloating the 8 MB snapshot budget.
+ * so it can travel inside `BookRecord.cloudCoverDataUrl` without bloating the cloud snapshot budget.
  */
 export async function compressCoverForCloud(
   coverDataUrl: string | undefined,
@@ -118,7 +156,7 @@ function normalizeHeadingKey(raw: string): string {
 export interface ConflictState {
   local: CloudSummary;
   remote: CloudMeta;
-  pendingPayload?: Record<string, unknown[]>;
+  pendingPayload?: SnapshotPayload;
 }
 
 /**
@@ -156,13 +194,6 @@ export function buildBookTextAndManifest(
     });
   }
   return { text: sections.join('\n\n').trim(), manifest };
-}
-
-/**
- * Serializes a book's chapters into plain UTF-8 text suitable for cloud content upload.
- */
-export function extractBookPlainText(book: Pick<BookRecord, 'chapters'>): string {
-  return buildBookTextAndManifest(book).text;
 }
 
 /**
@@ -287,7 +318,7 @@ export function utf8ByteLength(text: string): number {
 
 /**
  * Attaches plain text to a book record and uploads it via content-addressed endpoint
- * when within the 15 MB UTF-8 limit.
+ * when within the server-configured `max_book_bytes` limit.
  */
 export async function attachBookTextIfWithinLimit(
   book: Pick<BookRecord, 'id' | 'contentKey'>,
@@ -298,7 +329,8 @@ export async function attachBookTextIfWithinLimit(
     return { attached: false, tooLarge: false, byteLength: 0 };
   }
   const byteLength = utf8ByteLength(trimmed);
-  if (byteLength > MAX_BOOK_TEXT_BYTES) {
+  const { max_book_bytes } = getCloudLimits();
+  if (byteLength > max_book_bytes) {
     return { attached: false, tooLarge: true, byteLength };
   }
   await cloud.attachBookContent(book, trimmed);
@@ -352,31 +384,97 @@ export async function syncPendingBookContents(): Promise<{
 }
 
 /**
- * v1.8 P0：单机用户首次绑定空云端账号（cloud_rev === 0）时，立即静默首传本地书架与笔记。
- * 云端已有数据或本地为空时返回 uploaded: false（不覆盖、不上传空快照）。
+ * T2: Checks whether local IndexedDB has ZERO user content across all user tables
+ * (books, puzzles, plans, highlights, canvas nodes/edges/strokes, memories).
  */
-export async function autoFirstUploadIfCloudEmpty(meta: CloudMeta): Promise<{
+export async function isLocalDatabaseEmpty(): Promise<boolean> {
+  const [books, puzzles, plans, highlights, nodes, edges, strokes, memories] =
+    await Promise.all([
+      db.books.toArray(),
+      db.puzzles.toArray(),
+      db.readingPlans.toArray(),
+      db.highlights.toArray(),
+      db.canvasNodes.toArray(),
+      db.canvasEdges.toArray(),
+      db.canvasStrokes.toArray(),
+      db.userMemories.count(),
+    ]);
+  const activeBooks = books.filter((b) => !b.deletedAt).length;
+  const activePuzzles = puzzles.filter((p) => !p.deletedAt).length;
+  const activePlans = plans.filter((p) => !p.deletedAt).length;
+  const activeHighlights = highlights.filter((h) => !h.deletedAt).length;
+  const activeCanvas =
+    nodes.filter((n) => !n.deletedAt).length +
+    edges.filter((e) => !e.deletedAt).length +
+    strokes.filter((s) => !s.deletedAt).length;
+  return (
+    activeBooks === 0 &&
+    activePuzzles === 0 &&
+    activePlans === 0 &&
+    activeHighlights === 0 &&
+    activeCanvas === 0 &&
+    memories === 0
+  );
+}
+
+/**
+ * T1/T2: Evaluates cloud vs local sync decision strictly under v2.0 Constitution:
+ * - Never auto-merges.
+ * - Never silently overwrites non-empty local data when versions diverge.
+ * - Only auto-pulls when local DB is completely empty and cloud has data (`cloud_rev > 0`).
+ */
+export function evaluateSyncResolution(params: {
+  remoteRev: number;
+  syncedRev: number;
+  localEmpty: boolean;
+  cloudPending: boolean;
+}): 'in_sync' | 'auto_pull' | 'conflict' | 'upload_pending' {
+  const { remoteRev, syncedRev, localEmpty, cloudPending } = params;
+  if (remoteRev !== syncedRev) {
+    if (localEmpty && remoteRev > 0) {
+      return 'auto_pull';
+    }
+    return 'conflict';
+  }
+  if (cloudPending) {
+    if (syncedRev > 0 && localEmpty) {
+      return 'conflict';
+    }
+    return 'upload_pending';
+  }
+  return 'in_sync';
+}
+
+/**
+ * 单机用户首次绑定空云端账号（cloud_rev === 0）时，立即首传本地书架与笔记。
+ * 云端已有数据或本地为空时返回 uploaded: false（绝不静默覆盖）。
+ */
+export async function autoFirstUploadIfCloudEmpty(
+  meta: CloudMeta,
+  settings?: CloudSyncedSettings,
+): Promise<{
   uploaded: boolean;
   books?: number;
   cloudRev?: number;
   skippedTooLarge?: number;
+  overBudget?: boolean;
 }> {
   if (!cloud.loggedIn || meta.cloud_rev !== 0) return { uploaded: false };
 
-  const [allBooks, puzzleCount, planCount] = await Promise.all([
-    db.books.toArray(),
-    db.puzzles.count(),
-    db.readingPlans.count(),
-  ]);
-  const activeBooks = allBooks.filter((b) => !b.deletedAt);
-  if (activeBooks.length === 0 && puzzleCount === 0 && planCount === 0) {
+  const localEmpty = await isLocalDatabaseEmpty();
+  if (localEmpty) {
     return { uploaded: false };
   }
+  const activeBooksCount = (await db.books.toArray()).filter((b) => !b.deletedAt).length;
 
   const contentRes = await syncPendingBookContents();
-  const prepared = await buildPreparedCloudSnapshot();
+  const prepared = await buildPreparedCloudSnapshot(settings);
   if (prepared.overBudget) {
-    return { uploaded: false, skippedTooLarge: contentRes.skippedTooLarge };
+    return {
+      uploaded: false,
+      skippedTooLarge: contentRes.skippedTooLarge,
+      overBudget: true,
+    };
   }
 
   const res = await cloud.upload({
@@ -386,85 +484,68 @@ export async function autoFirstUploadIfCloudEmpty(meta: CloudMeta): Promise<{
   });
   return {
     uploaded: true,
-    books: activeBooks.length,
+    books: activeBooksCount,
     cloudRev: res.cloud_rev,
     skippedTooLarge: contentRes.skippedTooLarge,
   };
 }
 
 /**
- * Computes accurate local summary aligned with the product glossary and current Dexie v5 schema.
- * Excludes soft-deleted books and tiles belonging to soft-deleted plans or uncompleted future days.
+ * Computes accurate local summary using the single-source `summarizeSnapshot`.
  */
 export async function computeLocalCloudSummary(): Promise<CloudSummary> {
-  const [allBooks, allPuzzles, allPlans, allTiles] = await Promise.all([
+  const [books, puzzles, readingPlans, dominoTiles] = await Promise.all([
     db.books.toArray(),
     db.puzzles.toArray(),
     db.readingPlans.toArray(),
     db.dominoTiles.toArray(),
   ]);
-
-  const activeBooks = allBooks.filter((b) => !b.deletedAt);
-  const validPlanIds = new Set(allPlans.filter((p) => !p.deletedAt).map((p) => p.id));
-  const completedStatuses = new Set(['lit', 'sealed', 'rest']);
-  const days = new Set(
-    allTiles
-      .filter(
-        (t) =>
-          validPlanIds.has(t.planId) &&
-          completedStatuses.has(t.status) &&
-          typeof t.dateKey === 'string' &&
-          t.dateKey.length > 0,
-      )
-      .map((t) => t.dateKey),
-  );
-  const chars = activeBooks.reduce(
-    (sum, b) => sum + (typeof b.totalChars === 'number' ? b.totalChars : 0),
-    0,
-  );
-  const notes = allPuzzles.filter(
-    (p) => Boolean(p.aiSummary?.trim() || p.userAnchorQuote?.trim() || p.insights?.length),
-  ).length;
-
-  return {
-    books: activeBooks.length,
-    puzzles: allPuzzles.length,
-    dominoDays: days.size,
-    notes,
-    chars,
-  };
+  return summarizeSnapshot({ books, puzzles, readingPlans, dominoTiles });
 }
 
 /**
- * Builds and slims a cloud snapshot payload while preserving v5 Inspiration Canvas tables,
- * compact chapter manifests, and stripping large local-only blobs/chapters/covers so 20+ books stay under 8 MB.
+ * T3 + T6 + T8: Builds and slims a cloud snapshot payload from the single-source `SNAPSHOT_TABLES`,
+ * stamps `schemaVersion`, attaches synced settings (`readingSkills` & `dailyGoal` only — never appearance/BYOK),
+ * and performs an automatic aggressive second-pass slim retry when over server `max_snapshot_bytes`.
  */
-export async function buildPreparedCloudSnapshot(): Promise<{
-  payload: Record<string, unknown[]>;
+export async function buildPreparedCloudSnapshot(
+  settings?: CloudSyncedSettings,
+  maxBytesOverride?: number,
+): Promise<{
+  payload: SnapshotPayload;
   summary: CloudSummary;
   stripped: string[];
   bytes: number;
   overBudget: boolean;
+  autoSlimmed: boolean;
 }> {
+  const maxSnapshotBytes = maxBytesOverride ?? getCloudLimits().max_snapshot_bytes;
   const { payload } = await buildSnapshot(db);
+  payload.schemaVersion = SNAPSHOT_SCHEMA_VERSION;
 
-  // Include v5 Inspiration Canvas tables without mutating domino-cloud.ts internals
-  const [canvasNodes, canvasEdges, canvasStrokes] = await Promise.all([
-    db.canvasNodes.toArray(),
-    db.canvasEdges.toArray(),
-    db.canvasStrokes.toArray(),
-  ]);
-  payload.canvasNodes = canvasNodes;
-  payload.canvasEdges = canvasEdges;
-  payload.canvasStrokes = canvasStrokes;
+  if (settings && (settings.readingSkills?.length || typeof settings.dailyGoal === 'number')) {
+    const cleanSettings: CloudSyncedSettings = {};
+    if (Array.isArray(settings.readingSkills) && settings.readingSkills.length > 0) {
+      cleanSettings.readingSkills = settings.readingSkills;
+    }
+    if (
+      typeof settings.dailyGoal === 'number' &&
+      Number.isFinite(settings.dailyGoal) &&
+      settings.dailyGoal >= 100
+    ) {
+      cleanSettings.dailyGoal = Math.round(settings.dailyGoal);
+    }
+    if (cleanSettings.readingSkills || cleanSettings.dailyGoal) {
+      payload.settings = cleanSettings;
+    }
+  }
 
   const rawBooks = await Promise.all(
     ((payload.books as Array<Record<string, unknown>>) ?? []).map(async (b) => {
       const copy: Record<string, unknown> = { ...b };
       delete copy.fileBlob;
 
-      // Preserve a compact <= 45 KB JPEG cover in `cloudCoverDataUrl` so `slimPayload`
-      // does not strip book covers across devices.
+      // Preserve a compact <= 45 KB JPEG cover in `cloudCoverDataUrl`
       if (!copy.deletedAt) {
         const sourceCover =
           typeof copy.coverDataUrl === 'string' && copy.coverDataUrl
@@ -485,7 +566,6 @@ export async function buildPreparedCloudSnapshot(): Promise<{
       }
 
       if (typeof copy.contentKey === 'string' && copy.contentKey.length > 0) {
-        // Preserve compact chapter manifest so other devices reconstruct exact chapter IDs/boundaries
         if (Array.isArray(copy.chapters) && copy.chapters.length > 0) {
           const { manifest } = buildBookTextAndManifest({
             chapters: copy.chapters as BookChapter[],
@@ -497,7 +577,7 @@ export async function buildPreparedCloudSnapshot(): Promise<{
         // Text is stored separately in cloud book_contents; omit full chapter paragraphs in snapshot
         copy.chapters = [];
       } else if (Array.isArray(copy.chapters) && copy.chapters.length > 0) {
-        // Strip local-only EPUB inline illustrations so they never bloat the 8 MB cloud snapshot
+        // Strip local-only EPUB inline illustrations so they never bloat the cloud snapshot
         copy.chapters = (copy.chapters as BookChapter[]).map(({ images: _omit, ...rest }) => rest);
       }
       if (
@@ -512,17 +592,16 @@ export async function buildPreparedCloudSnapshot(): Promise<{
   );
   payload.books = rawBooks;
 
-  // Use the real 8 MB snapshot ceiling instead of domino-cloud's 6 MB default so 6-8 MB
-  // snapshots keep plan covers and canvas stickers intact.
-  const slim = slimPayload(payload as Record<string, any[]>, MAX_SNAPSHOT_BYTES);
-  let finalPayload = slim.payload;
+  const slim = slimPayload(payload, maxSnapshotBytes);
+  let finalPayload = slim.payload as SnapshotPayload;
   let finalBytes = slim.bytes;
   let finalOverBudget = slim.overBudget;
   const stripped = [...slim.stripped];
+  let autoSlimmed = false;
 
-  // If non-book inline data: images (large stickers / plan covers / tile custom art) still push
-  // snapshot past the 8 MB limit, strip oversized inline data URLs cleanly so sync never locks up with 413.
+  // T3: Automatic extra-slim retry pass when over budget (always preserving contentKey & cloudChapterManifest)
   if (finalOverBudget) {
+    autoSlimmed = true;
     const stripHeavyDataUrl = (
       rows: unknown[] | undefined,
       field: string,
@@ -533,28 +612,49 @@ export async function buildPreparedCloudSnapshot(): Promise<{
         if (!item || typeof item !== 'object') continue;
         const rec = item as Record<string, unknown>;
         const v = rec[field];
-        if (typeof v === 'string' && v.startsWith('data:') && v.length > 2048) {
+        if (typeof v === 'string' && v.startsWith('data:') && v.length > 512) {
           delete rec[field];
           stripped.push(`${prefix}:${String(rec.id ?? '?')}:${field}`);
         }
       }
     };
-    stripHeavyDataUrl(finalPayload.readingPlans, 'coverImageDataUrl', 'plan');
-    stripHeavyDataUrl(finalPayload.dominoTiles, 'customImageDataUrl', 'tile');
-    stripHeavyDataUrl(finalPayload.canvasNodes, 'imageDataUrl', 'canvas');
-    finalBytes = utf8ByteLength(JSON.stringify(finalPayload));
-    finalOverBudget = finalBytes > MAX_SNAPSHOT_BYTES;
+    stripHeavyDataUrl(finalPayload.readingPlans as unknown[], 'coverImageDataUrl', 'plan');
+    stripHeavyDataUrl(finalPayload.dominoTiles as unknown[], 'customImageDataUrl', 'tile');
+    stripHeavyDataUrl(finalPayload.canvasNodes as unknown[], 'imageDataUrl', 'canvas');
+    stripHeavyDataUrl(finalPayload.books as unknown[], 'cloudCoverDataUrl', 'book');
+    stripHeavyDataUrl(finalPayload.books as unknown[], 'epilogueImageDataUrl', 'book');
 
-    // Last resort: only strip compact book covers if snapshot STILL exceeds 8 MB.
+    finalBytes = utf8ByteLength(JSON.stringify(finalPayload));
+    finalOverBudget = finalBytes > maxSnapshotBytes;
+
+    // Second aggressive slim pass: trim non-essential verbose fields (long summaries, ink strokes, old chat logs)
+    // while keeping contentKey, highlights, puzzles, and progress intact.
     if (finalOverBudget) {
-      stripHeavyDataUrl(finalPayload.books, 'cloudCoverDataUrl', 'book');
+      for (const item of (finalPayload.books as Array<Record<string, unknown>>) ?? []) {
+        if (!item || typeof item !== 'object') continue;
+        if (typeof item.bookSummary === 'string' && item.bookSummary.length > 1200) {
+          item.bookSummary = item.bookSummary.slice(0, 1200);
+          stripped.push(`book:${String(item.id ?? '?')}:bookSummary`);
+        }
+        if (item.inkAnnotations) {
+          delete item.inkAnnotations;
+          stripped.push(`book:${String(item.id ?? '?')}:inkAnnotations`);
+        }
+      }
+      for (const item of (finalPayload.puzzles as Array<Record<string, unknown>>) ?? []) {
+        if (!item || typeof item !== 'object') continue;
+        if (Array.isArray(item.rawChatTurns) && item.rawChatTurns.length > 6) {
+          item.rawChatTurns = item.rawChatTurns.slice(-6);
+          stripped.push(`puzzle:${String(item.id ?? '?')}:rawChatTurns`);
+        }
+      }
       finalBytes = utf8ByteLength(JSON.stringify(finalPayload));
-      finalOverBudget = finalBytes > MAX_SNAPSHOT_BYTES;
+      finalOverBudget = finalBytes > maxSnapshotBytes;
     }
   }
 
   if (stripped.length > 0) {
-    console.info('剔除大图以保云快照体积:', stripped);
+    recordDiagnostic('info', 'cloud.slim', `Trimmed ${stripped.length} heavy fields for sync`);
   }
 
   const summary = await computeLocalCloudSummary();
@@ -564,26 +664,97 @@ export async function buildPreparedCloudSnapshot(): Promise<{
     stripped,
     bytes: finalBytes,
     overBudget: finalOverBudget,
+    autoSlimmed,
   };
 }
 
-function isRecordWithId(row: unknown): row is Record<string, unknown> & { id: string } {
-  return Boolean(
-    row &&
-      typeof row === 'object' &&
-      !Array.isArray(row) &&
-      typeof (row as Record<string, unknown>).id === 'string' &&
-      ((row as Record<string, unknown>).id as string).trim().length > 0,
+/**
+ * T3: One-tap user action ("清理大图片") that clears heavy local inline images
+ * (raw covers, epilogue custom art, plan covers, custom tile photos) while keeping
+ * compact thumbnails and all books/notes/highlights intact.
+ */
+export async function cleanupLargeLocalImages(): Promise<{ cleanedCount: number }> {
+  let cleanedCount = 0;
+  await db.transaction(
+    'rw',
+    [db.books, db.readingPlans, db.dominoTiles, db.canvasNodes],
+    async () => {
+      const [books, plans, tiles, nodes] = await Promise.all([
+        db.books.toArray(),
+        db.readingPlans.toArray(),
+        db.dominoTiles.toArray(),
+        db.canvasNodes.toArray(),
+      ]);
+      const now = Date.now();
+
+      for (const b of books) {
+        const patch: Partial<BookRecord> = {};
+        if (b.coverDataUrl && b.coverDataUrl.length > MAX_CLOUD_COVER_CHARS) {
+          patch.coverDataUrl = b.cloudCoverDataUrl;
+          cleanedCount += 1;
+        }
+        if (b.epilogueImageDataUrl && b.epilogueImageDataUrl.length > 4096) {
+          patch.epilogueImageDataUrl = undefined;
+          cleanedCount += 1;
+        }
+        if (Object.keys(patch).length > 0) {
+          await db.books.update(b.id, { ...patch, updatedAt: now });
+        }
+      }
+      for (const p of plans) {
+        if (p.coverImageDataUrl && p.coverImageDataUrl.length > 4096) {
+          await db.readingPlans.update(p.id, { coverImageDataUrl: undefined, updatedAt: now });
+          cleanedCount += 1;
+        }
+      }
+      for (const t of tiles) {
+        if (t.customImageDataUrl && t.customImageDataUrl.length > 4096) {
+          await db.dominoTiles.update(t.id, { customImageDataUrl: undefined, updatedAt: now });
+          cleanedCount += 1;
+        }
+      }
+      for (const n of nodes) {
+        if (n.imageDataUrl && n.imageDataUrl.length > 4096) {
+          await db.canvasNodes.update(n.id, { imageDataUrl: undefined, updatedAt: now });
+          cleanedCount += 1;
+        }
+      }
+    },
   );
+  return { cleanedCount };
+}
+
+export interface DownloadedCloudSnapshot extends CloudSnapshot {
+  syncedSettings?: CloudSyncedSettings;
+}
+
+/**
+ * Extracts normalized `readingSkills` and `dailyGoal` from a cloud snapshot payload
+ * (never extracts appearance/font/lineHeight/BYOK).
+ */
+export function extractSyncedSettingsFromPayload(
+  rawPayload: Record<string, unknown>,
+): CloudSyncedSettings | undefined {
+  const rawSettings = rawPayload.settings;
+  if (!rawSettings || typeof rawSettings !== 'object' || Array.isArray(rawSettings)) {
+    return undefined;
+  }
+  const rec = rawSettings as Record<string, unknown>;
+  const readingSkills = sanitizeReadingSkills(rec.readingSkills);
+  const dailyGoal =
+    typeof rec.dailyGoal === 'number' && Number.isFinite(rec.dailyGoal) && rec.dailyGoal >= 100
+      ? Math.round(rec.dailyGoal)
+      : undefined;
+  if (!readingSkills && !dailyGoal) return undefined;
+  return { readingSkills, dailyGoal };
 }
 
 /**
  * Downloads and applies a cloud snapshot atomically in ONE Dexie transaction across
- * all core + v5 Canvas tables, preserving local-only book blobs/chapters/covers/stickers
- * when stripped from cloud payload, sanitizing untrusted image URLs, and only updating
- * `syncedRev` AFTER the single transaction commits.
+ * all v6 tables (including highlights & canvas), normalizing legacy v1 snapshots without
+ * `schemaVersion` or standalone `highlights`, and returning synced settings (`readingSkills`, `dailyGoal`).
  */
-export async function downloadAndApplyCloudSnapshot(): Promise<CloudSnapshot | null> {
+export async function downloadAndApplyCloudSnapshot(): Promise<DownloadedCloudSnapshot | null> {
   const snap = await cloud.download();
   if (!snap) return null;
 
@@ -593,6 +764,7 @@ export async function downloadAndApplyCloudSnapshot(): Promise<CloudSnapshot | n
       unknown
     >,
   );
+  const syncedSettings = extractSyncedSettingsFromPayload(rawPayload);
 
   await runWithoutDirtyTracking(async () => {
     await db.transaction(
@@ -603,6 +775,7 @@ export async function downloadAndApplyCloudSnapshot(): Promise<CloudSnapshot | n
         db.readingPlans,
         db.dominoTiles,
         db.dailyThoughtSnapshots,
+        db.highlights,
         db.puzzles,
         db.userMemories,
         db.canvasNodes,
@@ -650,6 +823,9 @@ export async function downloadAndApplyCloudSnapshot(): Promise<CloudSnapshot | n
                 safeCloudCover ?? sanitizeImageDataUrl(prev?.cloudCoverDataUrl),
               epilogueImageDataUrl: safeEpilogue,
               readChunkIds: Array.isArray(b.readChunkIds) ? b.readChunkIds : [],
+              awardedPageKeys: Array.isArray(b.awardedPageKeys)
+                ? b.awardedPageKeys
+                : prev?.awardedPageKeys,
               bookmarks: Array.isArray(b.bookmarks) ? b.bookmarks : undefined,
               deletedAt: b.deletedAt ?? null,
             });
@@ -713,8 +889,8 @@ export async function downloadAndApplyCloudSnapshot(): Promise<CloudSnapshot | n
           }
         }
 
+        const sanitizedSnaps: DailyThoughtSnapshot[] = [];
         if (Array.isArray(rawPayload.dailyThoughtSnapshots)) {
-          const sanitizedSnaps: DailyThoughtSnapshot[] = [];
           for (const item of rawPayload.dailyThoughtSnapshots) {
             if (!isRecordWithId(item)) continue;
             const s = item as unknown as DailyThoughtSnapshot;
@@ -723,11 +899,47 @@ export async function downloadAndApplyCloudSnapshot(): Promise<CloudSnapshot | n
               bookIds: Array.isArray(s.bookIds) ? s.bookIds : [],
               highlights: Array.isArray(s.highlights) ? s.highlights : [],
               aiChatSnapshot: Array.isArray(s.aiChatSnapshot) ? s.aiChatSnapshot : [],
+              deletedAt: s.deletedAt ?? null,
             });
           }
           await db.dailyThoughtSnapshots.clear();
           if (sanitizedSnaps.length > 0) {
             await db.dailyThoughtSnapshots.bulkPut(sanitizedSnaps);
+          }
+        }
+
+        // T5 + T6: Restore standalone highlights table (with legacy snapshot-embedded fallback)
+        if (Array.isArray(rawPayload.highlights) || sanitizedSnaps.length > 0) {
+          const hlMap = new Map<string, HighlightRecord>();
+          if (Array.isArray(rawPayload.highlights)) {
+            for (const item of rawPayload.highlights) {
+              if (!isRecordWithId(item)) continue;
+              const h = item as unknown as HighlightRecord;
+              hlMap.set(h.id, {
+                ...h,
+                dateKey:
+                  typeof h.dateKey === 'string' && h.dateKey
+                    ? h.dateKey
+                    : formatDateKey(new Date(h.createdAt || Date.now())),
+                deletedAt: h.deletedAt ?? null,
+              });
+            }
+          }
+          for (const s of sanitizedSnaps) {
+            for (const h of s.highlights ?? []) {
+              if (h?.id && !hlMap.has(h.id)) {
+                hlMap.set(h.id, {
+                  ...h,
+                  dateKey: s.dateKey || formatDateKey(new Date(h.createdAt || Date.now())),
+                  snapshotId: s.id,
+                  deletedAt: null,
+                });
+              }
+            }
+          }
+          await db.highlights.clear();
+          if (hlMap.size > 0) {
+            await db.highlights.bulkPut(Array.from(hlMap.values()));
           }
         }
 
@@ -743,6 +955,7 @@ export async function downloadAndApplyCloudSnapshot(): Promise<CloudSnapshot | n
               citations: Array.isArray(p.citations) ? p.citations : [],
               rawChatTurns: Array.isArray(p.rawChatTurns) ? p.rawChatTurns : [],
               tokens: Array.isArray(p.tokens) ? p.tokens : [],
+              deletedAt: p.deletedAt ?? null,
             });
           }
           await db.puzzles.clear();
@@ -825,16 +1038,69 @@ export async function downloadAndApplyCloudSnapshot(): Promise<CloudSnapshot | n
 
   // Record syncedRev ONLY after the single atomic transaction commits
   cloud.setSyncedRev(snap.cloud_rev);
-  return snap;
+  return { ...snap, syncedSettings };
+}
+
+/**
+ * T9: Rebuilds missing local RAG search indexes (`bookChunks`) for active books
+ * with bounded concurrency (<= 2) in the background without blocking UI.
+ */
+export async function rebuildMissingBookIndexes(
+  onProgress?: (done: number, total: number, title: string) => void,
+): Promise<{ indexed: number; total: number }> {
+  const activeBooks = (await db.books.toArray()).filter(
+    (b) => !b.deletedAt && Array.isArray(b.chapters) && b.chapters.length > 0,
+  );
+  if (activeBooks.length === 0) return { indexed: 0, total: 0 };
+
+  const missing: BookRecord[] = [];
+  for (const book of activeBooks) {
+    const chunkCount = await db.bookChunks.where('bookId').equals(book.id).count();
+    if (chunkCount === 0) {
+      missing.push(book);
+    }
+  }
+
+  const total = missing.length;
+  if (total === 0) return { indexed: 0, total: 0 };
+
+  let indexed = 0;
+  let done = 0;
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < missing.length) {
+      const idx = cursor++;
+      const book = missing[idx];
+      try {
+        await indexBookInBackground(book);
+        indexed += 1;
+      } catch (err) {
+        recordDiagnostic(
+          'warn',
+          'rag.autoIndex',
+          `Index rebuild failed for ${book.id}: ${err instanceof Error ? err.message : 'unknown'}`,
+        );
+      } finally {
+        done += 1;
+        onProgress?.(done, total, book.title);
+      }
+    }
+  };
+
+  const concurrency = Math.min(2, total);
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return { indexed, total };
 }
 
 /**
  * Downloads and reconstructs chapters for any active local book whose text was omitted
- * from the cloud snapshot (`chapters.length === 0 && contentKey`).
- * Runs with bounded concurrency (3) inside `runWithoutDirtyTracking` so hydration never marks local state dirty.
+ * from the cloud snapshot (`chapters.length === 0 && contentKey`), then automatically
+ * schedules background book search indexing (T9, concurrency <= 2).
  */
 export async function hydrateCloudBooksAfterPull(
   onProgress?: (done: number, total: number, title: string) => void,
+  onIndexProgress?: (done: number, total: number, title: string) => void,
 ): Promise<{ hydrated: number; failed: number; total: number }> {
   if (!cloud.loggedIn) return { hydrated: 0, failed: 0, total: 0 };
 
@@ -847,187 +1113,68 @@ export async function hydrateCloudBooksAfterPull(
       b.contentKey.length > 0,
   );
   const total = pending.length;
-  if (total === 0) return { hydrated: 0, failed: 0, total: 0 };
 
   let hydrated = 0;
   let failed = 0;
   let done = 0;
   let cursor = 0;
 
-  const worker = async () => {
-    while (cursor < pending.length) {
-      const idx = cursor++;
-      const book = pending[idx];
-      try {
-        const rawText = await cloud.fetchBookText(book);
-        if (!rawText) {
-          failed += 1;
-          continue;
-        }
-        const rebuilt = rebuildChaptersFromText(rawText, book.cloudChapterManifest);
-        const totalChars =
-          rebuilt.reduce((acc, ch) => acc + ch.charCount, 0) ||
-          book.totalChars ||
-          rawText.length;
-        const lastChapterIndex = Math.min(
-          Math.max(0, book.lastChapterIndex ?? 0),
-          Math.max(0, rebuilt.length - 1),
-        );
-        await runWithoutDirtyTracking(async () => {
-          await db.books.update(book.id, {
-            chapters: rebuilt,
-            totalChars,
-            lastChapterIndex,
+  if (total > 0) {
+    const worker = async () => {
+      while (cursor < pending.length) {
+        const idx = cursor++;
+        const book = pending[idx];
+        try {
+          const rawText = await cloud.fetchBookText(book);
+          if (!rawText) {
+            failed += 1;
+            continue;
+          }
+          const rebuilt = rebuildChaptersFromText(rawText, book.cloudChapterManifest);
+          const totalChars =
+            rebuilt.reduce((acc, ch) => acc + ch.charCount, 0) ||
+            book.totalChars ||
+            rawText.length;
+          const lastChapterIndex = Math.min(
+            Math.max(0, book.lastChapterIndex ?? 0),
+            Math.max(0, rebuilt.length - 1),
+          );
+          await runWithoutDirtyTracking(async () => {
+            await db.books.update(book.id, {
+              chapters: rebuilt,
+              totalChars,
+              lastChapterIndex,
+            });
           });
-        });
-        hydrated += 1;
-      } catch {
-        failed += 1;
-      } finally {
-        done += 1;
-        onProgress?.(done, total, book.title);
-      }
-    }
-  };
-
-  const concurrency = Math.min(3, total);
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  return { hydrated, failed, total };
-}
-
-/**
- * Downloads the latest cloud snapshot, performs a lossless CRDT-inspired merge with local IndexedDB,
- * writes the merged tables atomically, hydrates any newly merged cloud book texts, and uploads
- * the merged result back to cloud (advancing cloud_rev without losing either device's notes/books).
- */
-export async function mergeCloudAndLocalAndUpload(
-  onProgress?: (label: string) => void,
-): Promise<{ cloudRev: number; updatedAt: number; summary: CloudSummary } | null> {
-  onProgress?.('正在拉取云端快照...');
-  const snap = await cloud.download();
-  if (!snap) return null;
-
-  const remotePayload = stripDangerousKeys(
-    (snap.payload && typeof snap.payload === 'object' ? snap.payload : {}) as Record<
-      string,
-      unknown
-    >,
-  ) as SnapshotTables;
-
-  onProgress?.('正在智能合并双端书籍、高亮与拼图...');
-  await runWithoutDirtyTracking(async () => {
-    await db.transaction(
-      'rw',
-      [
-        db.books,
-        db.bookChunks,
-        db.readingPlans,
-        db.dominoTiles,
-        db.dailyThoughtSnapshots,
-        db.puzzles,
-        db.userMemories,
-        db.canvasNodes,
-        db.canvasEdges,
-        db.canvasStrokes,
-      ],
-      async () => {
-        const [
-          books,
-          readingPlans,
-          dominoTiles,
-          dailyThoughtSnapshots,
-          puzzles,
-          userMemories,
-          canvasNodes,
-          canvasEdges,
-          canvasStrokes,
-        ] = await Promise.all([
-          db.books.toArray(),
-          db.readingPlans.toArray(),
-          db.dominoTiles.toArray(),
-          db.dailyThoughtSnapshots.toArray(),
-          db.puzzles.toArray(),
-          db.userMemories.toArray(),
-          db.canvasNodes.toArray(),
-          db.canvasEdges.toArray(),
-          db.canvasStrokes.toArray(),
-        ]);
-
-        const merged = mergeCloudAndLocalSnapshots(
-          {
-            books,
-            readingPlans,
-            dominoTiles,
-            dailyThoughtSnapshots,
-            puzzles,
-            userMemories,
-            canvasNodes,
-            canvasEdges,
-            canvasStrokes,
-          },
-          remotePayload,
-        );
-
-        await Promise.all([
-          db.books.clear(),
-          db.readingPlans.clear(),
-          db.dominoTiles.clear(),
-          db.dailyThoughtSnapshots.clear(),
-          db.puzzles.clear(),
-          db.userMemories.clear(),
-          db.canvasNodes.clear(),
-          db.canvasEdges.clear(),
-          db.canvasStrokes.clear(),
-        ]);
-
-        if (merged.books.length > 0) await db.books.bulkPut(merged.books);
-        if (merged.readingPlans.length > 0) await db.readingPlans.bulkPut(merged.readingPlans);
-        if (merged.dominoTiles.length > 0) await db.dominoTiles.bulkPut(merged.dominoTiles);
-        if (merged.dailyThoughtSnapshots.length > 0) {
-          await db.dailyThoughtSnapshots.bulkPut(merged.dailyThoughtSnapshots);
+          hydrated += 1;
+        } catch (err) {
+          recordDiagnostic(
+            'warn',
+            'cloud.hydrate',
+            `Hydrate failed for ${book.id}: ${err instanceof Error ? err.message : 'unknown'}`,
+          );
+          failed += 1;
+        } finally {
+          done += 1;
+          onProgress?.(done, total, book.title);
         }
-        if (merged.puzzles.length > 0) await db.puzzles.bulkPut(merged.puzzles);
-        if (merged.userMemories.length > 0) await db.userMemories.bulkPut(merged.userMemories);
-        if (merged.canvasNodes.length > 0) await db.canvasNodes.bulkPut(merged.canvasNodes);
-        if (merged.canvasEdges.length > 0) await db.canvasEdges.bulkPut(merged.canvasEdges);
-        if (merged.canvasStrokes.length > 0) await db.canvasStrokes.bulkPut(merged.canvasStrokes);
-      },
-    );
-  });
+      }
+    };
 
-  await hydrateCloudBooksAfterPull((done, total, title) => {
-    onProgress?.(`正在补拉合并后正文 (${done}/${total})《${title}》`);
-  });
-
-  onProgress?.('正在校验并上传合并后存档...');
-  await syncPendingBookContents();
-  const prepared = await buildPreparedCloudSnapshot();
-  if (prepared.overBudget) {
-    throw new CloudError(
-      413,
-      `合并后存档 ${(prepared.bytes / 1048576).toFixed(1)} MB 超过 8 MB 上限，请先精简数据`,
-      'PAYLOAD_TOO_LARGE',
-    );
+    const concurrency = Math.min(3, total);
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
   }
 
-  const res = await cloud.upload({
-    payload: prepared.payload,
-    summary: prepared.summary,
-    expectedRev: snap.cloud_rev,
-    force: false,
-  });
+  // T9: Non-blocking automatic index rebuild for synced books missing bookChunks
+  void rebuildMissingBookIndexes(onIndexProgress).catch(() => undefined);
 
-  return {
-    cloudRev: res.cloud_rev,
-    updatedAt: res.updated_at,
-    summary: prepared.summary,
-  };
+  return { hydrated, failed, total };
 }
 
 export function formatCloudTimestamp(unixSeconds: number | null | undefined): string {
   if (!unixSeconds) return '刚刚';
   const d = new Date(unixSeconds * 1000);
-  if (Number.isNaN(d.getTime())) return '未知时间';
+  if (Number.isNaN(d.getTime())) return '刚刚';
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
@@ -1035,21 +1182,18 @@ export function formatCloudTimestamp(unixSeconds: number | null | undefined): st
 export function formatCloudErrorMessage(err: unknown): string {
   if (err instanceof CloudError) {
     if (err.code === 'USER_QUOTA_EXCEEDED') {
-      const used = Number(err.extra?.used_bytes ?? 0);
-      const limit = Number(err.extra?.limit_bytes ?? 0);
-      const mb = (n: number) => `${(n / 1024 / 1024).toFixed(0)} MB`;
-      return limit > 0
-        ? `云端正文空间已满（已用 ${mb(used)} / 上限 ${mb(limit)}），请删除不用的书或改用本地备份`
-        : '云端正文空间已满，请删除不用的书或改用本地备份';
+      return '云端书架空间快满啦，可以先清理不用的书，或者把资料导出到本机保存';
     }
-    if (err.status === 413) return err.message || '存档超过服务端大小限制，请先精简数据';
+    if (err.status === 413) {
+      return '这次内容太多，没能上传，可以到设置里点「清理大图片」再试试';
+    }
     if (err.status === 429) {
       const sec = Number(err.extra?.retry_after_sec ?? 60);
       const wait = Number.isFinite(sec) && sec > 0 ? Math.round(sec) : 60;
-      return `尝试过于频繁，请 ${wait} 秒后再试`;
+      return `点得有点快啦，请等 ${wait} 秒后再试`;
     }
-    if (err.status === 401) return '登录已失效，请重新登录';
-    return err.message || '云同步请求失败';
+    if (err.status === 401) return '登录过期了，请重新登录一下';
+    return err.message || '云同步暂时没连上，稍后会自动再试';
   }
-  return '网络异常，稍后重试';
+  return '网络开小差了，稍后会自动再试';
 }

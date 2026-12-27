@@ -7,6 +7,7 @@ import type {
   CanvasStrokeRecord,
   DailyThoughtSnapshot,
   DominoTile,
+  HighlightRecord,
   Puzzle,
   ReadingPlan,
   UserMemory,
@@ -20,6 +21,7 @@ export class DominoReadDB extends Dexie {
   readingPlans!: EntityTable<ReadingPlan, 'id'>;
   dominoTiles!: EntityTable<DominoTile, 'id'>;
   dailyThoughtSnapshots!: EntityTable<DailyThoughtSnapshot, 'id'>;
+  highlights!: EntityTable<HighlightRecord, 'id'>;
   canvasNodes!: EntityTable<CanvasNodeRecord, 'id'>;
   canvasEdges!: EntityTable<CanvasEdgeRecord, 'id'>;
   canvasStrokes!: EntityTable<CanvasStrokeRecord, 'id'>;
@@ -76,6 +78,46 @@ export class DominoReadDB extends Dexie {
       canvasEdges: 'id, fromNodeId, toNodeId, updatedAt, deletedAt',
       canvasStrokes: 'id, tool, updatedAt, deletedAt',
     });
+
+    this.version(6)
+      .stores({
+        books: 'id, format, category, ragStatus, lastReadAt, updatedAt, deletedAt',
+        bookChunks: 'id, bookId, chapterIndex',
+        puzzles: 'id, bookId, dateKey, chapterIndex, *tags, createdAt, deletedAt',
+        userMemories: 'id, category, updatedAt',
+        readingPlans: 'id, status, archivedAt, updatedAt, deletedAt',
+        dominoTiles: 'id, &[planId+tileIndex], planId, dateKey, status',
+        dailyThoughtSnapshots: 'id, tileId, dateKey, createdAt, deletedAt',
+        highlights: 'id, bookId, dateKey, createdAt, deletedAt',
+        canvasNodes: 'id, type, puzzleId, bookId, tileId, updatedAt, deletedAt',
+        canvasEdges: 'id, fromNodeId, toNodeId, updatedAt, deletedAt',
+        canvasStrokes: 'id, tool, updatedAt, deletedAt',
+      })
+      .upgrade(async (tx) => {
+        const snapshots = await tx
+          .table<DailyThoughtSnapshot>('dailyThoughtSnapshots')
+          .toArray();
+        const highlightsTable = tx.table<HighlightRecord>('highlights');
+        const existing = await highlightsTable.toArray();
+        const existingIds = new Set(existing.map((h) => h.id));
+        const toAdd: HighlightRecord[] = [];
+        for (const snap of snapshots) {
+          if (!Array.isArray(snap.highlights)) continue;
+          for (const h of snap.highlights) {
+            if (!h?.id || existingIds.has(h.id)) continue;
+            existingIds.add(h.id);
+            toAdd.push({
+              ...h,
+              dateKey: snap.dateKey,
+              snapshotId: snap.id,
+              deletedAt: null,
+            });
+          }
+        }
+        if (toAdd.length > 0) {
+          await highlightsTable.bulkPut(toAdd);
+        }
+      });
   }
 }
 
@@ -125,6 +167,7 @@ const SYNCED_TABLES = [
   db.readingPlans,
   db.dominoTiles,
   db.dailyThoughtSnapshots,
+  db.highlights,
   db.puzzles,
   db.userMemories,
   db.canvasNodes,

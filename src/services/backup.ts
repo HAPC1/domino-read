@@ -1,4 +1,4 @@
-import { db } from '../db/schema';
+import { db } from '../db/schema.ts';
 import type {
   BackupPayload,
   BookRecord,
@@ -7,20 +7,23 @@ import type {
   CanvasStrokeRecord,
   DailyThoughtSnapshot,
   DominoTile,
+  HighlightRecord,
   Puzzle,
   ReadingPlan,
   ReadingSkill,
   UserMemory,
 } from '../types/domino';
-import { formatDateKey } from './date';
+import { formatDateKey } from '../utils/date.ts';
 import {
+  isRecordWithId,
   sanitizeImageDataUrl,
   sanitizeReadingSkills,
   stripDangerousKeys,
-} from './sanitize';
+} from '../utils/sanitize.ts';
+import { recordDiagnostic } from './storageGuard.ts';
 
-export const BACKUP_SCHEMA_VERSION = 6;
-const SUPPORTED_VERSIONS = new Set([1, 2, 3, 4, 5, 6]);
+export const BACKUP_SCHEMA_VERSION = 7;
+const SUPPORTED_VERSIONS = new Set([1, 2, 3, 4, 5, 6, 7]);
 const LAST_BACKUP_KEY = 'domino_read_last_backup_at';
 
 export function getDaysSinceLastBackup(): number | null {
@@ -37,12 +40,14 @@ export function getDaysSinceLastBackup(): number | null {
 
 export async function exportLocalBackup(
   readingSkills?: ReadingSkill[],
+  dailyGoal?: number,
 ): Promise<BackupPayload> {
   const [
     books,
     readingPlans,
     dominoTiles,
     dailyThoughtSnapshots,
+    highlights,
     puzzles,
     userMemories,
     canvasNodes,
@@ -53,6 +58,7 @@ export async function exportLocalBackup(
     db.readingPlans.toArray(),
     db.dominoTiles.toArray(),
     db.dailyThoughtSnapshots.toArray(),
+    db.highlights.toArray(),
     db.puzzles.toArray(),
     db.userMemories.toArray(),
     db.canvasNodes.toArray(),
@@ -72,12 +78,14 @@ export async function exportLocalBackup(
     readingPlans,
     dominoTiles,
     dailyThoughtSnapshots,
+    highlights,
     puzzles,
     userMemories,
     canvasNodes,
     canvasEdges,
     canvasStrokes,
     ...(readingSkills ? { readingSkills } : {}),
+    ...(typeof dailyGoal === 'number' && dailyGoal > 0 ? { dailyGoal } : {}),
   };
 }
 
@@ -96,19 +104,13 @@ export function downloadBackupFile(payload: BackupPayload): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
   try {
     localStorage.setItem(LAST_BACKUP_KEY, String(Date.now()));
-  } catch {
-    // ignore
+  } catch (err) {
+    recordDiagnostic(
+      'warn',
+      'backup.storage',
+      `Failed to persist last backup timestamp: ${err instanceof Error ? err.message : 'unknown'}`,
+    );
   }
-}
-
-function isRecordWithId(row: unknown): row is Record<string, unknown> & { id: string } {
-  return Boolean(
-    row &&
-      typeof row === 'object' &&
-      !Array.isArray(row) &&
-      typeof (row as Record<string, unknown>).id === 'string' &&
-      ((row as Record<string, unknown>).id as string).trim().length > 0,
-  );
 }
 
 function validateOptionalArray(raw: unknown, fieldName: string): unknown[] | undefined {
@@ -122,7 +124,7 @@ function validateOptionalArray(raw: unknown, fieldName: string): unknown[] | und
 export async function importLocalBackup(
   rawPayload: BackupPayload,
   mode: 'merge' | 'replace' = 'merge',
-): Promise<{ readingSkills?: ReadingSkill[] }> {
+): Promise<{ readingSkills?: ReadingSkill[]; dailyGoal?: number }> {
   if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
     throw new Error('备份文件版本不受支持或格式无效。');
   }
@@ -139,6 +141,7 @@ export async function importLocalBackup(
     payload.dailyThoughtSnapshots,
     'dailyThoughtSnapshots',
   );
+  const highlightsRaw = validateOptionalArray(payload.highlights, 'highlights');
   const puzzlesRaw = validateOptionalArray(payload.puzzles, 'puzzles');
   const memoriesRaw = validateOptionalArray(payload.userMemories, 'userMemories');
   const nodesRaw = validateOptionalArray(payload.canvasNodes, 'canvasNodes');
@@ -169,6 +172,7 @@ export async function importLocalBackup(
       db.readingPlans,
       db.dominoTiles,
       db.dailyThoughtSnapshots,
+      db.highlights,
       db.canvasNodes,
       db.canvasEdges,
       db.canvasStrokes,
@@ -183,6 +187,7 @@ export async function importLocalBackup(
           db.readingPlans.clear(),
           db.dominoTiles.clear(),
           db.dailyThoughtSnapshots.clear(),
+          db.highlights.clear(),
           db.canvasNodes.clear(),
           db.canvasEdges.clear(),
           db.canvasStrokes.clear(),
@@ -359,6 +364,40 @@ export async function importLocalBackup(
         }
       }
 
+      // T5: Restore standalone highlights table + hydrate any legacy snapshot-embedded highlights
+      const sanitizedHighlightsMap = new Map<string, HighlightRecord>();
+      if (highlightsRaw?.length) {
+        for (const item of highlightsRaw) {
+          if (!isRecordWithId(item)) continue;
+          const h = item as unknown as HighlightRecord;
+          sanitizedHighlightsMap.set(h.id, {
+            ...h,
+            dateKey: typeof h.dateKey === 'string' && h.dateKey ? h.dateKey : formatDateKey(new Date(h.createdAt || Date.now())),
+            deletedAt: h.deletedAt ?? null,
+          });
+        }
+      }
+      if (snapsRaw?.length) {
+        for (const item of snapsRaw) {
+          if (!isRecordWithId(item)) continue;
+          const s = item as unknown as DailyThoughtSnapshot;
+          if (!Array.isArray(s.highlights)) continue;
+          for (const h of s.highlights) {
+            if (h?.id && !sanitizedHighlightsMap.has(h.id)) {
+              sanitizedHighlightsMap.set(h.id, {
+                ...h,
+                dateKey: s.dateKey || formatDateKey(new Date(h.createdAt || Date.now())),
+                snapshotId: s.id,
+                deletedAt: null,
+              });
+            }
+          }
+        }
+      }
+      if (sanitizedHighlightsMap.size > 0) {
+        await db.highlights.bulkPut(Array.from(sanitizedHighlightsMap.values()));
+      }
+
       if (puzzlesRaw?.length) {
         const sanitizedPuzzles: Puzzle[] = [];
         for (const item of puzzlesRaw) {
@@ -442,5 +481,10 @@ export async function importLocalBackup(
     },
   );
 
-  return { readingSkills: sanitizedSkills };
+  const dailyGoal =
+    typeof payload.dailyGoal === 'number' && Number.isFinite(payload.dailyGoal) && payload.dailyGoal >= 100
+      ? Math.round(payload.dailyGoal)
+      : undefined;
+
+  return { readingSkills: sanitizedSkills, dailyGoal };
 }

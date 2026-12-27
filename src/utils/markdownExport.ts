@@ -1,13 +1,16 @@
 import type {
   BookRecord,
   DailyThoughtSnapshot,
+  HighlightRecord,
   Puzzle,
 } from '../types/domino';
+export { downloadMarkdownFile } from './markdown.ts';
 
 export interface MarkdownExportInput {
   books: BookRecord[];
   puzzles: Puzzle[];
   snapshots?: DailyThoughtSnapshot[];
+  highlights?: HighlightRecord[];
   filterBookId?: string;
   exportedAt?: number;
 }
@@ -29,9 +32,10 @@ export function buildReadingNotesMarkdown(input: MarkdownExportInput): string {
   const activeBooks = input.books.filter((b) => !b.deletedAt);
   const bookMap = new Map(activeBooks.map((b) => [b.id, b]));
 
+  const activePuzzles = input.puzzles.filter((p) => !p.deletedAt);
   const filteredPuzzles = input.filterBookId
-    ? input.puzzles.filter((p) => p.bookId === input.filterBookId)
-    : input.puzzles;
+    ? activePuzzles.filter((p) => p.bookId === input.filterBookId)
+    : activePuzzles;
 
   const grouped = new Map<string, { title: string; author?: string; puzzles: Puzzle[] }>();
   for (const p of filteredPuzzles) {
@@ -106,18 +110,29 @@ export function buildReadingNotesMarkdown(input: MarkdownExportInput): string {
     }
   }
 
-  const snapshots = !input.filterBookId ? (input.snapshots ?? []) : [];
+  const snapshots = !input.filterBookId ? (input.snapshots ?? []).filter((s) => !s.deletedAt) : [];
+  const highlightsByDate = new Map<string, HighlightRecord[]>();
+  for (const h of input.highlights ?? []) {
+    if (h.deletedAt) continue;
+    const arr = highlightsByDate.get(h.dateKey) ?? [];
+    arr.push(h);
+    highlightsByDate.set(h.dateKey, arr);
+  }
   if (snapshots.length > 0) {
     const nonEmpty = snapshots
-      .filter((s) => s.headline || s.highlights.length > 0 || s.readingWords > 0)
+      .filter((s) => {
+        const dayHl = highlightsByDate.get(s.dateKey) ?? s.highlights ?? [];
+        return Boolean(s.headline || dayHl.length > 0 || s.readingWords > 0);
+      })
       .sort((a, b) => b.dateKey.localeCompare(a.dateKey));
 
     if (nonEmpty.length > 0) {
       lines.push('## 每日思考卡片档案', '');
       for (const snap of nonEmpty) {
+        const dayHl = highlightsByDate.get(snap.dateKey) ?? snap.highlights ?? [];
         lines.push(`### ${snap.dateKey} · ${escapeYaml(snap.headline || '当日阅读记录')}`);
         lines.push(`- 当日阅读：${snap.readingWords} 字`);
-        for (const h of snap.highlights) {
+        for (const h of dayHl) {
           lines.push(`> ${h.text.trim()} ——《${h.bookTitle}》`);
         }
         lines.push('');
@@ -126,17 +141,4 @@ export function buildReadingNotesMarkdown(input: MarkdownExportInput): string {
   }
 
   return lines.join('\n');
-}
-
-export function downloadMarkdownFile(filename: string, markdown: string): void {
-  const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename.endsWith('.md') ? filename : `${filename}.md`;
-  a.style.display = 'none';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }

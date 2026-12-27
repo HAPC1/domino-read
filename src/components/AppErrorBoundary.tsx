@@ -54,7 +54,7 @@ export class AppErrorBoundary extends Component<
 
   private handleEmergencyBackup = async () => {
     try {
-      const { exportLocalBackup, downloadBackupFile } = await import('../utils/backup');
+      const { exportLocalBackup, downloadBackupFile } = await import('../services/backup');
       const payload = await exportLocalBackup();
       downloadBackupFile(payload);
       this.setState({ feedback: '已导出本地完整 JSON 备份，数据安全无损' });

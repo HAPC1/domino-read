@@ -55,6 +55,7 @@ import { db } from '../../db/schema';
 import {
   appendChatTurns,
   appendHighlight,
+  awardPageWordsIdempotent,
   type BookHighlightEntry,
   getHighlightsByBook,
   getOrCreateTodaySnapshot,
@@ -65,6 +66,7 @@ import {
   sealChatTurnsIntoPuzzle,
 } from '../../db/repository';
 import {
+  createAITurnId,
   distillPuzzleFromChat,
   generateChapterOutline,
   requestChatCompletionStream,
@@ -1521,8 +1523,8 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
         {!hydratingCloudText && (
           <p className="text-xs max-w-sm leading-relaxed" style={{ color: 'var(--text-muted)' }}>
             {book.contentKey
-              ? '正文可能尚未同步完成，点击下方按钮可立即重新拉取；若仍失败，请在本机重新导入原文件。'
-              : '该书仅同步了元数据（如超过 50MB 或未上传正文），请在本机重新导入原文件。'}
+              ? '正文可能还在同步中，点下面按钮可以再下载一次；如果还是没有，可以在这台设备重新导入这本书。'
+              : '这本书的正文还没有传到云端，请在这台设备重新导入原文件。'}
           </p>
         )}
         <div className="flex flex-wrap items-center justify-center gap-2.5">
@@ -1660,7 +1662,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
     if (!book || !currentChapter || totalPages <= 0) return;
     if (book.readChunkIds.includes(currentChapter.id)) return;
     const key = `${currentChapter.id}_${targetPageIdx}`;
-    if (awardedPagesRef.current.has(key)) return;
+    if (awardedPagesRef.current.has(key) || book.awardedPageKeys?.includes(key)) return;
     awardedPagesRef.current.add(key);
 
     const alreadyAwarded =
@@ -1676,23 +1678,26 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
       currentChapter.id,
       alreadyAwarded + delta,
     );
-    // Batch word writes across rapid flips (1s idle + guaranteed flush on chapter/hide/unmount)
-    if (pendingWordsRef.current.bookId && pendingWordsRef.current.bookId !== book.id) {
-      void flushPendingWords();
-    }
-    pendingWordsRef.current = {
-      bookId: book.id,
-      words:
-        (pendingWordsRef.current.bookId === book.id
-          ? pendingWordsRef.current.words
-          : 0) + delta,
-    };
-    if (wordsFlushTimerRef.current !== null) {
-      window.clearTimeout(wordsFlushTimerRef.current);
-    }
-    wordsFlushTimerRef.current = window.setTimeout(() => {
-      void flushPendingWords();
-    }, 1000);
+    // T7: Persist page-level word credits idempotently in Dexie so refresh/reopen never double-counts
+    const bookId = book.id;
+    const chapterId = currentChapter.id;
+    void awardPageWordsIdempotent(bookId, key, delta, chapterId)
+      .then((res) => {
+        if (res.awarded) {
+          setBook((prev) =>
+            prev && prev.id === bookId
+              ? {
+                  ...prev,
+                  awardedPageKeys: prev.awardedPageKeys?.includes(key)
+                    ? prev.awardedPageKeys
+                    : [...(prev.awardedPageKeys ?? []), key],
+                }
+              : prev,
+          );
+          void onWordsUpdated();
+        }
+      })
+      .catch(() => undefined);
   }
 
   async function turnPage(delta: 1 | -1) {
@@ -2176,6 +2181,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
     let accumulated = '';
     let accumulatedReasoning = '';
     let liveMetrics: StreamMetrics | null = null;
+    const turnId = createAITurnId('chat');
     try {
       const liveReply = await requestChatCompletionStream(
         aiConfig,
@@ -2185,6 +2191,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
         ],
         {
           signal: controller.signal,
+          turnId,
           onDelta: (delta) => {
             accumulated += delta;
             setStreamingContent(accumulated);
@@ -2291,6 +2298,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
         book.title,
         currentChapter?.title ?? '正文',
         recentTurns,
+        createAITurnId('puzzle'),
       );
       const citations = recentTurns
         .flatMap((t) => t.citations ?? [])

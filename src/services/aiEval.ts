@@ -11,6 +11,7 @@ import {
   type EvalRunRecord,
 } from './aiEvalCore';
 import { buildCompanionSystemPrompt } from './aiPrompts';
+import { recordDiagnostic } from './storageGuard';
 
 export * from './aiEvalCore';
 
@@ -33,8 +34,12 @@ export function saveEvalRun(run: EvalRunRecord): EvalRunRecord[] {
   const next = [run, ...prev.filter((r) => r.id !== run.id)].slice(0, MAX_SAVED_RUNS);
   try {
     localStorage.setItem(EVAL_HISTORY_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage quota errors
+  } catch (err) {
+    recordDiagnostic(
+      'warn',
+      'aiEval.storage',
+      `Failed to save eval run: ${err instanceof Error ? err.message : 'unknown'}`,
+    );
   }
   return next;
 }
@@ -43,8 +48,12 @@ export function deleteEvalRun(runId: string): EvalRunRecord[] {
   const next = loadEvalHistory().filter((r) => r.id !== runId);
   try {
     localStorage.setItem(EVAL_HISTORY_KEY, JSON.stringify(next));
-  } catch {
-    // ignore
+  } catch (err) {
+    recordDiagnostic(
+      'warn',
+      'aiEval.storage',
+      `Failed to update eval history: ${err instanceof Error ? err.message : 'unknown'}`,
+    );
   }
   return next;
 }

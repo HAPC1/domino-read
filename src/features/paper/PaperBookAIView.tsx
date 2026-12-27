@@ -25,13 +25,14 @@ import {
   sealChatTurnsIntoPuzzle,
 } from '../../db/repository';
 import {
+  createAITurnId,
   distillPuzzleFromChat,
   requestChatCompletionStream,
   requestEmbeddings,
 } from '../../services/ai';
 import { buildCompanionSystemPrompt } from '../../services/aiPrompts';
 import { playDominoClack } from '../../services/sound';
-import { useAppStore } from '../../store/useAppStore';
+import { DEFAULT_DAILY_GOAL, useAppStore } from '../../store/useAppStore';
 import type { BookRecord, ChatTurnSnapshot } from '../../types/domino';
 import { createId, formatDateKey, formatTimeOnly } from '../../utils/date';
 import { tokenizeText } from '../../utils/tokenizer';
@@ -65,7 +66,7 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
   const [savingPuzzle, setSavingPuzzle] = useState(false);
   const [sealedCeremony, setSealedCeremony] =
     useState<SealedPuzzleCeremony | null>(null);
-  const [customWords, setCustomWords] = useState('1500');
+  const [customWords, setCustomWords] = useState(String(DEFAULT_DAILY_GOAL));
   const [loggedToday, setLoggedToday] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -180,6 +181,7 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
     });
 
     let accumulated = '';
+    const turnId = createAITurnId('paper');
     try {
       const liveReply = await requestChatCompletionStream(
         aiConfig,
@@ -189,6 +191,7 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
         ],
         {
           signal: controller.signal,
+          turnId,
           onDelta: (delta) => {
             accumulated += delta;
             setStreamingContent(accumulated);
@@ -235,6 +238,7 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
         book.title,
         '实体书伴读',
         recentTurns,
+        createAITurnId('puzzle'),
       );
       const tokens = tokenizeText(
         `${distilled.topicTitle} ${distilled.aiSummary} ${distilled.insights.join(' ')} ${distilled.tags.join(' ')}`,

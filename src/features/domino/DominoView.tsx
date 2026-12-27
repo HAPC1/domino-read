@@ -36,7 +36,7 @@ import {
   updateReadingPlan,
 } from '../../db/repository';
 import { playDominoClack } from '../../services/sound';
-import { useAppStore } from '../../store/useAppStore';
+import { DEFAULT_DAILY_GOAL, useAppStore } from '../../store/useAppStore';
 import type {
   DailyThoughtSnapshot,
   DominoTile,
@@ -69,7 +69,7 @@ const PRESET_GRIDS = [
 ];
 
 export function DominoView() {
-  const { aiConfig, darkMode, showToast } = useAppStore();
+  const { aiConfig, darkMode, lowPowerMode, showToast } = useAppStore();
   const [plans, setPlans] = useState<ReadingPlan[]>([]);
   const [showArchived, setShowArchived] = useState(false);
   const [activePlan, setActivePlan] = useState<ReadingPlan | null>(null);
@@ -100,18 +100,19 @@ export function DominoView() {
 
   // Create plan wizard
   const [showCreate, setShowCreate] = useState(false);
+  const [showAdvancedCreate, setShowAdvancedCreate] = useState(false);
   const [title, setTitle] = useState('21 天精读多米诺');
   const [totalDays, setTotalDays] = useState(21);
   const [customCols, setCustomCols] = useState<number | undefined>(undefined);
-  const [dailyThreshold, setDailyThreshold] = useState(aiConfig.dailyGoal || 1500);
-  const [makeupThreshold, setMakeupThreshold] = useState((aiConfig.dailyGoal || 1500) * 2);
+  const [dailyThreshold, setDailyThreshold] = useState(aiConfig.dailyGoal || DEFAULT_DAILY_GOAL);
+  const [makeupThreshold, setMakeupThreshold] = useState((aiConfig.dailyGoal || DEFAULT_DAILY_GOAL) * 2);
   const [allowRestDays, setAllowRestDays] = useState(true);
   const [coverImageDataUrl, setCoverImageDataUrl] = useState<string | undefined>();
 
   // Edit plan modal
   const [showEditPlan, setShowEditPlan] = useState(false);
   const [editTitle, setEditTitle] = useState('');
-  const [editDailyThreshold, setEditDailyThreshold] = useState(1500);
+  const [editDailyThreshold, setEditDailyThreshold] = useState(DEFAULT_DAILY_GOAL);
   const [editMakeupThreshold, setEditMakeupThreshold] = useState(3000);
   const [editAllowRestDays, setEditAllowRestDays] = useState(true);
   const [editCoverImage, setEditCoverImage] = useState<string | undefined>();
@@ -314,7 +315,7 @@ export function DominoView() {
     setShowEditPlan(false);
     setConfirmDeletePlan(false);
     await loadPlans(null);
-    showToast('已删除该计划');
+    showToast('计划已移到回收站，随时可以在设置里恢复');
   }
 
   async function openTileDetail(tile: DominoTile) {
@@ -631,7 +632,7 @@ export function DominoView() {
             }, 320);
           }}
         />
-      ) : stageMode === '3d' ? (
+      ) : stageMode === '3d' && !lowPowerMode ? (
         <Suspense
           fallback={
             <div className="w-full h-dvh flex items-center justify-center">
@@ -1143,11 +1144,17 @@ export function DominoView() {
             style={{ paddingBottom: 'max(var(--safe-bottom), 20px)' }}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold">新建多米诺阅读计划</h3>
+              <div>
+                <h3 className="font-editorial text-base font-semibold">新建阅读打卡计划</h3>
+                <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  选个轻松的天数，每天读一点就能点亮一块骨牌
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setShowCreate(false)}
-                className="btn-ghost p-1.5 rounded-lg"
+                aria-label="关闭新建计划"
+                className="btn-ghost p-1.5 rounded-full"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1155,147 +1162,178 @@ export function DominoView() {
 
             <div className="space-y-1.5">
               <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-                计划名称
+                1. 选一个打卡节奏
               </label>
-              <input
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                className="input-field w-full px-3 py-2 rounded-xl text-xs"
-                required
-              />
+              <div className="flex flex-wrap gap-1.5">
+                {PRESET_GRIDS.map((g) => {
+                  const active = totalDays === g.days && customCols === undefined;
+                  return (
+                    <button
+                      key={g.days}
+                      type="button"
+                      onClick={() => {
+                        setTotalDays(g.days);
+                        setCustomCols(undefined);
+                        setTitle(`${g.days} 天阅读打卡`);
+                      }}
+                      className="px-3 py-1.5 rounded-full text-xs border transition active:scale-95"
+                      style={
+                        active
+                          ? {
+                              backgroundColor: 'var(--brand)',
+                              borderColor: 'var(--brand)',
+                              color: 'var(--brand-ink)',
+                              fontWeight: 600,
+                            }
+                          : {
+                              backgroundColor: 'var(--surface-2)',
+                              borderColor: 'var(--border)',
+                            }
+                      }
+                    >
+                      {g.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="space-y-1.5">
               <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-                快速预设天数
+                2. 给计划起个名字
               </label>
-              <div className="flex flex-wrap gap-1.5">
-                {PRESET_GRIDS.map((g) => (
-                  <button
-                    key={g.days}
-                    type="button"
-                    onClick={() => {
-                      setTotalDays(g.days);
-                      setCustomCols(undefined);
-                      setTitle(`${g.days} 天精读多米诺`);
-                    }}
-                    className="px-2.5 py-1.5 rounded-xl text-xs border"
-                    style={
-                      totalDays === g.days && customCols === undefined
-                        ? {
-                            backgroundColor: 'var(--accent-soft)',
-                            borderColor: 'var(--accent-border)',
-                            color: 'var(--accent)',
-                            fontWeight: 600,
-                          }
-                        : {
-                            backgroundColor: 'var(--surface-2)',
-                            borderColor: 'var(--border)',
-                          }
-                    }
-                  >
-                    {g.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-                  自定义天数 (3–365)
-                </label>
-                <input
-                  type="number"
-                  min={3}
-                  max={365}
-                  value={totalDays}
-                  onChange={(e) => setTotalDays(Number(e.target.value) || 7)}
-                  className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-                  每行列数（自动 {computedGrid.rows}×{computedGrid.cols}）
-                </label>
-                <select
-                  value={customCols ?? ''}
-                  onChange={(e) =>
-                    setCustomCols(e.target.value ? Number(e.target.value) : undefined)
-                  }
-                  className="input-field w-full px-3 py-2 rounded-xl text-xs"
-                >
-                  <option value="">自动（{computedGrid.rows} 行 × {computedGrid.cols} 列）</option>
-                  {[4, 5, 6, 7].map((c) => (
-                    <option key={c} value={c}>
-                      {c} 列（{Math.ceil(computedGrid.totalDays / c)} 行 × {c} 列）
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-                  每日字数门槛
-                </label>
-                <input
-                  type="number"
-                  min={100}
-                  step={100}
-                  value={dailyThreshold}
-                  onChange={(e) => {
-                    const val = Number(e.target.value) || 1500;
-                    setDailyThreshold(val);
-                  }}
-                  className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-                  补签门槛（字）
-                </label>
-                <input
-                  type="number"
-                  min={300}
-                  step={100}
-                  value={makeupThreshold}
-                  onChange={(e) => setMakeupThreshold(Number(e.target.value) || 3000)}
-                  className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
-                />
-              </div>
-            </div>
-
-            <label className="flex items-center gap-2 text-xs cursor-pointer">
               <input
-                type="checkbox"
-                checked={allowRestDays}
-                onChange={(e) => setAllowRestDays(e.target.checked)}
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                className="input-field w-full px-3.5 py-2.5 rounded-xl text-xs"
+                required
               />
-              <span>允许标记“无负罪感休息日”（不断签惩罚）</span>
-            </label>
-
-            <div className="space-y-2">
-              <label className="btn-ghost px-3.5 py-2 rounded-xl text-xs inline-flex items-center gap-1.5 cursor-pointer">
-                <ImagePlus className="w-3.5 h-3.5" />
-                <span>{coverImageDataUrl ? '更换拼图大图' : '上传拼图大图（可选）'}</span>
-                <input
-                  type="file"
-                  accept="image/*"
-                  onChange={(e) => void handleCoverUpload(e, 'create')}
-                  className="hidden"
-                />
-              </label>
-              {coverImageDataUrl && (
-                <img
-                  src={coverImageDataUrl}
-                  alt="拼图预览"
-                  className="w-full max-h-36 object-cover rounded-xl border"
-                  style={{ borderColor: 'var(--border)' }}
-                />
-              )}
             </div>
+
+            {/* Progressive disclosure: hide advanced grid/threshold/cover knobs behind a 1-tap toggle */}
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={() => setShowAdvancedCreate((v) => !v)}
+                className="text-xs font-medium inline-flex items-center gap-1 transition hover:opacity-80"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {showAdvancedCreate ? (
+                  <ChevronUp className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {showAdvancedCreate
+                    ? '收起更多自定义'
+                    : `更多自定义（每日 ${dailyThreshold} 字 · 拼图大图）`}
+                </span>
+              </button>
+            </div>
+
+            {showAdvancedCreate && (
+              <div
+                className="space-y-3.5 pt-2 border-t pop-reward"
+                style={{ borderColor: 'var(--border)' }}
+              >
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+                      自定义天数 (3–365)
+                    </label>
+                    <input
+                      type="number"
+                      min={3}
+                      max={365}
+                      value={totalDays}
+                      onChange={(e) => setTotalDays(Number(e.target.value) || 7)}
+                      className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+                      每行列数（自动 {computedGrid.rows}×{computedGrid.cols}）
+                    </label>
+                    <select
+                      value={customCols ?? ''}
+                      onChange={(e) =>
+                        setCustomCols(e.target.value ? Number(e.target.value) : undefined)
+                      }
+                      className="input-field w-full px-3 py-2 rounded-xl text-xs"
+                    >
+                      <option value="">自动（{computedGrid.rows} 行 × {computedGrid.cols} 列）</option>
+                      {[4, 5, 6, 7].map((c) => (
+                        <option key={c} value={c}>
+                          {c} 列（{Math.ceil(computedGrid.totalDays / c)} 行 × {c} 列）
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+                      每日字数门槛
+                    </label>
+                    <input
+                      type="number"
+                      min={100}
+                      step={100}
+                      value={dailyThreshold}
+                      onChange={(e) => {
+                        const val = Number(e.target.value) || DEFAULT_DAILY_GOAL;
+                        setDailyThreshold(val);
+                      }}
+                      className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
+                      补签门槛（字）
+                    </label>
+                    <input
+                      type="number"
+                      min={300}
+                      step={100}
+                      value={makeupThreshold}
+                      onChange={(e) => setMakeupThreshold(Number(e.target.value) || 3000)}
+                      className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={allowRestDays}
+                    onChange={(e) => setAllowRestDays(e.target.checked)}
+                  />
+                  <span>允许标记“无负罪感休息日”（不断签惩罚）</span>
+                </label>
+
+                <div className="space-y-2">
+                  <label className="btn-ghost px-3.5 py-2 rounded-xl text-xs inline-flex items-center gap-1.5 cursor-pointer">
+                    <ImagePlus className="w-3.5 h-3.5" />
+                    <span>{coverImageDataUrl ? '更换拼图大图' : '上传拼图大图（可选）'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={(e) => void handleCoverUpload(e, 'create')}
+                      className="hidden"
+                    />
+                  </label>
+                  {coverImageDataUrl && (
+                    <img
+                      src={coverImageDataUrl}
+                      alt="拼图预览"
+                      className="w-full max-h-36 object-cover rounded-xl border"
+                      style={{ borderColor: 'var(--border)' }}
+                    />
+                  )}
+                </div>
+              </div>
+            )}
 
             <div className="flex justify-end gap-2 pt-2">
               <button
@@ -1307,7 +1345,7 @@ export function DominoView() {
               </button>
               <button
                 type="submit"
-                className="btn-primary px-4 py-2 rounded-xl text-xs font-medium"
+                className="btn-brand px-5 py-2 rounded-xl text-xs font-semibold"
               >
                 创建计划
               </button>
@@ -1361,7 +1399,7 @@ export function DominoView() {
                   min={100}
                   step={100}
                   value={editDailyThreshold}
-                  onChange={(e) => setEditDailyThreshold(Number(e.target.value) || 1500)}
+                  onChange={(e) => setEditDailyThreshold(Number(e.target.value) || DEFAULT_DAILY_GOAL)}
                   className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
                 />
               </div>
@@ -1437,14 +1475,14 @@ export function DominoView() {
                   <span>删除计划</span>
                 </button>
               ) : (
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={() => void handleSoftDeletePlan(activePlan)}
                     className="px-3 py-1.5 rounded-xl text-xs font-medium text-white"
-                    style={{ backgroundColor: '#c95b50' }}
+                    style={{ backgroundColor: 'var(--semantic-danger)' }}
                   >
-                    确认软删除
+                    确认移入回收站（含 {activePlan.totalTiles} 天记录）
                   </button>
                   <button
                     type="button"

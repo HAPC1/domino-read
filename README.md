@@ -12,12 +12,25 @@ Local-first PWA e-book reader (EPUB / PDF / TXT) with a personal cloud AI partne
 
 - **产品定位改为「面向学校 AI 平台的读书工具」**：本地单机 / 云端账号双模式由前端首启引导；原个人站 `read.hapc.store` 不动；交付 GitHub 代码给校方部署人员。
 - **后端整改（本次）**：`/auth/config` 下发 `limits`（单书/快照/用户正文/`ai_max_tokens`）；`/ai/chat` 支持 `turn_id` 按提问轮次计费；登录限速改「IP+用户名」双桶（可环境变量配置）；新增 `DELETE /books/{id}/content`；`api_tokens.expires_at` + `TOKEN_TTL_DAYS`；API 安全响应头（nosniff/X-Frame-Options/CSP frame-ancestors）；`backend/requirements.txt`；systemd 模板并发 128/内存 256M/访问日志；`scripts/check_licenses.py`；CI 全分支 + 后端测试 + 零 GPL 扫描；新增 `test_v20_backend.py`（21 项）。
-- **前端改造任务**：见 `docs/FRONTEND-TASKBOOK-v2.0.md`（冲突二选一/软删回收站/划线拆出/快照 schemaVersion/字数幂等/移除 AdminView/去硬编码等）。
+- **前端改造（v2.0.0 已落地）**：冲突仅保留人工二选一（删除自动合并/智能合并）；单机本地数据登录已有云账号必弹冲突绝不静默覆盖；统一软删与设置页回收站（彻底清理级联删除拼图/划线/云端正文）；Dexie v6 独立 `highlights` 表与每日卡片封存守卫；快照 payload 含 `schemaVersion: 2`、唯一 `SNAPSHOT_TABLES` 清单与单口径 `summarizeSnapshot`；上传超限自动二次瘦身重试 + 非静默提示与一键「清理大图片」；翻页字数持久化幂等；阅读技能与每日目标纳入快照（外观/BYOK 保持设备本地）；拉取后自动重建缺失书索引；云端 AI 按轮次携带 `turn_id`；移除 `AdminView` 与全部管理入口、去硬编码域名与 `Magpie` 文案；补齐隐私明示入口与亲和直白的 UI/UX 升级。
+
+### 同步范围表（T8）
+
+| 类别 | 是否进入云端快照 | 说明 |
+|---|---|---|
+| 书架元数据、进度、已计页幂等记录 (`books`) | 是 | 书正文走独立内容去重接口，快照仅带 `contentKey` 与目录清单 |
+| 思考拼图 (`puzzles`)、划线 (`highlights`)、每日思考卡片 (`dailyThoughtSnapshots`) | 是 | 均支持软删除同步与回收站恢复 |
+| 多米诺计划 (`readingPlans`)、骨牌 (`dominoTiles`) | 是 | 含补签池与打卡状态 |
+| 灵感画布 (`canvasNodes / canvasEdges / canvasStrokes`)、个人画像 (`userMemories`) | 是 | 完整跨设备同步 |
+| 快捷阅读技能 (`readingSkills`)、每日阅读目标 (`dailyGoal`) | 是 | 随快照 `settings` 字段跨设备同步 |
+| 书内检索索引 (`bookChunks`) | 否 | 纯本地索引；新设备拉取后自动在后台重建 |
+| 外观主题、字号、行距、字体、省电模式 | 否 | 保持设备本地偏好 |
+| BYOK 模型密钥、接口地址、温度参数 | 否 | 严格留在本机，绝不上传云端 |
 - **文档**：`SPEC.md` 重写为宪法 v0.3；新增 `docs/PRD-v2.0.md`、`docs/DEPLOYMENT-GUIDE.md`、`docs/FRONTEND-TASKBOOK-v2.0.md`；`AGENTS.md` 按新宪法重写；`backend/deploy/env.example` 补全。
 
 ## Admin Platform (`admin-platform/`)
 
-Standalone admin web console (static single-file app, zero dependencies) served at **https://admin-read-test.hapc.store** — isolated from the reader and from production. It calls the test backend's `/api/v1/admin/*` via same-origin Caddy proxy and requires an admin account (`features.is_admin`): dashboard, user management (quota/suspend/reset-password/role/delete), global settings (registration, BYOK, default quotas, `allowed_models` whitelist) and read-only audit logs (last 100). Deploy with `admin-platform/deploy.sh`.
+Standalone admin web console (static single-file app, zero dependencies) — isolated from the reader frontend (zero links or admin routes in the reader). It calls `/api/v1/admin/*` and `/api/v1/health` via same-origin reverse proxy and requires an admin account (`features.is_admin`): dashboard, user management (create/quota/suspend/reset-password/role/delete), global settings (registration, BYOK, default quotas, `allowed_models` whitelist) and read-only audit logs (last 100, Chinese action labels & filters). Deploy with `admin-platform/deploy.sh` using environment variables (`ADMIN_WEB_ROOT`, `ADMIN_CHECK_URL`, `ADMIN_HOST`).
 
 ## v1.9.0 — UI/UX 评审落地（体验打磨与可访问性）
 

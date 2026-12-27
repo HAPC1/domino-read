@@ -12,6 +12,7 @@ import {
   FileText,
   FlaskConical,
   HardDrive,
+  Lock,
   LogOut,
   Plus,
   Puzzle as PuzzleIcon,
@@ -22,13 +23,28 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Zap,
 } from 'lucide-react';
 import {
   CURATED_READING_SKILLS,
   READING_SKILL_CATEGORIES,
   type ReadingSkillCategory,
 } from '../../data/readingSkills';
-import { clearAllLocalData, ensureSeedData, seedPublicDomainBooks } from '../../db/repository';
+import {
+  clearAllLocalData,
+  emptyTrash,
+  ensureSeedData,
+  listTrashItems,
+  purgeBookPermanently,
+  purgeHighlightPermanently,
+  purgePlanPermanently,
+  purgePuzzlePermanently,
+  purgeSnapshotPermanently,
+  restoreTrashItem,
+  seedPublicDomainBooks,
+  type TrashItemKind,
+  type TrashSummary,
+} from '../../db/repository';
 import { db } from '../../db/schema';
 import { useModalA11y } from '../../hooks/useModalA11y';
 import { testAIConnectionWithMetrics } from '../../services/ai';
@@ -64,6 +80,7 @@ import {
 } from '../../services/aiPrompts';
 import {
   buildPreparedCloudSnapshot,
+  cleanupLargeLocalImages,
   cloud,
   CloudError,
   computeLocalCloudSummary,
@@ -80,11 +97,17 @@ import {
   ensurePersistentStorage,
   formatBytesCompact,
   getStorageQuotaInfo,
+  recordDiagnostic,
   withCloudSyncLock,
   type StorageQuotaInfo,
 } from '../../services/storageGuard';
 import { parseSafeJson, validateAIBaseUrl } from '../../utils/sanitize';
-import { DEFAULT_READING_SKILLS, useAppStore } from '../../store/useAppStore';
+import {
+  DEFAULT_BYOK_MODEL,
+  DEFAULT_DAILY_GOAL,
+  DEFAULT_READING_SKILLS,
+  useAppStore,
+} from '../../store/useAppStore';
 import type {
   AICompanionPersona,
   AIConfig,
@@ -97,7 +120,7 @@ import {
   exportLocalBackup,
   getDaysSinceLastBackup,
   importLocalBackup,
-} from '../../utils/backup';
+} from '../../services/backup';
 import { copyTextSafely } from '../../utils/clipboard';
 import { createId, formatDateKey } from '../../utils/date';
 import {
@@ -128,11 +151,15 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
     cloudMeta,
     cloudHasConflict,
     cloudPending,
+    cloudOverBudget,
+    indexingStatus,
     capabilities,
     realtimeConnected,
     usageMode,
     darkMode,
     toggleDarkMode,
+    lowPowerMode,
+    toggleLowPowerMode,
     fontSize,
     setFontSize,
     fontStyle,
@@ -141,11 +168,11 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
     setLineHeight,
     paragraphGap,
     setParagraphGap,
-    setTab,
     setCloudLoggedIn,
     setCloudMeta,
     setCloudHasConflict,
     setCloudPending,
+    setCloudOverBudget,
     markCloudSynced,
     resetCloudState,
   } = useAppStore();
@@ -211,6 +238,17 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
     getDaysSinceLastBackup(),
   );
   const [localStats, setLocalStats] = useState({ books: 0, puzzles: 0 });
+  const [trash, setTrash] = useState<TrashSummary>({
+    books: [],
+    puzzles: [],
+    plans: [],
+    snapshots: [],
+    highlights: [],
+  });
+  const [trashBusy, setTrashBusy] = useState(false);
+  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
+  const [cleaningImages, setCleaningImages] = useState(false);
+  const [serverVersion, setServerVersion] = useState<string>('v2.0.0');
   const [storagePersisted, setStoragePersisted] = useState<boolean | null>(null);
   const [storageQuota, setStorageQuota] = useState<StorageQuotaInfo | null>(null);
   const [backupReminderDismissed, setBackupReminderDismissed] = useState<boolean>(() => {
@@ -228,16 +266,18 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
   });
 
   const refreshStats = async () => {
-    const [allBooks, puzzleCount, persistStatus, quota] = await Promise.all([
+    const [allBooks, allPuzzles, trashSummary, persistStatus, quota] = await Promise.all([
       db.books.toArray(),
-      db.puzzles.count(),
+      db.puzzles.toArray(),
+      listTrashItems(),
       ensurePersistentStorage(),
       getStorageQuotaInfo(),
     ]);
     setLocalStats({
       books: allBooks.filter((b) => !b.deletedAt).length,
-      puzzles: puzzleCount,
+      puzzles: allPuzzles.filter((p) => !p.deletedAt).length,
     });
+    setTrash(trashSummary);
     setStoragePersisted(persistStatus.supported ? persistStatus.persisted : null);
     setStorageQuota(quota.supported ? quota : null);
   };
@@ -245,6 +285,15 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
   useEffect(() => {
     void refreshStats();
   }, [daysSinceBackup]);
+
+  useEffect(() => {
+    void cloud
+      .health()
+      .then((h) => {
+        if (h?.version) setServerVersion(h.version);
+      })
+      .catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     if (!cloud.loggedIn) return;
@@ -304,7 +353,7 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
       cloudModel: cloudModel.trim() || undefined,
       cloudFastModel: cloudFastModel.trim() || undefined,
       embeddingModel: embeddingModel.trim(),
-      dailyGoal: Math.max(100, Number(dailyGoal) || 1500),
+      dailyGoal: Math.max(100, Number(dailyGoal) || DEFAULT_DAILY_GOAL),
       persona,
       replyLength,
       antiSpoiler,
@@ -420,10 +469,10 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
       setCloudMeta(meta);
       if (meta.cloud_rev !== cloud.syncedRev) {
         setCloudHasConflict(true);
-        showToast(`发现云端有更新（云端第 ${meta.cloud_rev} 版，本机第 ${cloud.syncedRev} 版）`);
+        showToast('发现云端和本机内容不一样，请点「处理冲突」二选一');
       } else {
         setCloudHasConflict(false);
-        showToast('云端已是最新');
+        showToast('两边已经是同步的最新状态啦');
       }
     } catch (err) {
       if (err instanceof CloudError && err.status === 401) {
@@ -455,17 +504,20 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
 
         const contentRes = await syncPendingBookContents();
         if (contentRes.skippedTooLarge > 0) {
-          showToast(`有 ${contentRes.skippedTooLarge} 本书超过 50MB，将仅同步元数据`);
+          showToast(`有 ${contentRes.skippedTooLarge} 本大文件书仅同步书名和进度`);
         }
 
-        const prepared = await buildPreparedCloudSnapshot();
+        const prepared = await buildPreparedCloudSnapshot({
+          readingSkills,
+          dailyGoal: aiConfig.dailyGoal,
+        });
         localSummary = prepared.summary;
         if (prepared.overBudget) {
-          showToast(
-            `存档仍有 ${(prepared.bytes / 1048576).toFixed(1)} MB（上限 16MB），请先精简数据`,
-          );
+          setCloudOverBudget(true);
+          showToast('这次内容太多，没能上传。点一下「清理大图片」就能解决');
           return { status: 'over_budget' as const };
         }
+        setCloudOverBudget(false);
 
         const res = await cloud.upload({
           payload: prepared.payload,
@@ -547,10 +599,10 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
   }
 
   async function handleExport() {
-    const payload = await exportLocalBackup(readingSkills);
+    const payload = await exportLocalBackup(readingSkills, aiConfig.dailyGoal);
     downloadBackupFile(payload);
     setDaysSinceBackup(0);
-    showToast('本地 JSON 备份包已导出');
+    showToast('本地备份文件已导出');
   }
 
   async function handleImport(e: React.ChangeEvent<HTMLInputElement>) {
@@ -561,6 +613,10 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
       const res = await importLocalBackup(payload, importMode);
       if (res.readingSkills?.length) {
         setReadingSkills(res.readingSkills);
+      }
+      if (typeof res.dailyGoal === 'number' && res.dailyGoal >= 100) {
+        setDailyGoal(res.dailyGoal);
+        setAIConfig({ ...aiConfig, dailyGoal: res.dailyGoal });
       }
       if (cloud.loggedIn) {
         setCloudPending(true);
@@ -580,6 +636,90 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
     }
   }
 
+  async function handleCleanupLargeImages() {
+    if (cleaningImages) return;
+    setCleaningImages(true);
+    try {
+      const res = await cleanupLargeLocalImages();
+      setCloudOverBudget(false);
+      await refreshStats();
+      showToast(
+        res.cleanedCount > 0
+          ? `已清理 ${res.cleanedCount} 张大图片，可以重新同步啦`
+          : '没有发现多余的大图片，可以尝试重新同步',
+      );
+      if (cloud.loggedIn) {
+        await handleCloudSync();
+      }
+    } finally {
+      setCleaningImages(false);
+    }
+  }
+
+  async function handleRestoreTrashItem(kind: TrashItemKind, id: string, label: string) {
+    if (trashBusy) return;
+    setTrashBusy(true);
+    try {
+      await restoreTrashItem(kind, id);
+      await onDataChanged();
+      await refreshStats();
+      showToast(`已恢复「${label}」`);
+    } finally {
+      setTrashBusy(false);
+    }
+  }
+
+  async function handlePurgeTrashItem(kind: TrashItemKind, id: string, label: string) {
+    if (trashBusy) return;
+    setTrashBusy(true);
+    try {
+      const deleteCloudContent = cloud.loggedIn
+        ? async (cloudKey: string) => {
+            await cloud.deleteContent(cloudKey);
+          }
+        : undefined;
+      if (kind === 'book') {
+        await purgeBookPermanently(id, { deleteCloudContent });
+      } else if (kind === 'puzzle') {
+        await purgePuzzlePermanently(id);
+      } else if (kind === 'plan') {
+        await purgePlanPermanently(id);
+      } else if (kind === 'snapshot') {
+        await purgeSnapshotPermanently(id);
+      } else if (kind === 'highlight') {
+        await purgeHighlightPermanently(id);
+      }
+      await onDataChanged();
+      await refreshStats();
+      showToast(`已彻底清理「${label}」`);
+    } finally {
+      setTrashBusy(false);
+    }
+  }
+
+  async function handleEmptyTrash() {
+    if (!confirmEmptyTrash) {
+      setConfirmEmptyTrash(true);
+      return;
+    }
+    if (trashBusy) return;
+    setTrashBusy(true);
+    try {
+      const deleteCloudContent = cloud.loggedIn
+        ? async (cloudKey: string) => {
+            await cloud.deleteContent(cloudKey);
+          }
+        : undefined;
+      const res = await emptyTrash({ deleteCloudContent });
+      setConfirmEmptyTrash(false);
+      await onDataChanged();
+      await refreshStats();
+      showToast(`已清空回收站（彻底清理 ${res.purgedCount} 项）`);
+    } finally {
+      setTrashBusy(false);
+    }
+  }
+
   async function handleClearAll() {
     if (!confirmClear) {
       setConfirmClear(true);
@@ -593,10 +733,10 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
     setConflictState(null);
     setBaseUrl('https://api.openai.com/v1');
     setApiKey('');
-    setModel('gpt-4o-mini');
+    setModel(DEFAULT_BYOK_MODEL);
     setFastModel('');
     setEmbeddingModel('');
-    setDailyGoal(1500);
+    setDailyGoal(DEFAULT_DAILY_GOAL);
     setPersona('editor');
     setReplyLength('standard');
     setAntiSpoiler(true);
@@ -634,8 +774,12 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
   function dismissBackupReminder() {
     try {
       localStorage.setItem(LOCAL_BACKUP_REMINDER_KEY, '1');
-    } catch {
-      // ignore
+    } catch (err) {
+      recordDiagnostic(
+        'warn',
+        'settings.storage',
+        `Failed to dismiss backup reminder: ${err instanceof Error ? err.message : 'unknown'}`,
+      );
     }
     setBackupReminderDismissed(true);
   }
@@ -659,21 +803,30 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
       setDeleteAccountBusy(false);
     }
   }
-  const [mobileSection, setMobileSection] = useState<'reading' | 'cloud' | 'ai' | 'skills' | 'backup' | 'all'>('ai');
+  const trashTotalCount =
+    trash.books.length +
+    trash.puzzles.length +
+    trash.plans.length +
+    trash.snapshots.length +
+    trash.highlights.length;
 
-  const sectionVisibility = (key: 'reading' | 'cloud' | 'ai' | 'skills' | 'backup') =>
+  const [mobileSection, setMobileSection] = useState<
+    'reading' | 'cloud' | 'ai' | 'skills' | 'backup' | 'trash' | 'all'
+  >('ai');
+
+  const sectionVisibility = (key: 'reading' | 'cloud' | 'ai' | 'skills' | 'backup' | 'trash') =>
     mobileSection === 'all' || mobileSection === key ? '' : 'hidden sm:block';
 
   return (
     <section className="space-y-4 sm:space-y-5 max-w-2xl">
       <div className="space-y-1">
-        <h2 className="text-xl font-semibold tracking-tight">设置与本地备份</h2>
+        <h2 className="font-editorial text-2xl font-semibold tracking-tight">设置</h2>
         <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-          本地优先：书库与笔记保存在本机，可随时导出备份或登录云端同步
+          书和笔记都优先存在本机，随时可以导出备份或开启云端同步
         </p>
       </div>
 
-      {/* Mobile Compact Section Tabs (eliminates endless phone scrolling; desktop shows all sections) */}
+      {/* Mobile Compact Section Tabs */}
       <div
         className="sm:hidden flex items-center gap-1.5 p-1 rounded-2xl border overflow-x-auto no-scrollbar"
         style={{
@@ -686,8 +839,9 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
             { k: 'ai', l: 'AI 伴读' },
             { k: 'reading', l: '外观' },
             { k: 'cloud', l: '云同步' },
-            { k: 'backup', l: '备份管理' },
-            { k: 'skills', l: '快捷技能' },
+            { k: 'backup', l: '备份' },
+            { k: 'trash', l: trashTotalCount > 0 ? `回收站(${trashTotalCount})` : '回收站' },
+            { k: 'skills', l: '技能' },
             { k: 'all', l: '全部' },
           ] as const
         ).map((tab) => {
@@ -809,41 +963,19 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
         )}
       </div>
 
-      {/* Admin Dashboard Entry (only visible to admin) */}
-      {isAdmin && (
-        <div
-          className="panel rounded-[24px] p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3"
-          style={{ borderColor: 'var(--accent)' }}
-        >
-          <div className="space-y-0.5">
-            <div className="text-sm font-semibold">管理员控制台</div>
-            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              管理用户启停与配额、配置全局注册开关与默认 AI 模型
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setTab('admin')}
-            className="btn-primary px-4 py-2 rounded-xl text-xs font-medium"
-          >
-            进入管理后台
-          </button>
-        </div>
-      )}
-
-      {/* 阅读与外观（v1.9：与阅读器「排版」共用同一组偏好） */}
+      {/* 阅读与外观（仅本机保存，不跨设备覆盖；含省电降级开关） */}
       <div className={`panel rounded-[24px] p-5 sm:p-6 space-y-4 ${sectionVisibility('reading')}`}>
         <div className="space-y-0.5">
           <h3 className="text-sm font-semibold">阅读与外观</h3>
           <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-            与阅读器「排版」面板共用设置，长期生效
+            调成你最舒服的样子，这些外观偏好只保存在当前这台设备上
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="text-xs font-medium">深色模式</div>
             <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              低饱和阶梯暗色主题
+              晚上看书更柔和护眼
             </div>
           </div>
           <button
@@ -853,8 +985,32 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
             onClick={toggleDarkMode}
             className="w-11 h-6 rounded-full p-0.5 transition flex items-center"
             style={{
-              backgroundColor: darkMode ? 'var(--accent)' : 'var(--border-strong)',
+              backgroundColor: darkMode ? 'var(--brand)' : 'var(--border-strong)',
               justifyContent: darkMode ? 'flex-end' : 'flex-start',
+            }}
+          >
+            <span className="w-5 h-5 rounded-full bg-white shadow-sm" />
+          </button>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t" style={{ borderColor: 'var(--border)' }}>
+          <div>
+            <div className="text-xs font-medium inline-flex items-center gap-1.5">
+              <Zap className="w-3.5 h-3.5" style={{ color: 'var(--brand)' }} />
+              <span>省电模式（跳过 3D 动效）</span>
+            </div>
+            <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              旧手机或电量低时开启，界面更轻更快
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={lowPowerMode}
+            onClick={toggleLowPowerMode}
+            className="w-11 h-6 rounded-full p-0.5 transition flex items-center"
+            style={{
+              backgroundColor: lowPowerMode ? 'var(--brand)' : 'var(--border-strong)',
+              justifyContent: lowPowerMode ? 'flex-end' : 'flex-start',
             }}
           >
             <span className="w-5 h-5 rounded-full bg-white shadow-sm" />
@@ -1171,10 +1327,10 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
             >
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <div className="text-xs font-semibold">云端内置 AI（本机 Magpie 多模型）</div>
+                  <div className="text-xs font-semibold">云端内置 AI</div>
                   <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    当前未填外部 API Key，直接调用你的专属服务端网关；留空则使用默认模型
-                    {cloudDefaultModel ? `（${cloudDefaultModel}）` : ''}
+                    开箱即用，自动为你选好合适的阅读伴读模型
+                    {cloudDefaultModel ? `（默认：${cloudDefaultModel}）` : ''}
                   </div>
                 </div>
                 <button
@@ -1299,7 +1455,7 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
               min={100}
               step={100}
               value={dailyGoal}
-              onChange={(e) => setDailyGoal(Number(e.target.value) || 1500)}
+              onChange={(e) => setDailyGoal(Number(e.target.value) || DEFAULT_DAILY_GOAL)}
               className="input-field w-full px-3 py-2 rounded-xl text-xs font-mono"
             />
           </div>
@@ -1597,7 +1753,18 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
                   版本冲突待处理
                 </span>
               )}
-              {cloudLoggedIn && !cloudHasConflict && cloudPending && (
+              {cloudLoggedIn && !cloudHasConflict && cloudOverBudget && (
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold"
+                  style={{
+                    backgroundColor: 'var(--tint-coral-soft)',
+                    color: 'var(--tint-coral-ink)',
+                  }}
+                >
+                  内容太多暂未上传
+                </span>
+              )}
+              {cloudLoggedIn && !cloudHasConflict && !cloudOverBudget && cloudPending && (
                 <span
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium"
                   style={{
@@ -1605,7 +1772,7 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
                     color: 'var(--tint-butter-ink)',
                   }}
                 >
-                  待同步
+                  等待同步
                 </span>
               )}
             </div>
@@ -1621,12 +1788,12 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
                           : 'var(--tint-butter-ink)',
                       }}
                     />
-                    {realtimeConnected ? '实时同步已连接' : '实时同步重连中…'}
+                    {realtimeConnected ? '实时同步已连接' : '正在连接同步…'}
                   </span>
-                  <span>· 本机设备：{deviceName()} · 冲突需人工二选一，绝不自动覆盖</span>
+                  <span>· 当前设备：{deviceName()} · 两边不同时会让你手动二选一</span>
                 </>
               ) : (
-                '登录后可在多台设备间同步（数据仍以本机为准）'
+                '登录后可以在手机、平板和电脑之间自动同步书架、笔记和每日目标'
               )}
             </p>
           </div>
@@ -1642,22 +1809,34 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
           )}
         </div>
 
+        {/* T11: Plain-language privacy notice */}
+        <div
+          className="rounded-2xl p-3 flex items-start gap-2 text-[11px] leading-relaxed"
+          style={{
+            backgroundColor: 'var(--surface-2)',
+            color: 'var(--text-muted)',
+          }}
+        >
+          <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--tint-matcha)' }} />
+          <p>
+            <strong style={{ color: 'var(--text)' }}>隐私说明：</strong>
+            云端模式下，书正文与对话会存到云端服务器，并发送给云端 AI 用于回答；不会用于训练。
+          </p>
+        </div>
+
         {!cloudLoggedIn ? (
           <div className="space-y-3">
-            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-              使用云端账号登录后，可多设备同步书架、笔记与思考卡片，并使用内置云端 AI 伴读。
-            </p>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => onOpenCloudLogin?.()}
-                className="btn-primary px-4 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5"
+                className="btn-brand px-4 py-2.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5"
               >
                 <Cloud className="w-3.5 h-3.5" />
                 <span>登录 / 注册云端账号</span>
               </button>
               <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                离线仍 100% 本地可读，支持 JSON 备份
+                不登录也能离线使用全部阅读和笔记功能
               </span>
             </div>
           </div>
@@ -1667,36 +1846,64 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
               className="panel-subtle rounded-xl px-3.5 py-2.5 text-xs leading-relaxed flex items-start gap-2"
               style={{ color: 'var(--text)' }}
             >
-              {cloudHasConflict ? (
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: '#c94a4a' }} />
+              {cloudHasConflict || cloudOverBudget ? (
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--brand)' }} />
               ) : (
                 <Cloud className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-sky)' }} />
               )}
               <span className="text-[11px] break-all">
-                {cloudMeta
-                  ? cloudMeta.cloud_rev === 0 && !cloudMeta.updated_at
-                    ? `云端暂无存档（本机已同步到 ${cloud.syncedRev} 版），点击「立即同步」上传本机数据`
-                    : `云端最新：由 ${cloudMeta.device_name || '未知设备'} 于 ${formatCloudTimestamp(cloudMeta.updated_at)} 上传 · ${cloudMeta.summary?.books ?? 0} 本书 / ${cloudMeta.summary?.puzzles ?? 0} 拼图 / ${cloudMeta.summary?.dominoDays ?? 0} 天（第 ${cloudMeta.cloud_rev} 版）`
-                  : `正在获取云端状态…（本机已同步到 ${cloud.syncedRev} 版）`}
+                {cloudOverBudget
+                  ? '这次内容太多，没能上传。点下方「清理大图片」后会自动重新同步，你的文字和笔记都不会丢。'
+                  : cloudMeta
+                    ? cloudMeta.cloud_rev === 0 && !cloudMeta.updated_at
+                      ? '云端还是空的，点「立即同步」把本机的书和笔记传上去吧。'
+                      : `最近一次云端同步：${cloudMeta.device_name || '其他设备'} 于 ${formatCloudTimestamp(cloudMeta.updated_at)} 保存 · ${cloudMeta.summary?.books ?? 0} 本书 · ${cloudMeta.summary?.puzzles ?? 0} 块拼图 · ${cloudMeta.summary?.dominoDays ?? 0} 天打卡`
+                    : '正在查看云端同步状态…'}
               </span>
             </div>
+
+            {indexingStatus?.active && (
+              <div
+                className="rounded-xl px-3.5 py-2 text-[11px] flex items-center gap-2"
+                style={{
+                  backgroundColor: 'var(--brand-soft)',
+                  color: 'var(--text)',
+                }}
+              >
+                <Sparkles className="w-3.5 h-3.5 animate-pulse shrink-0" style={{ color: 'var(--brand)' }} />
+                <span>
+                  正在整理书内搜索 ({indexingStatus.done}/{indexingStatus.total})：《{indexingStatus.title}》
+                </span>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 disabled={cloudBusy}
                 onClick={() => void handleCloudSync()}
-                className="btn-primary px-4 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5"
+                className="btn-brand px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${cloudBusy ? 'animate-spin' : ''}`} />
                 <span>
                   {cloudBusy
-                    ? '同步中...'
+                    ? '同步中…'
                     : cloudHasConflict
-                      ? '处理冲突 / 同步'
+                      ? '处理两边冲突'
                       : '立即同步'}
                 </span>
               </button>
+              {cloudOverBudget && (
+                <button
+                  type="button"
+                  disabled={cleaningImages}
+                  onClick={() => void handleCleanupLargeImages()}
+                  className="btn-primary px-3.5 py-2 rounded-xl text-xs font-medium inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{cleaningImages ? '清理中…' : '清理大图片'}</span>
+                </button>
+              )}
               <button
                 type="button"
                 disabled={cloudBusy}
@@ -1943,12 +2150,18 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
                 db.books.toArray(),
                 db.puzzles.toArray(),
                 db.dailyThoughtSnapshots.toArray(),
+                db.highlights.toArray(),
               ])
-                .then(([books, puzzles, snapshots]) => {
+                .then(([books, puzzles, snapshots, highlights]) => {
                   const activeBooks = books.filter((b) => !b.deletedAt);
-                  const md = buildReadingNotesMarkdown({ books: activeBooks, puzzles, snapshots });
+                  const md = buildReadingNotesMarkdown({
+                    books: activeBooks,
+                    puzzles,
+                    snapshots,
+                    highlights,
+                  });
                   downloadMarkdownFile(`domino-read-notes-${formatDateKey()}.md`, md);
-                  showToast('已导出 Markdown 精读笔记（兼容 Obsidian / Notion）');
+                  showToast('已导出 Markdown 精读笔记');
                 })
                 .catch(() => showToast('导出 Markdown 失败，请重试'));
             }}
@@ -2044,6 +2257,230 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
             </button>
           </div>
         </div>
+      </div>
+
+      {/* T4: Recycle Bin (回收站) — Recover or Permanently Purge Soft-Deleted Items */}
+      <div className={`panel rounded-[24px] p-5 sm:p-6 space-y-4 ${sectionVisibility('trash')}`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2">
+              <Trash2 className="w-4 h-4" style={{ color: 'var(--brand)' }} />
+              <h3 className="text-sm font-semibold">回收站</h3>
+              <span
+                className="text-[11px] font-mono px-2 py-0.5 rounded-full"
+                style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}
+              >
+                {trashTotalCount} 项
+              </span>
+            </div>
+            <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+              删掉的书、拼图、计划、卡片和划线会先放在这里，点一下就能恢复；彻底清理后才会真正删掉（同时清掉云端书正文）。
+            </p>
+          </div>
+          {trashTotalCount > 0 && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={trashBusy}
+                onClick={() => void handleEmptyTrash()}
+                className="btn-ghost px-3 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1"
+                style={
+                  confirmEmptyTrash
+                    ? { backgroundColor: 'var(--semantic-danger)', color: '#fff', borderColor: 'transparent' }
+                    : { color: 'var(--tint-coral-ink)' }
+                }
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{confirmEmptyTrash ? '确认清空回收站' : '清空回收站'}</span>
+              </button>
+              {confirmEmptyTrash && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmEmptyTrash(false)}
+                  className="btn-ghost px-2.5 py-1.5 rounded-xl text-xs"
+                >
+                  取消
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {trashTotalCount === 0 ? (
+          <div
+            className="panel-subtle rounded-2xl p-5 text-center text-xs"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            回收站是空的，删掉的东西都会先安全留在这里。
+          </div>
+        ) : (
+          <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+            {trash.books.map((b) => (
+              <div
+                key={`trash-book-${b.id}`}
+                className="panel-subtle rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold truncate">书 · 《{b.title}》</div>
+                  <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    彻底清理会一并删除这本书的拼图、划线和云端正文
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={trashBusy}
+                    onClick={() => void handleRestoreTrashItem('book', b.id, b.title)}
+                    className="btn-ghost px-2.5 py-1.5 rounded-xl text-[11px] font-medium"
+                  >
+                    恢复
+                  </button>
+                  <button
+                    type="button"
+                    disabled={trashBusy}
+                    onClick={() => void handlePurgeTrashItem('book', b.id, b.title)}
+                    className="btn-ghost px-2.5 py-1.5 rounded-xl text-[11px] font-medium"
+                    style={{ color: 'var(--tint-coral-ink)' }}
+                  >
+                    彻底删除
+                  </button>
+                </div>
+              </div>
+            ))}
+            {trash.puzzles.map((p) => (
+              <div
+                key={`trash-puzzle-${p.id}`}
+                className="panel-subtle rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold truncate">拼图 · {p.topicTitle}</div>
+                  <div className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+                    来自《{p.bookTitle}》
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={trashBusy}
+                    onClick={() => void handleRestoreTrashItem('puzzle', p.id, p.topicTitle)}
+                    className="btn-ghost px-2.5 py-1.5 rounded-xl text-[11px] font-medium"
+                  >
+                    恢复
+                  </button>
+                  <button
+                    type="button"
+                    disabled={trashBusy}
+                    onClick={() => void handlePurgeTrashItem('puzzle', p.id, p.topicTitle)}
+                    className="btn-ghost px-2.5 py-1.5 rounded-xl text-[11px] font-medium"
+                    style={{ color: 'var(--tint-coral-ink)' }}
+                  >
+                    彻底删除
+                  </button>
+                </div>
+              </div>
+            ))}
+            {trash.plans.map((pl) => (
+              <div
+                key={`trash-plan-${pl.id}`}
+                className="panel-subtle rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold truncate">打卡计划 · {pl.title}</div>
+                  <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    共 {pl.totalTiles} 天
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={trashBusy}
+                    onClick={() => void handleRestoreTrashItem('plan', pl.id, pl.title)}
+                    className="btn-ghost px-2.5 py-1.5 rounded-xl text-[11px] font-medium"
+                  >
+                    恢复
+                  </button>
+                  <button
+                    type="button"
+                    disabled={trashBusy}
+                    onClick={() => void handlePurgeTrashItem('plan', pl.id, pl.title)}
+                    className="btn-ghost px-2.5 py-1.5 rounded-xl text-[11px] font-medium"
+                    style={{ color: 'var(--tint-coral-ink)' }}
+                  >
+                    彻底删除
+                  </button>
+                </div>
+              </div>
+            ))}
+            {trash.snapshots.map((s) => (
+              <div
+                key={`trash-snap-${s.id}`}
+                className="panel-subtle rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold truncate">
+                    每日卡片 · {s.dateKey} {s.headline}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={trashBusy}
+                    onClick={() => void handleRestoreTrashItem('snapshot', s.id, s.dateKey)}
+                    className="btn-ghost px-2.5 py-1.5 rounded-xl text-[11px] font-medium"
+                  >
+                    恢复
+                  </button>
+                  <button
+                    type="button"
+                    disabled={trashBusy}
+                    onClick={() => void handlePurgeTrashItem('snapshot', s.id, s.dateKey)}
+                    className="btn-ghost px-2.5 py-1.5 rounded-xl text-[11px] font-medium"
+                    style={{ color: 'var(--tint-coral-ink)' }}
+                  >
+                    彻底删除
+                  </button>
+                </div>
+              </div>
+            ))}
+            {trash.highlights.map((h) => (
+              <div
+                key={`trash-hl-${h.id}`}
+                className="panel-subtle rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-medium truncate">划线 · “{h.text}”</div>
+                  <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                    《{h.bookTitle}》 · {h.dateKey}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={trashBusy}
+                    onClick={() => void handleRestoreTrashItem('highlight', h.id, '划线')}
+                    className="btn-ghost px-2.5 py-1.5 rounded-xl text-[11px] font-medium"
+                  >
+                    恢复
+                  </button>
+                  <button
+                    type="button"
+                    disabled={trashBusy}
+                    onClick={() => void handlePurgeTrashItem('highlight', h.id, '划线')}
+                    className="btn-ghost px-2.5 py-1.5 rounded-xl text-[11px] font-medium"
+                    style={{ color: 'var(--tint-coral-ink)' }}
+                  >
+                    彻底删除
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Footer Version (single source from /api/v1/health with v2.0.0 fallback) */}
+      <div className="text-center text-[11px] pt-1 pb-2" style={{ color: 'var(--text-muted)' }}>
+        DominoRead · {serverVersion}
       </div>
 
       {deleteAccountOpen && (

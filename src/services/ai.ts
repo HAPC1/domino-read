@@ -1,20 +1,44 @@
 import pRetry, { AbortError } from 'p-retry';
 import type { z } from 'zod';
-import { cloud, CloudError } from '../lib/domino-cloud';
-import { useAppStore } from '../store/useAppStore';
+import {
+  cloud,
+  CloudError,
+  createAITurnId,
+  type UserCapabilities,
+} from '../lib/domino-cloud.ts';
 import type { AIConfig, ChatTurnSnapshot } from '../types/domino';
-import { redactSecrets, validateAIBaseUrl } from '../utils/sanitize';
+import { redactSecrets, validateAIBaseUrl } from '../utils/sanitize.ts';
+
+export { createAITurnId };
+
+/**
+ * P1: Decoupled runtime hooks registered by App boot so `services/ai.ts`
+ * never imports `store/useAppStore` directly.
+ */
+interface AIAuthContextProvider {
+  getCapabilities: () => UserCapabilities | null;
+  onUnauthorized: () => void;
+}
+
+let aiAuthContext: AIAuthContextProvider = {
+  getCapabilities: () => null,
+  onUnauthorized: () => {},
+};
+
+export function registerAIAuthContext(provider: AIAuthContextProvider): void {
+  aiAuthContext = provider;
+}
 import {
   createThinkStreamSplitter,
   extractReasoningAndAnswer,
   parseStructuredJson,
-} from './aiPrompts';
+} from './aiPrompts.ts';
 import {
   ChapterOutlineSchema,
   DailyDigestSchema,
   DistilledPuzzleSchema,
   UserPreferencesSchema,
-} from './aiSchemas';
+} from './aiSchemas.ts';
 
 export interface DailyDigestResult {
   headline: string;
@@ -40,6 +64,7 @@ export interface StreamOptions {
   onMetrics?: (metrics: StreamMetrics) => void;
   temperature?: number;
   modelOverride?: string;
+  turnId?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -48,6 +73,7 @@ export interface CompletionExtraOptions {
   temperature?: number;
   useFastModel?: boolean;
   maxTokens?: number;
+  turnId?: string;
 }
 
 function collectConfigSecrets(config: AIConfig): string[] {
@@ -172,34 +198,34 @@ function mapCloudAIError(err: unknown, timedOut: boolean, userAborted: boolean):
   }
   if (err instanceof CloudError) {
     if (err.status === 401) {
-      useAppStore.getState().resetCloudState();
-      return new Error('登录已失效，请前往「设置」重新登录云存档。');
+      aiAuthContext.onUnauthorized();
+      return new Error('登录过期了，请到「设置」重新登录。');
     }
     if (err.code === 'AI_RATE_LIMIT') {
-      return new Error('请求过于频繁，请稍后再试。');
+      return new Error('问得太快啦，稍等几秒再试。');
     }
     if (err.code === 'AI_DAILY_LIMIT') {
-      const caps = useAppStore.getState().capabilities;
+      const caps = aiAuthContext.getCapabilities();
       const canByok = Boolean(caps?.features?.allow_byok || caps?.features?.is_admin);
       return new Error(
         canByok
-          ? '今日云端内置 AI 额度已达上限，请明天再试或在设置里填自己的 Key。'
-          : '今日 AI 次数已用完，明天 00:00 重置；如需更多可联系管理员。',
+          ? '今天的 AI 次数用完啦，明天 00:00 会恢复，也可以在设置里填自己的模型接口。'
+          : '今天的 AI 次数用完啦，明天 00:00 会自动恢复；需要更多可以找管理员。',
       );
     }
     if (err.status === 429) {
-      return new Error(err.message || '请求太频繁，请稍后再试。');
+      return new Error(err.message || '问得太快啦，稍后再试。');
     }
     if (err.code === 'AI_EMPTY' || err.code === 'AI_TRUNCATED') {
-      return new Error('云端内置 AI 未返回有效正文，请再试一次。');
+      return new Error('AI 刚刚走神没说出话，再点一次试试吧。');
     }
     if (err.code === 'AI_NOT_CONFIGURED') {
-      const caps = useAppStore.getState().capabilities;
+      const caps = aiAuthContext.getCapabilities();
       const canByok = Boolean(caps?.features?.allow_byok || caps?.features?.is_admin);
       return new Error(
         canByok
-          ? '云端内置 AI 暂未配置，请在设置里填写自己的 API Key。'
-          : '云端内置 AI 暂未配置，请联系管理员。',
+          ? '云端 AI 还没配好，你可以在设置里填自己的模型接口。'
+          : '云端 AI 还没配好，请联系管理员开启。',
       );
     }
     if (err.code === 'AI_UPSTREAM' || err.status >= 500) {
@@ -247,6 +273,7 @@ export async function requestChatCompletion(
       const text = await cloud.chat(messages, {
         maxTokens: extra?.maxTokens ?? 2048,
         model: resolveCloudTaskModel(config, extra?.useFastModel),
+        turnId: extra?.turnId,
         signal,
       });
       return extractReasoningAndAnswer(text).answer;
@@ -368,6 +395,7 @@ export async function requestChatCompletionStream(
       const text = await cloud.chat(messages, {
         maxTokens: 2048,
         model: resolveCloudTaskModel(config, false),
+        turnId: options.turnId,
         signal,
         onDelta: (delta) => {
           const { reasoningDelta, answerDelta } = splitter.push(delta);
@@ -600,8 +628,10 @@ async function requestStructuredJsonWithRepair<T>(
   schema: z.ZodType<T>,
   timeoutMs = 30000,
   signal?: AbortSignal,
+  turnId?: string,
 ): Promise<{ parsed: T | null; raw: string | null }> {
   const extractionTemp = config.extractionTemperature ?? 0.2;
+  const effectiveTurnId = turnId || createAITurnId('extract');
 
   const callWithRetry = () =>
     pRetry(
@@ -615,7 +645,7 @@ async function requestStructuredJsonWithRepair<T>(
             ],
             timeoutMs,
             signal,
-            { useFastModel: true, temperature: extractionTemp },
+            { useFastModel: true, temperature: extractionTemp, turnId: effectiveTurnId },
           );
         } catch (err) {
           if (
@@ -648,7 +678,7 @@ async function requestStructuredJsonWithRepair<T>(
   const firstTry = validateRaw(raw);
   if (firstTry) return { parsed: firstTry, raw };
 
-  // Lightweight 1-shot JSON repair pass before falling back to line-prefix parsing
+  // Lightweight 1-shot JSON repair pass (reuses same turnId so it does not double-charge quota!)
   try {
     const repaired = await requestChatCompletion(
       config,
@@ -665,7 +695,7 @@ async function requestStructuredJsonWithRepair<T>(
       ],
       18000,
       signal,
-      { useFastModel: true, temperature: 0.1 },
+      { useFastModel: true, temperature: 0.1, turnId: effectiveTurnId },
     );
     if (repaired) {
       const secondTry = validateRaw(repaired);
@@ -689,6 +719,7 @@ export async function summarizeDailyThought(
   config: AIConfig,
   highlights: string[],
   chatTurns: ChatTurnSnapshot[],
+  turnId?: string,
 ): Promise<DailyDigestResult | null> {
   const prompt = [
     '请根据我今天的阅读摘录和 AI 对话记录，提炼为一张每日思考卡片。',
@@ -710,6 +741,9 @@ export async function summarizeDailyThought(
     prompt,
     '{"headline":"string","points":["string","string","string"]}',
     DailyDigestSchema,
+    30000,
+    undefined,
+    turnId || createAITurnId('digest'),
   );
 
   if (parsed?.headline) {
@@ -745,6 +779,7 @@ export async function distillPuzzleFromChat(
   bookTitle: string,
   chapterTitle: string,
   chatTurns: ChatTurnSnapshot[],
+  turnId?: string,
 ): Promise<DistilledPuzzleResult> {
   const firstUser = chatTurns.find((t) => t.role === 'user')?.content ?? '';
   const fallbackTitle =
@@ -787,6 +822,9 @@ export async function distillPuzzleFromChat(
       prompt,
       '{"topicTitle":"string","tags":["string"],"aiSummary":"string","insights":["string"]}',
       DistilledPuzzleSchema,
+      30000,
+      undefined,
+      turnId || createAITurnId('puzzle'),
     );
     parsed = res.parsed;
     raw = res.raw;
@@ -870,7 +908,8 @@ export async function generateBookSummaryFromPuzzles(
     return localFallback;
   }
 
-  // v1.8 P2：长书（拼图多）分批聚类，避免单次超长 prompt 超时/截断导致总结不稳定
+  // v1.8 P2 + v2.0 T10：长书分批聚类共享同一个 turnId，只计一次额度
+  const summaryTurnId = createAITurnId('booksum');
   const SUMMARY_BATCH_SIZE = 10;
   const MAX_SUMMARY_CHARS = 600;
   const systemPrompt = '你是一位注重逻辑溯源的阅读策展人，所有总结必须忠于用户自己的拼图思考。';
@@ -905,7 +944,7 @@ export async function generateBookSummaryFromPuzzles(
       ],
       45000,
       undefined,
-      { maxTokens: 2600 },
+      { maxTokens: 2600, turnId: summaryTurnId },
     );
     return raw || localFallback;
   }
@@ -934,7 +973,7 @@ export async function generateBookSummaryFromPuzzles(
         ],
         45000,
         undefined,
-        { maxTokens: 1600, useFastModel: true },
+        { maxTokens: 1600, useFastModel: true, turnId: summaryTurnId },
       );
       batchText = (raw || '').trim();
     } catch {
@@ -972,7 +1011,7 @@ export async function generateBookSummaryFromPuzzles(
       ],
       60000,
       undefined,
-      { maxTokens: 2600 },
+      { maxTokens: 2600, turnId: summaryTurnId },
     );
     if (merged?.trim()) return merged.trim();
   } catch {
@@ -995,6 +1034,7 @@ export async function distillUserPreferences(
   headline: string,
   highlights: string[],
   chatTurns: ChatTurnSnapshot[],
+  turnId?: string,
 ): Promise<DistilledMemoryItem[]> {
   const userTurns = chatTurns.filter((t) => t.role === 'user').map((t) => t.content);
   if (userTurns.length === 0 && highlights.length === 0) return [];
@@ -1029,6 +1069,9 @@ export async function distillUserPreferences(
       prompt,
       '{"items":[{"category":"preference"|"insight","content":"string"}]}',
       UserPreferencesSchema,
+      30000,
+      undefined,
+      turnId || createAITurnId('pref'),
     );
     parsed = res.parsed;
     raw = res.raw;
@@ -1177,6 +1220,7 @@ export async function generateChapterOutline(
     ChapterOutlineSchema,
     35000,
     signal,
+    createAITurnId('outline'),
   );
 
   if (parsed && (parsed.summary || (Array.isArray(parsed.keyPoints) && parsed.keyPoints.length > 0))) {

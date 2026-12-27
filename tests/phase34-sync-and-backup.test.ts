@@ -2,14 +2,21 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import 'fake-indexeddb/auto';
-import Dexie from 'dexie';
 
+import { db } from '../src/db/schema.ts';
 import { tryGzipCompress } from '../src/lib/domino-cloud.ts';
-import { mergeCloudAndLocalSnapshots } from '../src/services/syncMerge.ts';
+import {
+  BACKUP_SCHEMA_VERSION,
+  exportLocalBackup,
+  importLocalBackup,
+} from '../src/services/backup.ts';
+import { evaluateSyncResolution } from '../src/services/cloudSync.ts';
+import { sanitizeImageDataUrl } from '../src/utils/sanitize.ts';
 import type {
   BookRecord,
   DailyThoughtSnapshot,
   DominoTile,
+  HighlightRecord,
   Puzzle,
   ReadingPlan,
 } from '../src/types/domino.ts';
@@ -17,312 +24,329 @@ import type {
 const VALID_COVER = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
 const EVIL_SVG = 'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+';
 
-describe('Phase 3 & 4: Dual-Device Smart Merge & Full Backup Round-Trip', () => {
-  it('mergeCloudAndLocalSnapshots preserves both devices books, highlights, chats, puzzles, and highest domino status', () => {
-    const localBook: BookRecord = {
-      id: 'b_shared',
-      title: '三体',
-      format: 'epub',
-      coverDataUrl: VALID_COVER,
-      cloudCoverDataUrl: VALID_COVER,
-      contentKey: 'sha256_abc',
-      chapters: [
-        { id: 'ch_1', title: '第一章', paragraphs: ['本地完整正文段落。'], charCount: 9 },
-      ],
-      totalChars: 9,
-      lastChapterIndex: 0,
-      lastPageIndex: 3,
-      lastReadAt: 2000,
-      readChunkIds: ['ch_1'],
-      bookmarks: [{ id: 'bm_a', chapterIndex: 0, pageIndex: 3, excerpt: 'A 书签', createdAt: 100 }],
-      createdAt: 1000,
-      updatedAt: 2000,
-      deletedAt: null,
-    };
-
-    // Cloud version of same book has stripped chapters: [] and a newer bookmark + newer updatedAt
-    const remoteBook: BookRecord = {
-      id: 'b_shared',
-      title: '三体（修订）',
-      format: 'epub',
-      cloudCoverDataUrl: VALID_COVER,
-      contentKey: 'sha256_abc',
-      chapters: [],
-      totalChars: 9,
-      lastChapterIndex: 0,
-      lastPageIndex: 1,
-      lastReadAt: 1500,
-      readChunkIds: ['ch_2'],
-      bookmarks: [{ id: 'bm_b', chapterIndex: 0, pageIndex: 1, excerpt: 'B 书签', createdAt: 200 }],
-      createdAt: 1000,
-      updatedAt: 2500,
-      deletedAt: null,
-    };
-
-    const localSnap: DailyThoughtSnapshot = {
-      id: 'snap_local_today',
-      tileId: 'tile_1',
-      dateKey: '2026-12-08',
-      bookIds: ['b_shared'],
-      readingWords: 1200,
-      readingSeconds: 600,
-      headline: '手机端思考',
-      highlights: [
-        {
-          id: 'hl_phone',
-          bookId: 'b_shared',
-          bookTitle: '三体',
-          text: '给岁月以文明',
-          prefix: '不是给文明以岁月，而是',
-          suffix: '。',
-          paragraphIndex: 4,
-          createdAt: 1000,
-        },
-      ],
-      aiSummary: '',
-      aiChatSnapshot: [
-        { role: 'user', content: '手机端提问', timestamp: 1000, bookId: 'b_shared' },
-      ],
-      userReflection: '',
-      createdAt: 1000,
-      updatedAt: 1500,
-    };
-
-    const remoteSnap: DailyThoughtSnapshot = {
-      id: 'snap_ipad_today',
-      tileId: 'tile_1',
-      dateKey: '2026-12-08',
-      bookIds: ['b_shared', 'b_ipad_only'],
-      readingWords: 900,
-      readingSeconds: 800,
-      headline: 'iPad 端思考',
-      highlights: [
-        {
-          id: 'hl_ipad',
-          bookId: 'b_shared',
-          bookTitle: '三体',
-          text: '弱小和无知不是生存的障碍',
-          createdAt: 1200,
-        },
-      ],
-      aiSummary: 'iPad 总结',
-      aiChatSnapshot: [
-        { role: 'user', content: 'iPad 提问', timestamp: 1200, bookId: 'b_shared' },
-      ],
-      userReflection: '很棒的一章',
-      sealed: true,
-      createdAt: 1000,
-      updatedAt: 1800,
-    };
-
-    const localTile: DominoTile = {
-      id: 'tile_local',
-      planId: 'plan_1',
-      tileIndex: 0,
-      dateKey: '2026-12-08',
-      status: 'sealed',
-      completedDimensions: ['阅读'],
-      puzzleIds: ['pz_1'],
-      readingWords: 1500,
-      readingSeconds: 700,
-      isFlipped: true,
-      createdAt: 1000,
-      updatedAt: 1500,
-    };
-
-    const remoteTile: DominoTile = {
-      id: 'tile_remote',
-      planId: 'plan_1',
-      tileIndex: 0,
-      dateKey: '2026-12-08',
-      status: 'lit',
-      completedDimensions: ['思考'],
-      puzzleIds: ['pz_2'],
-      readingWords: 900,
-      readingSeconds: 900,
-      isFlipped: false,
-      createdAt: 1000,
-      updatedAt: 2000,
-    };
-
-    const merged = mergeCloudAndLocalSnapshots(
-      {
-        books: [localBook],
-        dailyThoughtSnapshots: [localSnap],
-        dominoTiles: [localTile],
-        puzzles: [{ id: 'pz_1', bookId: 'b_shared', bookTitle: '三体', chapterIndex: 0, chapterTitle: '第一章', dateKey: '2026-12-08', topicTitle: 'A', userAnchorQuote: '', aiSummary: '', insights: [], citations: [], rawChatTurns: [], tags: [], tokens: [], createdAt: 1000, updatedAt: 1000 } as Puzzle],
-      },
-      {
-        books: [remoteBook],
-        dailyThoughtSnapshots: [remoteSnap],
-        dominoTiles: [remoteTile],
-        puzzles: [{ id: 'pz_2', bookId: 'b_shared', bookTitle: '三体', chapterIndex: 0, chapterTitle: '第一章', dateKey: '2026-12-08', topicTitle: 'B', userAnchorQuote: '', aiSummary: '', insights: [], citations: [], rawChatTurns: [], tags: [], tokens: [], createdAt: 1200, updatedAt: 1200 } as Puzzle],
-      },
+describe('Phase 3 & 4 (v2.0): Manual Two-Choice Conflict & 10-Table Backup Round-Trip', () => {
+  it('evaluateSyncResolution never auto-merges and forces manual choice whenever local is non-empty and rev diverges', () => {
+    assert.equal(
+      evaluateSyncResolution({
+        remoteRev: 5,
+        syncedRev: 2,
+        localEmpty: false,
+        cloudPending: true,
+      }),
+      'conflict',
+      'divergent revs with pending local changes must open manual two-choice conflict modal',
     );
-
-    // Book: local chapters preserved despite cloud having chapters: [], both bookmarks & readChunkIds unioned, cover intact
-    assert.equal(merged.books.length, 1);
-    assert.equal(merged.books[0].chapters.length, 1);
-    assert.equal(merged.books[0].coverDataUrl, VALID_COVER);
-    assert.equal(merged.books[0].lastPageIndex, 3, 'keeps reading position of more recent lastReadAt');
-    assert.deepEqual(new Set(merged.books[0].readChunkIds), new Set(['ch_1', 'ch_2']));
-    assert.equal(merged.books[0].bookmarks?.length, 2);
-
-    // DailyThoughtSnapshot: same dateKey merged without losing either device's highlights or chats!
-    assert.equal(merged.dailyThoughtSnapshots.length, 1);
-    assert.equal(merged.dailyThoughtSnapshots[0].highlights.length, 2);
-    assert.equal(merged.dailyThoughtSnapshots[0].aiChatSnapshot.length, 2);
-    assert.equal(merged.dailyThoughtSnapshots[0].readingWords, 1200);
-    assert.equal(merged.dailyThoughtSnapshots[0].readingSeconds, 800);
-    assert.equal(merged.dailyThoughtSnapshots[0].sealed, true);
-
-    // DominoTile: never downgrades sealed -> lit even if remote updatedAt is newer
-    assert.equal(merged.dominoTiles.length, 1);
-    assert.equal(merged.dominoTiles[0].status, 'sealed');
-    assert.deepEqual(new Set(merged.dominoTiles[0].completedDimensions), new Set(['阅读', '思考']));
-    assert.deepEqual(new Set(merged.dominoTiles[0].puzzleIds), new Set(['pz_1', 'pz_2']));
-
-    // Puzzles: unioned from both devices
-    assert.equal(merged.puzzles.length, 2);
+    assert.equal(
+      evaluateSyncResolution({
+        remoteRev: 5,
+        syncedRev: 0,
+        localEmpty: false,
+        cloudPending: false,
+      }),
+      'conflict',
+      'single-device local data logging into existing cloud account must trigger conflict, never silent pull',
+    );
+    assert.equal(
+      evaluateSyncResolution({
+        remoteRev: 5,
+        syncedRev: 0,
+        localEmpty: true,
+        cloudPending: false,
+      }),
+      'auto_pull',
+      'empty device logging into existing cloud account may auto-pull',
+    );
+    assert.equal(
+      evaluateSyncResolution({
+        remoteRev: 5,
+        syncedRev: 5,
+        localEmpty: false,
+        cloudPending: true,
+      }),
+      'upload_pending',
+    );
+    assert.equal(
+      evaluateSyncResolution({
+        remoteRev: 5,
+        syncedRev: 5,
+        localEmpty: true,
+        cloudPending: true,
+      }),
+      'conflict',
+      'empty local DB must not silently overwrite non-empty cloud snapshot',
+    );
   });
 
-  it('blocks SVG XSS in cloudCoverDataUrl & coverImageDataUrl during merge', () => {
-    const merged = mergeCloudAndLocalSnapshots(
-      {
-        books: [
-          {
-            id: 'b_xss',
-            title: 'XSS Test',
-            format: 'txt',
-            coverDataUrl: VALID_COVER,
-            chapters: [],
-            totalChars: 0,
-            lastChapterIndex: 0,
-            readChunkIds: [],
-            createdAt: 1,
-            updatedAt: 1,
-            deletedAt: null,
-          },
-        ],
-      },
-      {
-        books: [
-          {
-            id: 'b_xss',
-            title: 'XSS Test',
-            format: 'txt',
-            coverDataUrl: EVIL_SVG,
-            cloudCoverDataUrl: EVIL_SVG,
-            chapters: [],
-            totalChars: 0,
-            lastChapterIndex: 0,
-            readChunkIds: [],
-            createdAt: 1,
-            updatedAt: 999,
-            deletedAt: null,
-          },
-        ],
-      },
-    );
+  it('blocks SVG XSS in book covers and plan covers during backup restore', async () => {
+    assert.equal(sanitizeImageDataUrl(EVIL_SVG), undefined);
+    assert.equal(sanitizeImageDataUrl(VALID_COVER), VALID_COVER);
 
-    // Evil SVG from newer remote must be rejected and safe local cover preserved!
-    assert.equal(merged.books[0].coverDataUrl, VALID_COVER);
-    assert.equal(merged.books[0].cloudCoverDataUrl, undefined);
+    const backup = {
+      schemaVersion: BACKUP_SCHEMA_VERSION,
+      exportedAt: Date.now(),
+      booksMeta: [
+        {
+          id: 'b_xss_backup',
+          title: 'XSS Backup Test',
+          format: 'txt' as const,
+          coverDataUrl: EVIL_SVG,
+          cloudCoverDataUrl: EVIL_SVG,
+          chapters: [],
+          totalChars: 0,
+          lastChapterIndex: 0,
+          readChunkIds: [],
+          createdAt: 1,
+          updatedAt: 1,
+          deletedAt: null,
+        },
+      ],
+      readingPlans: [],
+      dominoTiles: [],
+      dailyThoughtSnapshots: [],
+      highlights: [],
+      puzzles: [],
+      userMemories: [],
+      canvasNodes: [],
+      canvasEdges: [],
+      canvasStrokes: [],
+    };
+
+    await importLocalBackup(backup, 'replace');
+    const restored = await db.books.get('b_xss_backup');
+    assert.ok(restored);
+    assert.equal(restored.coverDataUrl, undefined);
+    assert.equal(restored.cloudCoverDataUrl, undefined);
   });
 
-  it('full Dexie v5 export -> clear -> restore preserves all 9 tables losslessly', async () => {
-    const testDb = new Dexie(`domino_backup_roundtrip_${Date.now()}`);
-    testDb.version(5).stores({
-      books: 'id, format, category, ragStatus, lastReadAt, updatedAt, deletedAt',
-      readingPlans: 'id, status, archivedAt, updatedAt, deletedAt',
-      dominoTiles: 'id, &[planId+tileIndex], planId, dateKey, status',
-      dailyThoughtSnapshots: 'id, tileId, dateKey, createdAt',
-      puzzles: 'id, bookId, dateKey, chapterIndex, *tags, createdAt',
-      userMemories: 'id, category, updatedAt',
-      canvasNodes: 'id, type, puzzleId, bookId, tileId, updatedAt, deletedAt',
-      canvasEdges: 'id, fromNodeId, toNodeId, updatedAt, deletedAt',
-      canvasStrokes: 'id, tool, updatedAt, deletedAt',
-    });
+  it('full Dexie v6 export -> clear -> restore preserves all 10 tables plus highlights and dailyGoal losslessly', async () => {
+    await Promise.all([
+      db.books.clear(),
+      db.bookChunks.clear(),
+      db.readingPlans.clear(),
+      db.dominoTiles.clear(),
+      db.dailyThoughtSnapshots.clear(),
+      db.highlights.clear(),
+      db.puzzles.clear(),
+      db.userMemories.clear(),
+      db.canvasNodes.clear(),
+      db.canvasEdges.clear(),
+      db.canvasStrokes.clear(),
+    ]);
 
     const plan: ReadingPlan = {
       id: 'plan_r1',
       title: '21 天精读计划',
       gridRows: 3,
       gridCols: 7,
+      totalTiles: 21,
       coverImageDataUrl: VALID_COVER,
       dailyWordThreshold: 2000,
       makeupWordThreshold: 3000,
-      makeupWordPool: 0,
+      makeupWordPool: 120,
       dimensions: ['阅读', '思考'],
       status: 'active',
       createdAt: 100,
       updatedAt: 100,
+      deletedAt: null,
     };
 
-    await testDb.table('readingPlans').put(plan);
-    await testDb.table('books').put({
+    const book: BookRecord = {
       id: 'book_r1',
       title: '人类简史',
       format: 'epub',
       coverDataUrl: VALID_COVER,
       cloudCoverDataUrl: VALID_COVER,
-      cloudChapterManifest: [{ id: 'ch_1', title: '第一章', emittedParagraphCount: 2, prependedTitle: true }],
+      cloudChapterManifest: [
+        { id: 'ch_1', title: '第一章', emittedParagraphCount: 2, prependedTitle: true },
+      ],
       chapters: [{ id: 'ch_1', title: '第一章', paragraphs: ['正文'], charCount: 2 }],
       totalChars: 2,
       lastChapterIndex: 0,
       readChunkIds: ['ch_1'],
+      awardedPageKeys: ['ch_1_0'],
       createdAt: 100,
       updatedAt: 100,
       deletedAt: null,
-    });
-    await testDb.table('canvasNodes').put({
-      id: 'cn_1',
-      type: 'note',
-      x: 100,
-      y: 200,
-      width: 240,
-      height: 160,
-      title: '灵感节点',
-      content: '测试导出恢复',
-      createdAt: 100,
-      updatedAt: 100,
-      deletedAt: null,
-    });
-
-    // Export all tables
-    const exported = {
-      books: await testDb.table('books').toArray(),
-      readingPlans: await testDb.table('readingPlans').toArray(),
-      canvasNodes: await testDb.table('canvasNodes').toArray(),
     };
-    const serialized = JSON.stringify(exported);
 
-    // Wipe IndexedDB completely
+    const tile: DominoTile = {
+      id: 'tile_r1',
+      planId: 'plan_r1',
+      tileIndex: 0,
+      dateKey: '2026-12-28',
+      status: 'lit',
+      completedDimensions: ['阅读'],
+      puzzleIds: ['pz_r1'],
+      readingWords: 2100,
+      readingSeconds: 900,
+      isFlipped: true,
+      createdAt: 100,
+      updatedAt: 100,
+    };
+
+    const snap: DailyThoughtSnapshot = {
+      id: 'snap_r1',
+      tileId: 'tile_r1',
+      dateKey: '2026-12-28',
+      bookIds: ['book_r1'],
+      readingWords: 2100,
+      readingSeconds: 900,
+      headline: '今日收获',
+      highlights: [],
+      aiSummary: '简明摘要',
+      aiChatSnapshot: [],
+      userReflection: '很有启发',
+      sealed: true,
+      createdAt: 100,
+      updatedAt: 100,
+      deletedAt: null,
+    };
+
+    const hl: HighlightRecord = {
+      id: 'hl_r1',
+      bookId: 'book_r1',
+      bookTitle: '人类简史',
+      text: '想象的共同体',
+      dateKey: '2026-12-28',
+      snapshotId: 'snap_r1',
+      createdAt: 110,
+      deletedAt: null,
+    };
+
+    const puzzle: Puzzle = {
+      id: 'pz_r1',
+      bookId: 'book_r1',
+      bookTitle: '人类简史',
+      chapterIndex: 0,
+      chapterTitle: '第一章',
+      dateKey: '2026-12-28',
+      topicTitle: '认知革命',
+      userAnchorQuote: '想象的共同体',
+      aiSummary: '虚构故事促成大规模协作',
+      insights: ['共识是协作底座'],
+      citations: [],
+      rawChatTurns: [],
+      tags: ['历史'],
+      tokens: ['认知', '革命'],
+      createdAt: 120,
+      updatedAt: 120,
+      deletedAt: null,
+    };
+
     await Promise.all([
-      testDb.table('books').clear(),
-      testDb.table('readingPlans').clear(),
-      testDb.table('canvasNodes').clear(),
+      db.readingPlans.put(plan),
+      db.books.put(book),
+      db.dominoTiles.put(tile),
+      db.dailyThoughtSnapshots.put(snap),
+      db.highlights.put(hl),
+      db.puzzles.put(puzzle),
+      db.userMemories.put({
+        id: 'mem_r1',
+        category: 'insight',
+        content: '偏好历史与社会学类比',
+        sourcePuzzleIds: ['pz_r1'],
+        createdAt: 120,
+        updatedAt: 120,
+      }),
+      db.canvasNodes.put({
+        id: 'cn_1',
+        type: 'note',
+        x: 100,
+        y: 200,
+        width: 240,
+        height: 160,
+        title: '灵感节点',
+        content: '测试导出恢复',
+        rotation: 0,
+        zIndex: 1,
+        createdAt: 100,
+        updatedAt: 100,
+        deletedAt: null,
+      }),
+      db.canvasEdges.put({
+        id: 'ce_1',
+        fromNodeId: 'cn_1',
+        toNodeId: 'cn_1',
+        createdAt: 100,
+        updatedAt: 100,
+        deletedAt: null,
+      }),
+      db.canvasStrokes.put({
+        id: 'cs_1',
+        tool: 'pen',
+        color: '#222',
+        width: 2,
+        points: [{ x: 0, y: 0 }, { x: 10, y: 10 }],
+        createdAt: 100,
+        updatedAt: 100,
+        deletedAt: null,
+      }),
     ]);
-    assert.equal(await testDb.table('books').count(), 0);
-    assert.equal(await testDb.table('readingPlans').count(), 0);
-    assert.equal(await testDb.table('canvasNodes').count(), 0);
 
-    // Restore from JSON
-    const parsed = JSON.parse(serialized);
-    await testDb.table('books').bulkPut(parsed.books);
-    await testDb.table('readingPlans').bulkPut(parsed.readingPlans);
-    await testDb.table('canvasNodes').bulkPut(parsed.canvasNodes);
+    const exported = await exportLocalBackup(
+      [{ id: 'sk_1', name: '提炼金句', prompt: '找出最有启发的一句话' }],
+      2500,
+    );
+    assert.equal(exported.schemaVersion, BACKUP_SCHEMA_VERSION);
+    assert.equal(exported.highlights?.length, 1);
+    assert.equal(exported.dailyGoal, 2500);
 
-    const restoredBook = await testDb.table('books').get('book_r1');
-    const restoredPlan = await testDb.table('readingPlans').get('plan_r1');
-    const restoredNode = await testDb.table('canvasNodes').get('cn_1');
+    const roundTripped = JSON.parse(JSON.stringify(exported));
 
-    assert.equal(restoredBook.cloudCoverDataUrl, VALID_COVER);
-    assert.equal(restoredBook.cloudChapterManifest.length, 1);
-    assert.equal(restoredPlan.coverImageDataUrl, VALID_COVER);
-    assert.equal(restoredNode.title, '灵感节点');
+    // Wipe all 10 tables completely
+    await Promise.all([
+      db.books.clear(),
+      db.readingPlans.clear(),
+      db.dominoTiles.clear(),
+      db.dailyThoughtSnapshots.clear(),
+      db.highlights.clear(),
+      db.puzzles.clear(),
+      db.userMemories.clear(),
+      db.canvasNodes.clear(),
+      db.canvasEdges.clear(),
+      db.canvasStrokes.clear(),
+    ]);
 
-    testDb.close();
+    const restoreMeta = await importLocalBackup(roundTripped, 'replace');
+    assert.equal(restoreMeta.dailyGoal, 2500);
+    assert.equal(restoreMeta.readingSkills?.[0]?.name, '提炼金句');
+
+    const [
+      restoredBook,
+      restoredPlan,
+      restoredTile,
+      restoredSnap,
+      restoredHl,
+      restoredPuzzle,
+      restoredMem,
+      restoredNode,
+      restoredEdge,
+      restoredStroke,
+    ] = await Promise.all([
+      db.books.get('book_r1'),
+      db.readingPlans.get('plan_r1'),
+      db.dominoTiles.get('tile_r1'),
+      db.dailyThoughtSnapshots.get('snap_r1'),
+      db.highlights.get('hl_r1'),
+      db.puzzles.get('pz_r1'),
+      db.userMemories.get('mem_r1'),
+      db.canvasNodes.get('cn_1'),
+      db.canvasEdges.get('ce_1'),
+      db.canvasStrokes.get('cs_1'),
+    ]);
+
+    assert.equal(restoredBook?.cloudCoverDataUrl, VALID_COVER);
+    assert.equal(restoredBook?.cloudChapterManifest?.length, 1);
+    assert.deepEqual(restoredBook?.awardedPageKeys, ['ch_1_0']);
+    assert.equal(restoredPlan?.coverImageDataUrl, VALID_COVER);
+    assert.equal(restoredTile?.status, 'lit');
+    assert.equal(restoredSnap?.sealed, true);
+    assert.equal(restoredHl?.text, '想象的共同体');
+    assert.equal(restoredPuzzle?.topicTitle, '认知革命');
+    assert.equal(restoredMem?.category, 'insight');
+    assert.equal(restoredNode?.title, '灵感节点');
+    assert.equal(restoredEdge?.fromNodeId, 'cn_1');
+    assert.equal(restoredStroke?.points.length, 2);
   });
 
   it('tryGzipCompress compresses snapshot JSON by > 70% and round-trips losslessly with gunzipSync', async () => {
@@ -339,7 +363,10 @@ describe('Phase 3 & 4: Dual-Device Smart Merge & Full Backup Round-Trip', () => 
     assert.ok(gz !== null, 'CompressionStream gzip should be available');
     assert.equal(gz![0], 0x1f);
     assert.equal(gz![1], 0x8b);
-    assert.ok(gz!.byteLength < sample.length * 0.35, `expected > 65% compression, got ${gz!.byteLength}/${sample.length}`);
+    assert.ok(
+      gz!.byteLength < sample.length * 0.35,
+      `expected > 65% compression, got ${gz!.byteLength}/${sample.length}`,
+    );
 
     const decoded = gunzipSync(Buffer.from(gz!)).toString('utf-8');
     assert.equal(decoded, sample);

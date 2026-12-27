@@ -1,14 +1,74 @@
 /**
  * DominoRead 云存档 / 云端内置 AI 客户端
- * 依赖：无（原生 fetch / crypto.subtle）。TS 直接拷进 src/lib/ 即可。
- *
- * 服务端契约见 https://read.hapc.store/api/v1（本地副本 /opt/domino/README.md）
+ * 依赖：无（原生 fetch / crypto.subtle）。
  */
 
 const DEFAULT_BASE = "/api/v1"; // 同源，不需要域名，service worker 必须放行 /api/
 const TOKEN_KEY = "domino.cloud.token";
 const DEVICE_KEY = "domino.cloud.device";
 const REV_KEY = "domino.cloud.syncedRev";
+const LIMITS_KEY = "domino.cloud.limits";
+
+export type CloudLimits = {
+  max_book_bytes: number;
+  max_snapshot_bytes: number;
+  max_user_content_bytes: number;
+  ai_max_tokens_cap: number;
+};
+
+export const DEFAULT_CLOUD_LIMITS: CloudLimits = {
+  max_book_bytes: 50 * 1024 * 1024,
+  max_snapshot_bytes: 16 * 1024 * 1024,
+  max_user_content_bytes: 5 * 1024 * 1024 * 1024,
+  ai_max_tokens_cap: 8192,
+};
+
+let cachedLimits: CloudLimits | null = null;
+
+export function getCachedCloudLimits(): CloudLimits {
+  if (cachedLimits) return { ...cachedLimits };
+  const raw = safeStorageGet(LIMITS_KEY);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as Partial<CloudLimits>;
+      cachedLimits = normalizeCloudLimits(parsed);
+      return { ...cachedLimits };
+    } catch {
+      // fall back to defaults
+    }
+  }
+  return { ...DEFAULT_CLOUD_LIMITS };
+}
+
+export function normalizeCloudLimits(raw?: Partial<CloudLimits> | null): CloudLimits {
+  const positive = (v: unknown, fallback: number): number =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : fallback;
+  return {
+    max_book_bytes: positive(raw?.max_book_bytes, DEFAULT_CLOUD_LIMITS.max_book_bytes),
+    max_snapshot_bytes: positive(raw?.max_snapshot_bytes, DEFAULT_CLOUD_LIMITS.max_snapshot_bytes),
+    max_user_content_bytes: positive(raw?.max_user_content_bytes, DEFAULT_CLOUD_LIMITS.max_user_content_bytes),
+    ai_max_tokens_cap: positive(raw?.ai_max_tokens_cap, DEFAULT_CLOUD_LIMITS.ai_max_tokens_cap),
+  };
+}
+
+export function setCachedCloudLimits(raw?: Partial<CloudLimits> | null): CloudLimits {
+  const normalized = normalizeCloudLimits(raw);
+  cachedLimits = normalized;
+  safeStorageSet(LIMITS_KEY, JSON.stringify(normalized));
+  return { ...normalized };
+}
+
+const TURN_ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
+
+export function isValidAITurnId(turnId: unknown): turnId is string {
+  return typeof turnId === "string" && TURN_ID_RE.test(turnId);
+}
+
+export function createAITurnId(prefix = "chat"): string {
+  const safePrefix = prefix.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 12) || "chat";
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${safePrefix}-${Date.now()}-${rand}`.slice(0, 64);
+}
 
 const memoryStorage = new Map<string, string>();
 
@@ -134,6 +194,13 @@ export type AuthConfig = {
   username_max: number;
   password_min: number;
   password_max: number;
+  limits?: Partial<CloudLimits>;
+};
+
+export type HealthResponse = {
+  status: string;
+  db?: string;
+  version?: string;
 };
 
 export type UserCapabilities = {
@@ -357,8 +424,16 @@ export class DominoCloud {
     return { username: j.username, user_id: j.user_id };
   }
 
-  authConfig(): Promise<AuthConfig> {
-    return this.call("/auth/config");
+  async authConfig(): Promise<AuthConfig> {
+    const cfg = (await this.call("/auth/config")) as AuthConfig;
+    if (cfg && typeof cfg === "object" && cfg.limits) {
+      setCachedCloudLimits(cfg.limits);
+    }
+    return cfg;
+  }
+
+  health(): Promise<HealthResponse> {
+    return this.call("/health");
   }
 
   async register(username: string, password: string): Promise<{ username: string; user_id: string; role?: 'admin' | 'user' }> {
@@ -547,6 +622,12 @@ export class DominoCloud {
     return { text: await res.text(), sha256: res.headers.get("X-Sha256") };
   }
 
+  async deleteContent(bookId: string): Promise<{ ok: boolean; deleted: number }> {
+    return this.call(`/books/${encodeURIComponent(bookId)}/content`, {
+      method: "DELETE",
+    });
+  }
+
   /**
    * 上传正文并把 contentKey 写回书籍记录（随快照同步）。
    * 新设备不再需要"先读全文算 sha"，直接读 book.contentKey 就能拉正文。
@@ -701,15 +782,20 @@ export class DominoCloud {
    */
   async chat(
     messages: Array<{ role: "system" | "user" | "assistant"; content: string }>,
-    opts: { maxTokens?: number; model?: string; onDelta?: (chunk: string) => void; signal?: AbortSignal } = {},
+    opts: { maxTokens?: number; model?: string; turnId?: string; onDelta?: (chunk: string) => void; signal?: AbortSignal } = {},
   ): Promise<string> {
+    const limits = getCachedCloudLimits();
+    const requestedMax = opts.maxTokens ?? 2048;
     const reqBody: Record<string, unknown> = {
       messages,
       stream: true,
-      max_tokens: opts.maxTokens ?? 2048,
+      max_tokens: Math.min(requestedMax, limits.ai_max_tokens_cap),
     };
     if (opts.model?.trim()) {
       reqBody.model = opts.model.trim();
+    }
+    if (isValidAITurnId(opts.turnId)) {
+      reqBody.turn_id = opts.turnId;
     }
     const res = await fetch(this.base + "/ai/chat", {
       method: "POST",
@@ -785,23 +871,23 @@ export class DominoCloud {
 
 // ---------------- 快照构建（与 Dexie 表对应） ----------------
 
-/** 不放进 payload 的表：bookChunks 是正文分块，走 content 接口单独传 */
+export const SNAPSHOT_SCHEMA_VERSION = 2;
+
+/** 唯一权威快照表清单（含画布三表 + 独立划线表；bookChunks 为本地检索索引，不同步） */
 export const SNAPSHOT_TABLES = [
   "books",
   "readingPlans",
   "dominoTiles",
   "dailyThoughtSnapshots",
+  "highlights",
   "puzzles",
   "userMemories",
+  "canvasNodes",
+  "canvasEdges",
+  "canvasStrokes",
 ] as const;
 
-export type DexieTable = {
-  toArray(): Promise<any[]>;
-  bulkPut?(rows: any[]): Promise<any>;
-  bulkDelete?(keys: any[]): Promise<any>;
-  clear?(): Promise<any>;
-  filter?(fn: (row: any) => boolean): { delete(): Promise<number> };
-};
+export type SnapshotTableName = (typeof SNAPSHOT_TABLES)[number];
 
 export type DexieLike = {
   [table: string]: any;
@@ -809,42 +895,92 @@ export type DexieLike = {
   transaction?(mode: "r" | "rw", ...args: any[]): Promise<any>;
 };
 
+export type SnapshotPayload = Record<string, unknown> & {
+  schemaVersion?: number;
+  settings?: {
+    readingSkills?: unknown[];
+    dailyGoal?: number;
+  };
+};
+
+/** 唯一权威摘要计算口径（供本地快照、上传、冲突弹窗共同复用） */
+export function summarizeSnapshot(tables: {
+  books?: any[];
+  readingPlans?: any[];
+  dominoTiles?: any[];
+  puzzles?: any[];
+}): CloudSummary {
+  const allBooks = Array.isArray(tables.books) ? tables.books : [];
+  const allPlans = Array.isArray(tables.readingPlans) ? tables.readingPlans : [];
+  const allTiles = Array.isArray(tables.dominoTiles) ? tables.dominoTiles : [];
+  const allPuzzles = Array.isArray(tables.puzzles) ? tables.puzzles : [];
+
+  const activeBooks = allBooks.filter((b) => b && !b.deletedAt);
+  const activePuzzles = allPuzzles.filter((p) => p && !p.deletedAt);
+  const validPlanIds = new Set(allPlans.filter((p) => p && !p.deletedAt).map((p) => p.id));
+  const completedStatuses = new Set(["lit", "sealed", "rest"]);
+  const hasPlans = allPlans.length > 0;
+  const days = new Set(
+    allTiles
+      .filter(
+        (t) =>
+          t &&
+          (!hasPlans || validPlanIds.has(t.planId)) &&
+          (!t.status || completedStatuses.has(t.status)) &&
+          typeof t.dateKey === "string" &&
+          t.dateKey.length > 0,
+      )
+      .map((t) => t.dateKey),
+  );
+  const chars = activeBooks.reduce(
+    (sum, b) => sum + (typeof b.totalChars === "number" ? b.totalChars : 0),
+    0,
+  );
+  const notes = activePuzzles.filter((p) =>
+    Boolean(
+      (typeof p.aiSummary === "string" && p.aiSummary.trim()) ||
+        (typeof p.userAnchorQuote === "string" && p.userAnchorQuote.trim()) ||
+        (Array.isArray(p.insights) && p.insights.length > 0),
+    ),
+  ).length;
+
+  return {
+    books: activeBooks.length,
+    puzzles: activePuzzles.length,
+    dominoDays: days.size,
+    notes,
+    chars,
+  };
+}
+
 /** 从本地库拼出 payload + 摘要（摘要给对比弹窗秒开用） */
-export async function buildSnapshot(db: DexieLike): Promise<{ payload: Record<string, unknown[]>; summary: CloudSummary }> {
-  const payload: Record<string, unknown[]> = {};
+export async function buildSnapshot(db: DexieLike): Promise<{ payload: SnapshotPayload; summary: CloudSummary }> {
+  const payload: SnapshotPayload = {
+    schemaVersion: SNAPSHOT_SCHEMA_VERSION,
+  };
   for (const t of SNAPSHOT_TABLES) {
     if (db[t]) payload[t] = await db[t].toArray();
   }
-  const books = (payload.books as any[]) ?? [];
-  const puzzles = (payload.puzzles as any[]) ?? [];
-  const tiles = (payload.dominoTiles as any[]) ?? [];
-  const days = new Set(tiles.map((t) => t.dateKey).filter(Boolean));
-  const chars = books.reduce((n, b) => n + (typeof b.charCount === "number" ? b.charCount : 0), 0);
+  const summary = summarizeSnapshot({
+    books: payload.books as any[],
+    readingPlans: payload.readingPlans as any[],
+    dominoTiles: payload.dominoTiles as any[],
+    puzzles: payload.puzzles as any[],
+  });
 
-  return {
-    payload,
-    summary: {
-      books: books.length,
-      puzzles: puzzles.length,
-      dominoDays: days.size,
-      notes: puzzles.filter((p) => p?.note || p?.content).length,
-      chars,
-    },
-  };
+  return { payload, summary };
 }
 
 const HEAVY_FIELDS = ["cover", "coverUrl", "coverDataUrl", "thumbnail", "thumbnailUrl", "image"];
 
 /**
- * 大字段瘦身：books 里的 Base64 封面**默认无条件剔除**（不等到逼近 16MB 才删）。
- *
- * 理由：服务端快照上限 16MB，封面体积不可控且紧凑缩略图已通过 cloudCoverDataUrl 同步；
- * 先删再算体积，免得"这次刚好没超"就传上去，下次多两本书就 413。
+ * 大字段瘦身：books 里的原始 Base64 封面**默认无条件剔除**，
+ * 上限从服务端 `/auth/config.limits.max_snapshot_bytes` 统一读取。
  */
 export function slimPayload(
-  payload: Record<string, any[]>,
-  maxBytes = 6 * 1024 * 1024,
-): { payload: Record<string, any[]>; stripped: string[]; bytes: number; overBudget: boolean } {
+  payload: Record<string, any>,
+  maxBytes = getCachedCloudLimits().max_snapshot_bytes,
+): { payload: Record<string, any>; stripped: string[]; bytes: number; overBudget: boolean } {
   const size = () => new TextEncoder().encode(JSON.stringify(payload)).length;
   const stripped: string[] = [];
 

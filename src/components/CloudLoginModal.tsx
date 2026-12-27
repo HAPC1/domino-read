@@ -4,20 +4,21 @@ import {
   Cloud,
   Eye,
   EyeOff,
+  Lock,
   LogIn,
   LogOut,
   Settings,
   X,
 } from 'lucide-react';
 import {
+  autoFirstUploadIfCloudEmpty,
   cloud,
   CloudError,
   formatCloudErrorMessage,
   formatCloudTimestamp,
+  isLocalDatabaseEmpty,
 } from '../services/cloudSync';
-import { autoFirstUploadIfCloudEmpty } from '../services/cloudSync';
-import { withCloudSyncLock, broadcastTabEvent } from '../services/storageGuard';
-import { db } from '../db/schema';
+import { broadcastTabEvent, withCloudSyncLock } from '../services/storageGuard';
 import { useAppStore } from '../store/useAppStore';
 import { useModalA11y } from '../hooks/useModalA11y';
 import {
@@ -42,9 +43,12 @@ export function CloudLoginModal({
     cloudMeta,
     cloudHasConflict,
     capabilities,
+    readingSkills,
+    aiConfig,
     setCloudLoggedIn,
     setCloudMeta,
     setCloudHasConflict,
+    setCloudOverBudget,
     setCapabilities,
     setUsageMode,
     resetCloudState,
@@ -100,78 +104,92 @@ export function CloudLoginModal({
       setUsageMode('cloud');
       setPassword('');
       try {
-        const [meta, caps] = await Promise.all([
+        const [meta, caps, localEmpty] = await Promise.all([
           cloud.status(),
           cloud.capabilities().catch(() => null),
+          isLocalDatabaseEmpty(),
         ]);
         setCloudMeta(meta);
         if (caps) setCapabilities(caps);
-        setCloudHasConflict(meta.cloud_rev !== cloud.syncedRev);
+
+        // T2: If local device already has data AND cloud account already has saved content,
+        // NEVER silently pull/overwrite — flag conflict so the two-choice modal pops up immediately!
+        if (meta.cloud_rev > cloud.syncedRev && !localEmpty) {
+          setCloudHasConflict(true);
+          showToast('这台设备和云端都有内容，请选保留哪一份');
+          onClose();
+          return;
+        }
 
         let firstUploadDone = false;
-        // v1.8 P0：云端为空（cloud_rev === 0）且本地有书/笔记 → 立即静默首传，无需手动点「立即同步」
-        if (meta.cloud_rev === 0) {
-          const [allBooks, puzzleCount] = await Promise.all([
-            db.books.toArray(),
-            db.puzzles.count(),
-          ]);
-          const localBooks = allBooks.filter((b) => !b.deletedAt).length;
-          if (localBooks > 0 || puzzleCount > 0) {
-            showToast(`正在将本机 ${localBooks} 本书与 ${puzzleCount} 块拼图上云…`);
-            try {
-              // 前台自动同步可能同时持有同步锁：短暂重试，避免首次登录被「跳过」吞掉
-              let uploadResult: Awaited<ReturnType<typeof autoFirstUploadIfCloudEmpty>> | null = null;
-              let acquired = false;
-              for (let attempt = 0; attempt < 6; attempt++) {
-                const run = await withCloudSyncLock(async () => autoFirstUploadIfCloudEmpty(meta));
-                if (!run.skipped) {
-                  uploadResult = run.result ?? null;
-                  acquired = true;
-                  break;
-                }
-                await new Promise((r) => setTimeout(r, 250));
-              }
-              if (!acquired) {
-                // 锁被其他页面长期占用时，仍执行首传：expectedRev=0 受乐观锁保护，不会盲覆盖
-                uploadResult = await autoFirstUploadIfCloudEmpty(meta);
-              }
-              if (uploadResult?.uploaded) {
-                const latest = await cloud.status().catch(() => ({
-                  cloud_rev: uploadResult?.cloudRev ?? meta.cloud_rev,
-                  device_name: null,
-                  updated_at: null,
-                  summary: null,
-                }));
-                setCloudMeta(latest);
-                markCloudSynced(latest);
-                broadcastTabEvent('cloud_synced', { cloudRev: latest.cloud_rev });
-                firstUploadDone = true;
-                const skipped = uploadResult.skippedTooLarge ?? 0;
-                showToast(
-                  `已自动将本机书架上云${skipped > 0 ? `（${skipped} 本超 50MB 仅同步元数据）` : ''}`,
-                );
-              } else if (uploadResult?.skippedTooLarge) {
-                showToast(`有 ${uploadResult.skippedTooLarge} 本书超过 50MB，将仅同步元数据`);
-              }
-            } catch (uploadErr) {
-              showToast(
-                uploadErr instanceof CloudError
-                  ? formatCloudErrorMessage(uploadErr)
-                  : '已登录，首传将在恢复网络后自动进行',
+        // First-time upload ONLY when cloud account is empty (cloud_rev === 0) and local has data
+        if (meta.cloud_rev === 0 && !localEmpty) {
+          showToast('正在把这台设备的书和笔记存到云端…');
+          try {
+            let uploadResult: Awaited<ReturnType<typeof autoFirstUploadIfCloudEmpty>> | null = null;
+            let acquired = false;
+            for (let attempt = 0; attempt < 6; attempt++) {
+              const run = await withCloudSyncLock(async () =>
+                autoFirstUploadIfCloudEmpty(meta, {
+                  readingSkills,
+                  dailyGoal: aiConfig.dailyGoal,
+                }),
               );
+              if (!run.skipped) {
+                uploadResult = run.result ?? null;
+                acquired = true;
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 250));
             }
+            if (!acquired) {
+              uploadResult = await autoFirstUploadIfCloudEmpty(meta, {
+                readingSkills,
+                dailyGoal: aiConfig.dailyGoal,
+              });
+            }
+            if (uploadResult?.overBudget) {
+              setCloudOverBudget(true);
+              showToast('这次内容太多，没能上传。可以去设置里点「清理大图片」');
+              firstUploadDone = true;
+            } else if (uploadResult?.uploaded) {
+              const latest = await cloud.status().catch(() => ({
+                cloud_rev: uploadResult?.cloudRev ?? meta.cloud_rev,
+                device_name: null,
+                updated_at: null,
+                summary: null,
+              }));
+              setCloudMeta(latest);
+              markCloudSynced(latest);
+              broadcastTabEvent('cloud_synced', { cloudRev: latest.cloud_rev });
+              firstUploadDone = true;
+              const skipped = uploadResult.skippedTooLarge ?? 0;
+              showToast(
+                skipped > 0
+                  ? `书架已同步到云端（有 ${skipped} 本大文件书仅同步目录信息）`
+                  : '书架和笔记已同步到云端',
+              );
+            } else if (uploadResult?.skippedTooLarge) {
+              showToast(`有 ${uploadResult.skippedTooLarge} 本书太大，仅同步书名和进度`);
+            }
+          } catch (uploadErr) {
+            showToast(
+              uploadErr instanceof CloudError
+                ? formatCloudErrorMessage(uploadErr)
+                : '已登录，连上网后会自动同步',
+            );
           }
         }
 
         if (!firstUploadDone) {
           showToast(
             authMode === 'register'
-              ? `注册成功并已开启同步 · ${cleanUsername}`
-              : '已连接云端同步',
+              ? `欢迎加入，${cleanUsername}`
+              : '已连上云端账号',
           );
         }
       } catch {
-        showToast('已登录，恢复网络后将自动同步');
+        showToast('已登录，连上网后会自动同步');
       }
       onClose();
     } catch (err) {
@@ -191,7 +209,7 @@ export function CloudLoginModal({
   function handleLogout() {
     cloud.logout();
     resetCloudState();
-    showToast('已锁定本机云同步（本地数据保留）');
+    showToast('已退出云端账号（本机里的书和笔记都还在）');
   }
 
   return (
@@ -202,47 +220,43 @@ export function CloudLoginModal({
       aria-labelledby="cloud-login-title"
       className="fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-md"
       style={{
-        backgroundColor: 'rgba(15, 23, 42, 0.36)',
+        backgroundColor: 'rgba(20, 18, 16, 0.42)',
         paddingTop: 'max(var(--safe-top), 16px)',
         paddingBottom: 'max(var(--safe-bottom), 16px)',
       }}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md rounded-3xl p-5 sm:p-6 space-y-5 shadow-2xl max-h-[92dvh] overflow-y-auto"
+        className="w-full max-w-md rounded-[28px] p-5 sm:p-6 space-y-5 shadow-2xl max-h-[92dvh] overflow-y-auto modal-sheet-in"
         style={{
           backgroundColor: 'var(--surface)',
-          border: '1px solid var(--line-subtle)',
+          border: '1px solid var(--border-strong)',
         }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-3">
             <div
-              className="w-9 h-9 rounded-2xl flex items-center justify-center shrink-0"
+              className="w-10 h-10 rounded-2xl flex items-center justify-center shrink-0"
               style={{
-                backgroundColor: cloudLoggedIn
-                  ? 'var(--tint-matcha-soft)'
-                  : 'var(--tint-sky-soft)',
-                color: cloudLoggedIn
-                  ? 'var(--tint-matcha-ink)'
-                  : 'var(--tint-sky-ink)',
+                backgroundColor: cloudLoggedIn ? 'var(--tint-matcha-soft)' : 'var(--brand-soft)',
+                color: cloudLoggedIn ? 'var(--tint-matcha-ink)' : 'var(--brand)',
               }}
             >
-              {cloudLoggedIn ? (
-                <CheckCircle2 className="w-4 h-4" />
-              ) : (
-                <Cloud className="w-4 h-4" />
-              )}
+              {cloudLoggedIn ? <CheckCircle2 className="w-5 h-5" /> : <Cloud className="w-5 h-5" />}
             </div>
             <div>
-              <h2 className="text-base font-semibold tracking-tight">
-                {cloudLoggedIn ? '云端自动同步已开启' : authMode === 'register' ? '注册云端阅读账号' : '登录云端阅读账号'}
-              </h2>
-              <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              <h2 id="cloud-login-title" className="font-editorial text-lg font-semibold tracking-tight">
                 {cloudLoggedIn
-                  ? '跨设备自动同步已生效，可前往「设置」导出本地 JSON 备份'
-                  : '登录后可多端同步进度与笔记，并使用内置云端 AI 伴读'}
+                  ? '云端同步已开启'
+                  : authMode === 'register'
+                    ? '注册一个新账号'
+                    : '登录云端账号'}
+              </h2>
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                {cloudLoggedIn
+                  ? '换设备也能接着读，本机随时可以导出备份'
+                  : '登录后自动同步书架、笔记，并开启云端 AI 伴读'}
               </p>
             </div>
           </div>
@@ -263,42 +277,31 @@ export function CloudLoginModal({
         {cloudLoggedIn ? (
           <div className="space-y-4">
             <div
-              className="rounded-2xl p-4 space-y-2 text-xs"
+              className="rounded-2xl p-4 space-y-2.5 text-xs"
               style={{
                 backgroundColor: 'var(--surface-2)',
-                border: '1px solid var(--line-subtle)',
+                border: '1px solid var(--border)',
               }}
             >
               <div className="flex items-center justify-between gap-2">
-                <span style={{ color: 'var(--text-muted)' }}>当前状态</span>
-                <span className="font-mono font-semibold">
-                  {capabilities?.username ?? '已登录'} · {capabilities?.role === 'admin' ? '管理员' : '自动同步中'}
+                <span style={{ color: 'var(--text-muted)' }}>当前账号</span>
+                <span className="font-semibold">
+                  {capabilities?.username ?? '已登录'}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <span style={{ color: 'var(--text-muted)' }}>版本状态</span>
-                <span className="font-mono">
-                  已同步到第 {cloud.syncedRev} 版 · 云端最新第 {cloudMeta?.cloud_rev ?? '—'} 版
+                <span style={{ color: 'var(--text-muted)' }}>同步状态</span>
+                <span style={{ color: cloudHasConflict ? 'var(--semantic-danger)' : 'var(--tint-matcha-ink)' }}>
+                  {cloudHasConflict ? '发现两边内容不同，待你二选一' : '已连接 · 自动同步中'}
                 </span>
               </div>
               {cloudMeta?.updated_at && (
                 <div className="flex items-center justify-between gap-2">
-                  <span style={{ color: 'var(--text-muted)' }}>云端最近保存</span>
+                  <span style={{ color: 'var(--text-muted)' }}>最近同步</span>
                   <span>
                     {cloudMeta.device_name ? `${cloudMeta.device_name} · ` : ''}
                     {formatCloudTimestamp(cloudMeta.updated_at)}
                   </span>
-                </div>
-              )}
-              {cloudHasConflict && (
-                <div
-                  className="mt-2 rounded-xl px-3 py-2 text-[11px] font-medium"
-                  style={{
-                    backgroundColor: 'var(--tint-coral-soft)',
-                    color: 'var(--tint-coral-ink)',
-                  }}
-                >
-                  检测到云端与本机内容不一致，请前往设置选择「云端覆盖本地」或「上传同步」。
                 </div>
               )}
             </div>
@@ -310,10 +313,10 @@ export function CloudLoginModal({
                   onClose();
                   onGoToSettings();
                 }}
-                className="btn-primary flex-1 py-2.5 px-4 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5"
+                className="btn-brand flex-1 py-2.5 px-4 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5"
               >
                 <Settings className="w-3.5 h-3.5" />
-                前往设置同步 / 恢复
+                去设置管理同步
               </button>
               <button
                 type="button"
@@ -342,10 +345,10 @@ export function CloudLoginModal({
                     setAuthMode('login');
                     setError(null);
                   }}
-                  className="py-1.5 rounded-lg text-xs font-medium transition-colors"
+                  className="py-2 rounded-lg text-xs font-semibold transition-colors"
                   style={{
                     backgroundColor: authMode === 'login' ? 'var(--surface)' : 'transparent',
-                    color: authMode === 'login' ? 'var(--text-primary)' : 'var(--text-muted)',
+                    color: authMode === 'login' ? 'var(--text)' : 'var(--text-muted)',
                   }}
                 >
                   登录已有账号
@@ -356,10 +359,10 @@ export function CloudLoginModal({
                     setAuthMode('register');
                     setError(null);
                   }}
-                  className="py-1.5 rounded-lg text-xs font-medium transition-colors"
+                  className="py-2 rounded-lg text-xs font-semibold transition-colors"
                   style={{
                     backgroundColor: authMode === 'register' ? 'var(--surface)' : 'transparent',
-                    color: authMode === 'register' ? 'var(--text-primary)' : 'var(--text-muted)',
+                    color: authMode === 'register' ? 'var(--text)' : 'var(--text-muted)',
                   }}
                 >
                   注册新账号
@@ -368,7 +371,7 @@ export function CloudLoginModal({
             )}
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium block" htmlFor="cloud-username">
+              <label className="text-xs font-semibold block" htmlFor="cloud-username">
                 用户名
               </label>
               <input
@@ -376,20 +379,16 @@ export function CloudLoginModal({
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="3-24 位小写字母、数字、_ . -"
+                placeholder="输入你的名字（字母或数字）"
                 autoComplete="username"
                 autoFocus
-                className="w-full rounded-xl px-3.5 py-2.5 text-sm outline-none font-mono"
-                style={{
-                  backgroundColor: 'var(--surface-2)',
-                  border: '1px solid var(--line-subtle)',
-                }}
+                className="input-field w-full rounded-xl px-3.5 py-2.5 text-sm"
               />
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium block" htmlFor="cloud-password">
-                {authMode === 'register' ? '设置密码（8-128 位）' : '密码'}
+              <label className="text-xs font-semibold block" htmlFor="cloud-password">
+                {authMode === 'register' ? '设置密码（至少 8 位）' : '密码'}
               </label>
               <div className="relative">
                 <input
@@ -397,18 +396,14 @@ export function CloudLoginModal({
                   type={showPassword ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={authMode === 'register' ? '请设置 8 位以上密码' : '请输入登录密码'}
+                  placeholder={authMode === 'register' ? '请设置 8 位以上密码' : '输入登录密码'}
                   autoComplete={authMode === 'register' ? 'new-password' : 'current-password'}
-                  className="w-full rounded-xl px-3.5 py-2.5 pr-11 text-sm outline-none font-mono"
-                  style={{
-                    backgroundColor: 'var(--surface-2)',
-                    border: '1px solid var(--line-subtle)',
-                  }}
+                  className="input-field w-full rounded-xl px-3.5 py-2.5 pr-11 text-sm"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword((v) => !v)}
-                  aria-label={showPassword ? '隐藏口令' : '显示口令'}
+                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
                   className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full inline-flex items-center justify-center"
                   style={{ color: 'var(--text-muted)' }}
                 >
@@ -420,7 +415,7 @@ export function CloudLoginModal({
             {error && (
               <div
                 role="alert"
-                className="rounded-xl px-3 py-2 text-xs font-medium"
+                className="rounded-xl px-3.5 py-2.5 text-xs font-medium"
                 style={{
                   backgroundColor: 'var(--tint-coral-soft)',
                   color: 'var(--tint-coral-ink)',
@@ -430,37 +425,43 @@ export function CloudLoginModal({
               </div>
             )}
 
-            <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-              输一次即可长期记住；解锁后自动同步云端书库与云端内置 AI，随时可在设置中导出本地 JSON 备份。
-            </p>
+            {/* T11: Privacy disclosure */}
+            <div
+              className="rounded-2xl p-3 flex items-start gap-2 text-[11px] leading-relaxed"
+              style={{
+                backgroundColor: 'var(--surface-2)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              <Lock className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: 'var(--tint-matcha)' }} />
+              <p>
+                云端模式下，书正文与对话会存到云端服务器，并发送给云端 AI 用于回答；不会用于训练。
+              </p>
+            </div>
 
             <div className="flex items-center gap-2.5 pt-1">
               <button
                 type="submit"
                 disabled={busy || countdown > 0}
-                className="btn-primary flex-1 py-2.5 px-4 rounded-xl text-xs font-medium inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+                className="btn-brand flex-1 py-2.5 px-4 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
               >
-                <LogIn className="w-3.5 h-3.5" />
+                <LogIn className="w-4 h-4" />
                 <span>
                   {busy
-                    ? '处理中…'
+                    ? '正在连接…'
                     : countdown > 0
-                      ? `请 ${countdown} 秒后重试`
+                      ? `请等 ${countdown} 秒`
                       : authMode === 'register'
-                        ? '注册并开启同步'
+                        ? '注册并开始使用'
                         : '登录并同步'}
                 </span>
               </button>
               <button
                 type="button"
                 onClick={onClose}
-                className="py-2.5 px-4 rounded-xl text-xs font-medium"
-                style={{
-                  backgroundColor: 'var(--surface-2)',
-                  color: 'var(--text-muted)',
-                }}
+                className="btn-ghost py-2.5 px-4 rounded-xl text-xs font-medium"
               >
-                暂不解锁
+                先不登录
               </button>
             </div>
           </form>

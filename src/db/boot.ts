@@ -1,6 +1,7 @@
-import { db } from './schema';
+import { db } from './schema.ts';
+import { recordDiagnostic } from '../services/storageGuard.ts';
 import type { DailyThoughtSnapshot } from '../types/domino';
-import { createId, formatDateKey } from '../utils/date';
+import { createId, formatDateKey } from '../utils/date.ts';
 
 export const PD_SEED_FLAG = 'domino_read_pd_books_seeded_v1';
 
@@ -34,8 +35,12 @@ export async function seedPublicDomainBooks(force = false): Promise<number> {
 
   try {
     localStorage.setItem(PD_SEED_FLAG, '1');
-  } catch {
-    // ignore
+  } catch (err) {
+    recordDiagnostic(
+      'warn',
+      'db.boot',
+      `Failed to persist seed flag: ${err instanceof Error ? err.message : 'unknown'}`,
+    );
   }
   return added;
 }

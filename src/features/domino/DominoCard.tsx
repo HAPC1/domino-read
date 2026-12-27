@@ -1,6 +1,6 @@
 import type { CSSProperties } from 'react';
 import { memo, useRef } from 'react';
-import type { DominoTile } from '../../types/domino';
+import { DEFAULT_DAILY_GOAL, type DominoTile } from '../../types/domino';
 import { getPuzzleSliceStyle } from '../../utils/puzzle';
 
 interface DominoCardProps {
@@ -35,7 +35,7 @@ export const DominoCard = memo(function DominoCard({
   tile,
   rows,
   cols,
-  dailyWordThreshold = 1500,
+  dailyWordThreshold = DEFAULT_DAILY_GOAL,
   coverImageDataUrl,
   cascadeDelayMs = 0,
   isToppling = false,

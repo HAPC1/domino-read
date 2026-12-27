@@ -1,5 +1,5 @@
 import type { BookChapter, BookChunk } from '../types/domino';
-import { tokenizeText } from '../utils/tokenizer';
+import { tokenizeText } from '../utils/tokenizer.ts';
 
 export interface RagWorkerRequest {
   bookId: string;

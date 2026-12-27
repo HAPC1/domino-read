@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import { Layers, Move, ZoomIn, X } from 'lucide-react';
+import { useModalA11y } from '../hooks/useModalA11y';
+import { recordDiagnostic } from '../services/storageGuard';
 
 const COACH_KEY = 'domino_read_canvas_coach_v1';
 
 /**
- * v1.9：灵感画布首次使用手势说明（只出现一次，可跳过）。
+ * 灵感画布首次使用手势说明（只出现一次，可跳过）。
  */
 export function CanvasCoach() {
   const [visible, setVisible] = useState(false);
@@ -12,7 +14,7 @@ export function CanvasCoach() {
   useEffect(() => {
     try {
       if (localStorage.getItem(COACH_KEY) !== '1') {
-        const timer = window.setTimeout(() => setVisible(true), 900);
+        const timer = window.setTimeout(() => setVisible(true), 700);
         return () => window.clearTimeout(timer);
       }
     } catch {
@@ -24,20 +26,27 @@ export function CanvasCoach() {
   function close() {
     try {
       localStorage.setItem(COACH_KEY, '1');
-    } catch {
-      // ignore
+    } catch (err) {
+      recordDiagnostic(
+        'warn',
+        'canvasCoach.storage',
+        `Failed to dismiss canvas coach: ${err instanceof Error ? err.message : 'unknown'}`,
+      );
     }
     setVisible(false);
   }
+
+  const dialogRef = useModalA11y<HTMLDivElement>(visible, close);
 
   if (!visible) return null;
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       aria-labelledby="canvas-coach-title"
-      className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/45 backdrop-blur-sm"
+      className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/45 backdrop-blur-sm modal-backdrop-in"
       onClick={(e) => {
         e.stopPropagation();
         close();
@@ -45,16 +54,16 @@ export function CanvasCoach() {
       onPointerDown={(e) => e.stopPropagation()}
     >
       <div
-        className="panel w-full max-w-sm rounded-[26px] p-5 space-y-3"
+        className="panel w-full max-w-sm rounded-[26px] p-5 space-y-4 modal-sheet-in"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-2">
           <div className="space-y-0.5">
-            <h3 id="canvas-coach-title" className="text-sm font-semibold">
-              画布手势小贴士
+            <h3 id="canvas-coach-title" className="font-editorial text-base font-semibold">
+              画布怎么玩
             </h3>
             <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              四个手势，自由摆放你的思考
+              像贴便利贴一样自由摆卡片
             </p>
           </div>
           <button
@@ -67,37 +76,31 @@ export function CanvasCoach() {
           </button>
         </div>
         <ul className="space-y-2.5 text-xs leading-relaxed">
-          <li className="flex items-start gap-2">
-            <ZoomIn className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-sky)' }} />
+          <li className="flex items-start gap-2.5">
+            <ZoomIn className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--brand)' }} />
             <span>
-              <b>双指缩放</b>（桌面滚轮或右下角 ± 按钮）：放大缩小画幕。
+              <b>双指放大缩小</b>（电脑用滚轮，或点右下角 ± 按钮）。
             </span>
           </li>
-          <li className="flex items-start gap-2">
+          <li className="flex items-start gap-2.5">
             <Move className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-matcha)' }} />
             <span>
-              <b>拖拽空白处</b>：平移画布；右下角「总览归位」一键回到全貌。
+              <b>拖空白处移动画布</b>；迷路了点右下角「归位」一键回到中间。
             </span>
           </li>
-          <li className="flex items-start gap-2">
-            <Layers className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-lilac)' }} />
+          <li className="flex items-start gap-2.5">
+            <Layers className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-sky)' }} />
             <span>
-              <b>点击卡片</b>：出现操作栏；「排版编辑」可改配色、缩放、旋转、图层，手机上更多工具收在「更多」里。
-            </span>
-          </li>
-          <li className="flex items-start gap-2">
-            <span className="w-4 h-4 shrink-0 mt-0.5 text-center leading-4">✎</span>
-            <span>
-              <b>连线</b>：拖拽卡片边缘的小圆点到另一张卡片，建立思路连线。
+              <b>点卡片</b>可以换颜色、改文字；拖边缘小圆点就能连线。
             </span>
           </li>
         </ul>
         <button
           type="button"
           onClick={close}
-          className="btn-primary w-full py-2.5 rounded-full text-xs font-medium"
+          className="btn-brand w-full py-2.5 rounded-full text-xs font-semibold"
         >
-          知道了
+          懂啦，开始整理
         </button>
       </div>
     </div>

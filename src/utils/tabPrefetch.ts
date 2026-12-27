@@ -1,5 +1,12 @@
-import type { TabKey } from '../store/useAppStore';
 import { importWithRecovery } from './chunkRecovery';
+
+export type PrefetchTabKey =
+  | 'bookshelf'
+  | 'reader'
+  | 'domino'
+  | 'cards'
+  | 'settings'
+  | 'paper_ai';
 
 // 所有路由分包都经过 importWithRecovery：弱网重试一次、发版后自动刷新一次。
 export const loadBookshelfView = () =>
@@ -23,7 +30,7 @@ const prefetched = new Set<string>();
  * Idempotently prefetches a route chunk on hover/focus/idle so clicking a tab
  * or book opens near-instantly across mobile, tablet, and desktop.
  */
-export function preloadTab(tab: TabKey): void {
+export function preloadTab(tab: PrefetchTabKey): void {
   if (prefetched.has(tab)) return;
   prefetched.add(tab);
 

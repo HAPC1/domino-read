@@ -1,22 +1,26 @@
-import { db, runWithoutDirtyTracking } from './schema';
+import { db, runWithoutDirtyTracking } from './schema.ts';
 import {
   ensureSeedData,
   getOrCreateTodaySnapshot,
   getOrCreateTodaySnapshotInTx,
   seedPublicDomainBooks,
-} from './boot';
-import type {
-  CanvasEdgeRecord,
-  CanvasNodeRecord,
-  CanvasStrokeRecord,
-  ChatTurnSnapshot,
-  DominoTile,
-  HighlightItem,
-  Puzzle,
-  ReadingPlan,
-} from '../types/domino';
-import { addDaysToDateKey, createId, formatDateKey } from '../utils/date';
-import { tokenizeText } from '../utils/tokenizer';
+} from './boot.ts';
+import {
+  DEFAULT_DAILY_GOAL,
+  type BookRecord,
+  type CanvasEdgeRecord,
+  type CanvasNodeRecord,
+  type CanvasStrokeRecord,
+  type ChatTurnSnapshot,
+  type DailyThoughtSnapshot,
+  type DominoTile,
+  type HighlightItem,
+  type HighlightRecord,
+  type Puzzle,
+  type ReadingPlan,
+} from '../types/domino.ts';
+import { addDaysToDateKey, createId, formatDateKey } from '../utils/date.ts';
+import { tokenizeText } from '../utils/tokenizer.ts';
 
 export { ensureSeedData, getOrCreateTodaySnapshot, seedPublicDomainBooks };
 
@@ -41,7 +45,7 @@ async function syncReadingWordsToActiveDominoInTx(
 
     const prevWords = tile.readingWords ?? 0;
     const nextWords = prevWords + deltaWords;
-    const threshold = plan.dailyWordThreshold || 1500;
+    const threshold = plan.dailyWordThreshold || DEFAULT_DAILY_GOAL;
 
     let overflowDelta = 0;
     if (prevWords >= threshold) {
@@ -140,14 +144,77 @@ export async function recordReadingSeconds(
   );
 }
 
-export async function syncReadingWordsToActiveDomino(
+const MAX_AWARDED_PAGE_KEYS = 500;
+const FOLD_AWARDED_PAGE_KEYS_TO = 350;
+
+/**
+ * T7: Idempotent page-word accounting backed by `book.awardedPageKeys`.
+ * Reopening or refreshing a book on an already-credited page never double-counts words.
+ */
+export async function awardPageWordsIdempotent(
+  bookId: string,
+  pageKey: string,
   deltaWords: number,
-): Promise<void> {
-  if (deltaWords <= 0) return;
+  chapterId?: string,
+): Promise<{ awarded: boolean; wordsAdded: number }> {
+  const safeWords = Math.max(0, Math.round(deltaWords));
+  if (!bookId || !pageKey || safeWords <= 0) {
+    return { awarded: false, wordsAdded: 0 };
+  }
   const now = Date.now();
-  await db.transaction('rw', [db.readingPlans, db.dominoTiles], async () => {
-    await syncReadingWordsToActiveDominoInTx(deltaWords, now);
-  });
+  let awarded = false;
+
+  await db.transaction(
+    'rw',
+    [db.books, db.dailyThoughtSnapshots, db.readingPlans, db.dominoTiles],
+    async () => {
+      const book = await db.books.get(bookId);
+      if (!book || book.deletedAt) return;
+      const readSet = new Set(Array.isArray(book.readChunkIds) ? book.readChunkIds : []);
+      if (chapterId && readSet.has(chapterId)) return;
+
+      const prevKeys = Array.isArray(book.awardedPageKeys) ? book.awardedPageKeys : [];
+      if (prevKeys.includes(pageKey)) return;
+
+      let nextKeys = [...prevKeys, pageKey];
+      if (nextKeys.length > MAX_AWARDED_PAGE_KEYS) {
+        // Fold keys whose chapters are already marked complete in readChunkIds first, then trim oldest.
+        const chapterIdByIndex = new Map<number, string>();
+        (book.chapters ?? []).forEach((ch, idx) => chapterIdByIndex.set(idx, ch.id));
+        const filtered = nextKeys.filter((k) => {
+          const lastSep = k.lastIndexOf('_');
+          const prefix = lastSep > 0 ? k.slice(0, lastSep) : k;
+          if (readSet.has(prefix)) return false;
+          const idxNum = Number(prefix);
+          const chId = Number.isInteger(idxNum) ? chapterIdByIndex.get(idxNum) : undefined;
+          return !(chId && readSet.has(chId));
+        });
+        nextKeys =
+          filtered.length > MAX_AWARDED_PAGE_KEYS
+            ? filtered.slice(-FOLD_AWARDED_PAGE_KEYS_TO)
+            : filtered;
+      }
+
+      await db.books.update(bookId, {
+        awardedPageKeys: nextKeys,
+        updatedAt: now,
+      });
+
+      const snap = await getOrCreateTodaySnapshotInTx();
+      await db.dailyThoughtSnapshots.put({
+        ...snap,
+        bookIds: snap.bookIds.includes(bookId)
+          ? snap.bookIds
+          : [...snap.bookIds, bookId],
+        readingWords: snap.readingWords + safeWords,
+        updatedAt: now,
+      });
+      await syncReadingWordsToActiveDominoInTx(safeWords, now);
+      awarded = true;
+    },
+  );
+
+  return { awarded, wordsAdded: awarded ? safeWords : 0 };
 }
 
 export async function savePuzzleAndLinkDomino(
@@ -394,15 +461,166 @@ export async function updatePuzzle(
   return next;
 }
 
+/**
+ * T4: Soft-deletes a puzzle into the Recycle Bin.
+ * Permanent unlinking/hard-delete happens in `purgePuzzlePermanently`.
+ */
 export async function deletePuzzleAndUnlinkDomino(
   puzzleId: string,
 ): Promise<void> {
+  const now = Date.now();
+  await db.transaction(
+    'rw',
+    [db.puzzles, db.canvasNodes, db.canvasEdges],
+    async () => {
+      await db.puzzles.update(puzzleId, { deletedAt: now, updatedAt: now });
+      const linkedNodes = await db.canvasNodes
+        .where('puzzleId')
+        .equals(puzzleId)
+        .toArray();
+      for (const node of linkedNodes) {
+        if (!node.deletedAt) {
+          await db.canvasNodes.update(node.id, { deletedAt: now, updatedAt: now });
+          const attachedEdges = await db.canvasEdges
+            .filter((e) => e.fromNodeId === node.id || e.toNodeId === node.id)
+            .toArray();
+          for (const edge of attachedEdges) {
+            if (!edge.deletedAt) {
+              await db.canvasEdges.update(edge.id, { deletedAt: now, updatedAt: now });
+            }
+          }
+        }
+      }
+    },
+  );
+}
+
+/**
+ * T4: Returns plain-language deletion impact counts before deleting a book.
+ */
+export async function getBookDeleteImpact(
+  bookId: string,
+): Promise<{ puzzleCount: number; highlightCount: number }> {
+  const [puzzles, highlights] = await Promise.all([
+    db.puzzles.where('bookId').equals(bookId).toArray(),
+    db.highlights.where('bookId').equals(bookId).toArray(),
+  ]);
+  return {
+    puzzleCount: puzzles.filter((p) => !p.deletedAt).length,
+    highlightCount: highlights.filter((h) => !h.deletedAt).length,
+  };
+}
+
+/**
+ * T4: Soft-deletes a book into the Recycle Bin (recoverable until permanently purged).
+ */
+export async function deleteBookAndCleanup(bookId: string): Promise<void> {
+  const now = Date.now();
+  await db.transaction(
+    'rw',
+    [db.books, db.canvasNodes, db.canvasEdges],
+    async () => {
+      await db.books.update(bookId, { deletedAt: now, updatedAt: now });
+      const linkedBookNodes = await db.canvasNodes
+        .where('bookId')
+        .equals(bookId)
+        .filter((n) => n.type === 'book' && !n.deletedAt)
+        .toArray();
+      for (const node of linkedBookNodes) {
+        await db.canvasNodes.update(node.id, { deletedAt: now, updatedAt: now });
+        const attachedEdges = await db.canvasEdges
+          .filter((e) => e.fromNodeId === node.id || e.toNodeId === node.id)
+          .toArray();
+        for (const edge of attachedEdges) {
+          if (!edge.deletedAt) {
+            await db.canvasEdges.update(edge.id, { deletedAt: now, updatedAt: now });
+          }
+        }
+      }
+    },
+  );
+}
+
+export async function softDeleteDailySnapshot(snapshotId: string): Promise<void> {
+  await db.dailyThoughtSnapshots.update(snapshotId, {
+    deletedAt: Date.now(),
+    updatedAt: Date.now(),
+  });
+}
+
+export interface TrashSummary {
+  books: BookRecord[];
+  puzzles: Puzzle[];
+  plans: ReadingPlan[];
+  snapshots: DailyThoughtSnapshot[];
+  highlights: HighlightRecord[];
+}
+
+export async function listTrashItems(): Promise<TrashSummary> {
+  const [books, puzzles, plans, snapshots, highlights] = await Promise.all([
+    db.books.toArray(),
+    db.puzzles.toArray(),
+    db.readingPlans.toArray(),
+    db.dailyThoughtSnapshots.toArray(),
+    db.highlights.toArray(),
+  ]);
+  return {
+    books: books.filter((b) => Boolean(b.deletedAt)).sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0)),
+    puzzles: puzzles.filter((p) => Boolean(p.deletedAt)).sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0)),
+    plans: plans.filter((p) => Boolean(p.deletedAt)).sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0)),
+    snapshots: snapshots.filter((s) => Boolean(s.deletedAt)).sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0)),
+    highlights: highlights.filter((h) => Boolean(h.deletedAt)).sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0)),
+  };
+}
+
+export type TrashItemKind = 'book' | 'puzzle' | 'plan' | 'snapshot' | 'highlight';
+
+export async function restoreTrashItem(kind: TrashItemKind, id: string): Promise<void> {
+  const now = Date.now();
+  if (kind === 'book') {
+    await db.transaction('rw', [db.books, db.canvasNodes], async () => {
+      await db.books.update(id, { deletedAt: null, updatedAt: now });
+      const nodes = await db.canvasNodes.where('bookId').equals(id).toArray();
+      for (const n of nodes) {
+        if (n.type === 'book' && n.deletedAt) {
+          await db.canvasNodes.update(n.id, { deletedAt: null, updatedAt: now });
+        }
+      }
+    });
+    return;
+  }
+  if (kind === 'puzzle') {
+    await db.transaction('rw', [db.puzzles, db.canvasNodes], async () => {
+      await db.puzzles.update(id, { deletedAt: null, updatedAt: now });
+      const nodes = await db.canvasNodes.where('puzzleId').equals(id).toArray();
+      for (const n of nodes) {
+        if (n.deletedAt) {
+          await db.canvasNodes.update(n.id, { deletedAt: null, updatedAt: now });
+        }
+      }
+    });
+    return;
+  }
+  if (kind === 'plan') {
+    await db.readingPlans.update(id, { deletedAt: null, updatedAt: now });
+    return;
+  }
+  if (kind === 'snapshot') {
+    await db.dailyThoughtSnapshots.update(id, { deletedAt: null, updatedAt: now });
+    return;
+  }
+  if (kind === 'highlight') {
+    await db.highlights.update(id, { deletedAt: null });
+  }
+}
+
+export async function purgePuzzlePermanently(puzzleId: string): Promise<void> {
+  const now = Date.now();
   await db.transaction(
     'rw',
     [db.puzzles, db.dominoTiles, db.canvasNodes, db.canvasEdges, db.userMemories],
     async () => {
       await db.puzzles.delete(puzzleId);
-      const now = Date.now();
       const linkedTiles = await db.dominoTiles
         .filter((t) => Boolean(t.puzzleIds?.includes(puzzleId)))
         .toArray();
@@ -419,12 +637,12 @@ export async function deletePuzzleAndUnlinkDomino(
         .equals(puzzleId)
         .toArray();
       for (const node of linkedNodes) {
-        await db.canvasNodes.update(node.id, { deletedAt: now, updatedAt: now });
+        await db.canvasNodes.delete(node.id);
         const attachedEdges = await db.canvasEdges
           .filter((e) => e.fromNodeId === node.id || e.toNodeId === node.id)
           .toArray();
         for (const edge of attachedEdges) {
-          await db.canvasEdges.update(edge.id, { deletedAt: now, updatedAt: now });
+          await db.canvasEdges.delete(edge.id);
         }
       }
 
@@ -446,44 +664,156 @@ export async function deletePuzzleAndUnlinkDomino(
   );
 }
 
-export async function deleteBookAndCleanup(bookId: string): Promise<void> {
-  const now = Date.now();
+/**
+ * T4: Permanently purges a book and cascades to its chunks, puzzles, highlights,
+ * canvas references, and (when online) its cloud book content.
+ */
+export async function purgeBookPermanently(
+  bookId: string,
+  opts?: { deleteCloudContent?: (cloudBookKey: string) => Promise<void> },
+): Promise<{ deletedPuzzles: number; deletedHighlights: number }> {
+  const book = await db.books.get(bookId);
+  const bookPuzzles = await db.puzzles.where('bookId').equals(bookId).toArray();
+  const bookHighlights = await db.highlights.where('bookId').equals(bookId).toArray();
+
+  for (const puzzle of bookPuzzles) {
+    await purgePuzzlePermanently(puzzle.id);
+  }
+
   await db.transaction(
     'rw',
-    [db.books, db.bookChunks, db.canvasNodes, db.canvasEdges],
+    [
+      db.books,
+      db.bookChunks,
+      db.highlights,
+      db.dailyThoughtSnapshots,
+      db.canvasNodes,
+      db.canvasEdges,
+    ],
     async () => {
       await db.books.delete(bookId);
       await db.bookChunks.where('bookId').equals(bookId).delete();
-      const linkedBookNodes = await db.canvasNodes
-        .where('bookId')
-        .equals(bookId)
-        .filter((n) => n.type === 'book' && !n.deletedAt)
-        .toArray();
-      for (const node of linkedBookNodes) {
-        await db.canvasNodes.update(node.id, { deletedAt: now, updatedAt: now });
+      await db.highlights.where('bookId').equals(bookId).delete();
+
+      // Also scrub any legacy embedded highlights referencing this book
+      const snaps = await db.dailyThoughtSnapshots.toArray();
+      const now = Date.now();
+      for (const snap of snaps) {
+        const hasEmbedded = (snap.highlights ?? []).some((h) => h.bookId === bookId);
+        const hasBookRef = (snap.bookIds ?? []).includes(bookId);
+        if (hasEmbedded || hasBookRef) {
+          await db.dailyThoughtSnapshots.update(snap.id, {
+            highlights: (snap.highlights ?? []).filter((h) => h.bookId !== bookId),
+            bookIds: (snap.bookIds ?? []).filter((id) => id !== bookId),
+            updatedAt: now,
+          });
+        }
+      }
+
+      const linkedNodes = await db.canvasNodes.where('bookId').equals(bookId).toArray();
+      for (const node of linkedNodes) {
+        await db.canvasNodes.delete(node.id);
         const attachedEdges = await db.canvasEdges
           .filter((e) => e.fromNodeId === node.id || e.toNodeId === node.id)
           .toArray();
         for (const edge of attachedEdges) {
-          await db.canvasEdges.update(edge.id, { deletedAt: now, updatedAt: now });
+          await db.canvasEdges.delete(edge.id);
         }
       }
     },
   );
+
+  // Clean remote book_contents if callback provided and no other active book shares contentKey
+  if (opts?.deleteCloudContent) {
+    const cloudKey = book?.contentKey || bookId;
+    const remaining = await db.books.toArray();
+    const stillReferenced = Boolean(
+      book?.contentKey &&
+        remaining.some((b) => b.id !== bookId && b.contentKey === book.contentKey),
+    );
+    if (!stillReferenced && cloudKey) {
+      await opts.deleteCloudContent(cloudKey).catch(() => undefined);
+    }
+  }
+
+  return {
+    deletedPuzzles: bookPuzzles.length,
+    deletedHighlights: bookHighlights.length,
+  };
 }
 
-export async function appendHighlight(highlight: HighlightItem): Promise<void> {
-  await db.transaction('rw', db.dailyThoughtSnapshots, async () => {
-    const snap = await getOrCreateTodaySnapshotInTx();
-    await db.dailyThoughtSnapshots.put({
-      ...snap,
-      bookIds: snap.bookIds.includes(highlight.bookId)
-        ? snap.bookIds
-        : [...snap.bookIds, highlight.bookId],
-      highlights: [...snap.highlights, highlight],
-      updatedAt: Date.now(),
-    });
+export async function purgePlanPermanently(planId: string): Promise<void> {
+  await db.transaction('rw', [db.readingPlans, db.dominoTiles], async () => {
+    await db.readingPlans.delete(planId);
+    await db.dominoTiles.where('planId').equals(planId).delete();
   });
+}
+
+export async function purgeSnapshotPermanently(snapshotId: string): Promise<void> {
+  await db.dailyThoughtSnapshots.delete(snapshotId);
+}
+
+export async function purgeHighlightPermanently(highlightId: string): Promise<void> {
+  await db.highlights.delete(highlightId);
+}
+
+export async function emptyTrash(opts?: {
+  deleteCloudContent?: (cloudBookKey: string) => Promise<void>;
+}): Promise<{ purgedCount: number }> {
+  const trash = await listTrashItems();
+  let purgedCount = 0;
+  for (const b of trash.books) {
+    await purgeBookPermanently(b.id, opts);
+    purgedCount += 1;
+  }
+  for (const p of trash.puzzles) {
+    await purgePuzzlePermanently(p.id);
+    purgedCount += 1;
+  }
+  for (const pl of trash.plans) {
+    await purgePlanPermanently(pl.id);
+    purgedCount += 1;
+  }
+  for (const s of trash.snapshots) {
+    await purgeSnapshotPermanently(s.id);
+    purgedCount += 1;
+  }
+  for (const h of trash.highlights) {
+    await purgeHighlightPermanently(h.id);
+    purgedCount += 1;
+  }
+  return { purgedCount };
+}
+
+/**
+ * T5: Writes a highlight into the standalone `highlights` table (never blocked by sealed daily cards).
+ */
+export async function appendHighlight(
+  highlight: HighlightItem,
+  dateKeyOverride?: string,
+): Promise<HighlightRecord> {
+  const targetDateKey = dateKeyOverride || formatDateKey();
+  let record!: HighlightRecord;
+  await db.transaction('rw', [db.dailyThoughtSnapshots, db.highlights], async () => {
+    const snap =
+      dateKeyOverride && dateKeyOverride !== formatDateKey()
+        ? await db.dailyThoughtSnapshots.where('dateKey').equals(targetDateKey).first()
+        : await getOrCreateTodaySnapshotInTx();
+    if (snap && !snap.bookIds.includes(highlight.bookId)) {
+      await db.dailyThoughtSnapshots.update(snap.id, {
+        bookIds: [...snap.bookIds, highlight.bookId],
+        updatedAt: Date.now(),
+      });
+    }
+    record = {
+      ...highlight,
+      dateKey: targetDateKey,
+      snapshotId: snap?.id,
+      deletedAt: null,
+    };
+    await db.highlights.put(record);
+  });
+  return record;
 }
 
 export async function appendChatTurns(
@@ -554,6 +884,18 @@ export async function saveSnapshotDetail(
     [db.dailyThoughtSnapshots, db.readingPlans, db.dominoTiles],
     async () => {
       const snap = await db.dailyThoughtSnapshots.get(id);
+      // T5 Sealed Guard: once sealed, headline / aiSummary / userReflection are frozen.
+      if (snap?.sealed) {
+        const triedModifyFrozen =
+          updates.headline !== snap.headline ||
+          updates.aiSummary !== snap.aiSummary ||
+          updates.userReflection !== snap.userReflection ||
+          !updates.sealed;
+        if (triedModifyFrozen) {
+          throw new Error('这张卡片已经封存啦，标题、摘要和感想不能再修改；你仍然可以继续添加划线。');
+        }
+        return;
+      }
       await db.dailyThoughtSnapshots.update(id, {
         headline: updates.headline,
         aiSummary: updates.aiSummary,
@@ -623,21 +965,90 @@ export interface BookHighlightEntry extends HighlightItem {
   dateKey: string;
 }
 
-export async function getHighlightsByBook(
-  bookId: string,
-): Promise<BookHighlightEntry[]> {
-  const snapshots = await db.dailyThoughtSnapshots.toArray();
-  const list: BookHighlightEntry[] = [];
-  for (const snap of snapshots) {
+export async function getHighlightsByDate(dateKey: string): Promise<HighlightRecord[]> {
+  const [tableRows, snap] = await Promise.all([
+    db.highlights.where('dateKey').equals(dateKey).toArray(),
+    db.dailyThoughtSnapshots.where('dateKey').equals(dateKey).first(),
+  ]);
+  const map = new Map<string, HighlightRecord>();
+  for (const row of tableRows) {
+    map.set(row.id, row);
+  }
+  if (snap && Array.isArray(snap.highlights)) {
     for (const h of snap.highlights) {
-      if (h.bookId === bookId) {
-        list.push({
+      if (h?.id && !map.has(h.id)) {
+        map.set(h.id, {
           ...h,
-          snapshotId: snap.id,
           dateKey: snap.dateKey,
+          snapshotId: snap.id,
+          deletedAt: null,
         });
       }
     }
+  }
+  return Array.from(map.values())
+    .filter((h) => !h.deletedAt)
+    .sort((a, b) => a.createdAt - b.createdAt);
+}
+
+export async function getAllActiveHighlights(): Promise<HighlightRecord[]> {
+  const [tableRows, snapshots] = await Promise.all([
+    db.highlights.toArray(),
+    db.dailyThoughtSnapshots.toArray(),
+  ]);
+  const map = new Map<string, HighlightRecord>();
+  for (const row of tableRows) {
+    map.set(row.id, row);
+  }
+  for (const snap of snapshots) {
+    if (snap.deletedAt) continue;
+    for (const h of snap.highlights ?? []) {
+      if (h?.id && !map.has(h.id)) {
+        map.set(h.id, {
+          ...h,
+          dateKey: snap.dateKey,
+          snapshotId: snap.id,
+          deletedAt: null,
+        });
+      }
+    }
+  }
+  return Array.from(map.values())
+    .filter((h) => !h.deletedAt)
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export async function getHighlightsByBook(
+  bookId: string,
+): Promise<BookHighlightEntry[]> {
+  const [tableRows, snapshots] = await Promise.all([
+    db.highlights.where('bookId').equals(bookId).toArray(),
+    db.dailyThoughtSnapshots.toArray(),
+  ]);
+  const seen = new Map<string, HighlightRecord>();
+  for (const row of tableRows) {
+    seen.set(row.id, row);
+  }
+  for (const snap of snapshots) {
+    for (const h of snap.highlights ?? []) {
+      if (h.bookId === bookId && !seen.has(h.id)) {
+        seen.set(h.id, {
+          ...h,
+          dateKey: snap.dateKey,
+          snapshotId: snap.id,
+          deletedAt: null,
+        });
+      }
+    }
+  }
+  const list: BookHighlightEntry[] = [];
+  for (const h of seen.values()) {
+    if (h.deletedAt) continue;
+    list.push({
+      ...h,
+      snapshotId: h.snapshotId || `snap_${h.dateKey}`,
+      dateKey: h.dateKey,
+    });
   }
   return list.sort((a, b) => b.createdAt - a.createdAt);
 }
@@ -646,11 +1057,32 @@ export async function removeHighlightFromSnapshot(
   snapshotId: string,
   highlightId: string,
 ): Promise<void> {
-  const snap = await db.dailyThoughtSnapshots.get(snapshotId);
-  if (!snap) return;
-  await db.dailyThoughtSnapshots.update(snapshotId, {
-    highlights: snap.highlights.filter((h) => h.id !== highlightId),
-    updatedAt: Date.now(),
+  const now = Date.now();
+  await db.transaction('rw', [db.highlights, db.dailyThoughtSnapshots], async () => {
+    const existing = await db.highlights.get(highlightId);
+    if (existing) {
+      await db.highlights.update(highlightId, { deletedAt: now });
+    } else if (snapshotId) {
+      const snap = await db.dailyThoughtSnapshots.get(snapshotId);
+      const legacy = snap?.highlights?.find((h) => h.id === highlightId);
+      if (legacy && snap) {
+        await db.highlights.put({
+          ...legacy,
+          dateKey: snap.dateKey,
+          snapshotId: snap.id,
+          deletedAt: now,
+        });
+      }
+    }
+    if (snapshotId) {
+      const snap = await db.dailyThoughtSnapshots.get(snapshotId);
+      if (snap && (snap.highlights ?? []).some((h) => h.id === highlightId)) {
+        await db.dailyThoughtSnapshots.update(snapshotId, {
+          highlights: snap.highlights.filter((h) => h.id !== highlightId),
+          updatedAt: now,
+        });
+      }
+    }
   });
 }
 
@@ -824,6 +1256,7 @@ export async function clearAllLocalData(): Promise<void> {
         db.readingPlans,
         db.dominoTiles,
         db.dailyThoughtSnapshots,
+        db.highlights,
         db.canvasNodes,
         db.canvasEdges,
         db.canvasStrokes,
@@ -837,6 +1270,7 @@ export async function clearAllLocalData(): Promise<void> {
           db.readingPlans.clear(),
           db.dominoTiles.clear(),
           db.dailyThoughtSnapshots.clear(),
+          db.highlights.clear(),
           db.canvasNodes.clear(),
           db.canvasEdges.clear(),
           db.canvasStrokes.clear(),
