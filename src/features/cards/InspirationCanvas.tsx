@@ -40,6 +40,7 @@ import {
 import { useVirtualKeyboardOpen } from '../../hooks/useVirtualKeyboardOpen';
 import { CanvasCoach } from '../../components/CanvasCoach';
 import { playDominoClack, playPuzzleDropThud } from '../../services/sound';
+import { useAppStore } from '../../store/useAppStore';
 import type {
   BookRecord,
   CanvasEdgeColor,
@@ -358,7 +359,14 @@ export const InspirationCanvas = forwardRef<
     };
   }, []);
 
-  // Never leave the browser orientation locked after leaving the canvas
+  // Never leave the browser orientation locked or dock hidden after leaving the canvas
+  useEffect(() => {
+    useAppStore.getState().setCanvasLandscape(landscapeActive);
+    return () => {
+      useAppStore.getState().setCanvasLandscape(false);
+    };
+  }, [landscapeActive]);
+
   useEffect(
     () => () => {
       try {

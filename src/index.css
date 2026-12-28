@@ -601,7 +601,7 @@ html.dark .spotlight-card:hover {
 }
 
 .modal-sheet-in {
-  animation: modalSheetIn 0.38s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: modalSheetIn 0.38s cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 /* Cinema Replay Day Crossfade */
@@ -1053,7 +1053,7 @@ html.dark .canvas-media-comfort {
 }
 
 .view-stage-enter {
-  animation: viewFadeLift 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: viewFadeLift 190ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .reading-body ::selection {

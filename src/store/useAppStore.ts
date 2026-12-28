@@ -191,6 +191,7 @@ interface AppState {
   twoPageSpread: boolean;
   showParaBubbles: boolean;
   immersiveReader: boolean;
+  canvasLandscape: boolean;
   aiConfig: AIConfig;
   readingSkills: ReadingSkill[];
   continuationQuote: string | null;
@@ -241,6 +242,7 @@ interface AppState {
   toggleShowParaBubbles: () => void;
   setImmersiveReader: (val: boolean) => void;
   toggleImmersiveReader: () => void;
+  setCanvasLandscape: (val: boolean) => void;
   setAIConfig: (config: AIConfig) => void;
   addReadingSkill: (skill: Omit<ReadingSkill, 'id'>) => void;
   toggleCuratedSkill: (skill: ReadingSkill) => boolean;
@@ -268,6 +270,7 @@ export const useAppStore = create<AppState>((set) => ({
   twoPageSpread: true,
   showParaBubbles: true,
   immersiveReader: false,
+  canvasLandscape: false,
   aiConfig: loadInitialAIConfig(),
   readingSkills: loadInitialSkills(),
   continuationQuote: null,
@@ -324,7 +327,8 @@ export const useAppStore = create<AppState>((set) => ({
       };
     });
   },
-  setTab: (tab) => set({ tab, immersiveReader: false, shelfCatalogOpen: false }),
+  setTab: (tab) =>
+    set({ tab, immersiveReader: false, canvasLandscape: false, shelfCatalogOpen: false }),
   setUsageMode: (usageMode) => {
     if (usageMode === 'unset') {
       safeRemoveLocalStorage(USAGE_MODE_KEY, 'store.usageMode');
@@ -404,6 +408,7 @@ export const useAppStore = create<AppState>((set) => ({
   setImmersiveReader: (immersiveReader) => set({ immersiveReader }),
   toggleImmersiveReader: () =>
     set((s) => ({ immersiveReader: !s.immersiveReader })),
+  setCanvasLandscape: (canvasLandscape) => set({ canvasLandscape }),
   setAIConfig: (aiConfig) => {
     safeSetLocalStorage(AI_CONFIG_KEY, JSON.stringify(aiConfig), 'store.aiConfig');
     set({ aiConfig });

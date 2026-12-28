@@ -101,6 +101,7 @@ export default function App() {
     lowPowerMode,
     aiConfig,
     immersiveReader,
+    canvasLandscape,
     toastMessage,
     cloudLoggedIn,
     cloudMeta,
@@ -983,7 +984,7 @@ export default function App() {
       <DynamicIslandDock
         todayWords={todayWords}
         dailyGoal={goal}
-        hidden={isImmersive || tab === 'reader'}
+        hidden={isImmersive || tab === 'reader' || canvasLandscape}
       />
 
       {ready &&
