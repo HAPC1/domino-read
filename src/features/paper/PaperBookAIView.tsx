@@ -294,7 +294,7 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
         paddingTop: 'max(var(--safe-top), 14px)',
         paddingBottom: keyboardOpen
           ? 'max(var(--safe-bottom), 10px)'
-          : 'calc(max(var(--safe-bottom), 16px) + 72px)',
+          : 'var(--dock-clearance)',
       }}
     >
       <PuzzleDropSealOverlay
@@ -306,22 +306,22 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <BookMarked className="w-4 h-4" style={{ color: 'var(--tint-matcha)' }} />
-            <h2 className="text-base font-semibold tracking-tight">
-              实体书伴读 · 直接问 AI
+            <h2 className="text-sm sm:text-base font-semibold tracking-tight">
+              纸质书伴读 · 问 AI
             </h2>
           </div>
           <button
             type="button"
             disabled={savingPuzzle || chatHistory.length === 0}
             onClick={() => void handleSavePuzzle()}
-            className="px-3.5 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-40 transition"
+            className="px-3.5 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-40 transition shrink-0"
             style={{
               backgroundColor: 'var(--tint-matcha-soft)',
               color: 'var(--tint-matcha-ink)',
             }}
           >
             <PuzzleIcon className="w-3.5 h-3.5" />
-            <span>{savingPuzzle ? '提炼中…' : '存为拼图并点亮骨牌'}</span>
+            <span>{savingPuzzle ? '提炼中…' : '存为拼图'}</span>
           </button>
         </div>
 
@@ -330,8 +330,8 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
           <input
             value={bookTitle}
             onChange={(e) => setBookTitle(e.target.value)}
-            placeholder="输入你手头正在读的实体书名（如：随机漫步的傻瓜）…"
-            className="input-field flex-1 min-w-[200px] px-3.5 py-2 rounded-[14px] text-xs"
+            placeholder="输入正在读的纸质书名…"
+            className="input-field flex-1 min-w-[160px] px-3.5 py-2 rounded-[14px] text-xs"
           />
           <div className="flex items-center gap-1.5">
             <input

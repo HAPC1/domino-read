@@ -546,9 +546,9 @@ export function CanvasAdvisorDrawer({
 
   return (
     <div
-      className="fixed right-3 sm:right-5 z-40 w-[min(370px,calc(100vw-24px))] max-h-[calc(100dvh-210px)] panel rounded-[26px] border shadow-2xl flex flex-col overflow-hidden backdrop-blur-2xl"
+      className="fixed right-3 sm:right-5 z-40 w-[min(370px,calc(100vw-24px))] max-h-[calc(100dvh-232px)] panel rounded-[26px] border shadow-2xl flex flex-col overflow-hidden backdrop-blur-2xl"
       style={{
-        top: 'max(var(--safe-top), 18px)',
+        top: 'calc(max(var(--safe-top), 14px) + 46px)',
         borderColor: 'var(--border-strong)',
       }}
     >
@@ -557,15 +557,15 @@ export function CanvasAdvisorDrawer({
         style={{ borderColor: 'var(--border)' }}
       >
         <div className="flex items-center gap-2 min-w-0">
-          <Sparkles className="w-4 h-4 shrink-0" style={{ color: '#e85d2a' }} />
+          <Sparkles className="w-4 h-4 shrink-0" style={{ color: 'var(--brand)' }} />
           <div className="min-w-0">
-            <h3 className="text-xs font-semibold truncate">可选 AI 拼贴与梳理建议</h3>
+            <h3 className="text-xs font-semibold truncate">AI 拼贴与梳理建议</h3>
             <p className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
               {loading
-                ? '正在分析画幕内容与跨书语义...'
+                ? '正在分析画幕内容与跨书关联...'
                 : result?.usedAI
-                  ? 'BYOK 大模型策展 · 逐条采纳，绝不私自改动贴纸'
-                  : '本地语义聚类引擎 · 逐条采纳，绝不私自改动贴纸'}
+                  ? 'AI 整理建议 · 逐条采纳，绝不私自改动贴纸'
+                  : '本地整理建议 · 逐条采纳，绝不私自改动贴纸'}
             </p>
           </div>
         </div>

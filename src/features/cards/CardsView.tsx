@@ -2086,9 +2086,9 @@ export function CardsView() {
         <div
           className="pointer-events-auto flex flex-wrap sm:flex-nowrap items-center justify-center gap-1 px-2 py-1.5 rounded-[22px] sm:rounded-full border backdrop-blur-xl max-w-[96vw] sm:max-w-full sm:overflow-x-auto no-scrollbar"
           style={{
-            backgroundColor: 'color-mix(in srgb, var(--surface) 90%, transparent)',
+            backgroundColor: 'color-mix(in srgb, var(--surface) 92%, transparent)',
             borderColor: 'var(--border-strong)',
-            boxShadow: '0 10px 30px -10px rgba(24, 24, 27, 0.16)',
+            boxShadow: 'var(--panel-shadow), var(--rim)',
           }}
         >
           <div className="flex items-center gap-3 px-2.5 shrink-0">
@@ -2131,7 +2131,7 @@ export function CardsView() {
                 opacity: viewMode === 'puzzles' ? 1 : 0.65,
               }}
             >
-              画幕
+              灵感
               <span className="text-[10px] font-mono ml-0.5 opacity-60">
                 {canvasNodes.length || puzzles.length}
               </span>
@@ -2370,7 +2370,7 @@ export function CardsView() {
                 title="返回无限全局画幕"
               >
                 <Frame className="w-3 h-3" />
-                <span>画幕</span>
+                <span>回画布</span>
               </button>
 
               <button

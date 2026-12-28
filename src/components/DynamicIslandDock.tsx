@@ -75,13 +75,13 @@ export function DynamicIslandDock({
     <>
       {quickOpen && (
         <div
-          className="fixed inset-0 z-40 bg-black/14 modal-backdrop-in"
+          className="fixed inset-0 z-[29] bg-black/14 modal-backdrop-in"
           onClick={() => setQuickOpen(false)}
         />
       )}
 
       <div
-        className={`fixed inset-x-0 z-50 flex flex-col items-center gap-2.5 px-3 pointer-events-none transition-[transform,opacity] duration-250 ${
+        className={`fixed inset-x-0 z-30 flex flex-col items-center gap-2.5 px-3 pointer-events-none transition-[transform,opacity] duration-250 ${
           effectiveHidden ? 'translate-y-24 opacity-0' : 'translate-y-0 opacity-100'
         }`}
         style={{ bottom: 'var(--dock-bottom)' }}

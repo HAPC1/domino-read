@@ -170,7 +170,7 @@ export function MobileDominoGallery({
           ? 'radial-gradient(ellipse 90% 55% at 50% 8%, rgba(196, 165, 118, 0.11) 0%, #141210 58%, #0d0b0a 100%)'
           : 'radial-gradient(ellipse 95% 55% at 50% 4%, rgba(255, 252, 245, 0.96) 0%, #f1ebe0 56%, #e6ddd0 100%)',
         paddingTop: 'max(var(--safe-top), 12px)',
-        paddingBottom: 'calc(max(var(--safe-bottom), 14px) + 112px)',
+        paddingBottom: 'calc(var(--dock-clearance) + 28px)',
       }}
     >
       <div className="max-w-md mx-auto px-4 space-y-5">
@@ -224,12 +224,12 @@ export function MobileDominoGallery({
             </div>
           </button>
 
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={onToggleSound}
               aria-label={soundEnabled ? '关闭音效' : '开启音效'}
-              className="w-8 h-8 rounded-full border inline-flex items-center justify-center transition active:scale-95"
+              className="hit-expand w-9 h-9 rounded-full border inline-flex items-center justify-center transition active:scale-95"
               style={{
                 backgroundColor: 'color-mix(in srgb, var(--surface) 78%, transparent)',
                 borderColor: 'var(--border)',
@@ -248,7 +248,7 @@ export function MobileDominoGallery({
                 onSwitchTo3D();
               }}
               aria-label="切换 3D 沙盘"
-              className="h-8 px-2.5 rounded-full border inline-flex items-center gap-1 text-[11px] font-medium transition active:scale-95"
+              className="hit-expand h-9 px-3 rounded-full border inline-flex items-center gap-1 text-[11px] font-medium transition active:scale-95"
               style={{
                 backgroundColor: 'color-mix(in srgb, var(--surface) 84%, transparent)',
                 borderColor: 'var(--border-strong)',
@@ -261,7 +261,7 @@ export function MobileDominoGallery({
               type="button"
               onClick={onCreatePlan}
               aria-label="新建计划"
-              className="w-8 h-8 rounded-full border inline-flex items-center justify-center transition active:scale-95"
+              className="hit-expand w-9 h-9 rounded-full border inline-flex items-center justify-center transition active:scale-95"
               style={{
                 backgroundColor: 'color-mix(in srgb, var(--surface) 78%, transparent)',
                 borderColor: 'var(--border)',
@@ -617,11 +617,11 @@ export function MobileDominoGallery({
               <span className="w-2 h-2 rounded-full bg-[#7db88e]" />
               <span>胡桃木拼图盘 · 共 {tiles.length} 块</span>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={onOpenReplay}
-                className="px-2 py-1 rounded-full text-[10px] bg-white/10 hover:bg-white/15 inline-flex items-center gap-1 transition"
+                className="hit-expand px-2.5 py-1.5 rounded-full text-[11px] bg-white/10 hover:bg-white/15 inline-flex items-center gap-1 transition"
               >
                 <Film className="w-3 h-3" />
                 <span>回放</span>
@@ -629,7 +629,7 @@ export function MobileDominoGallery({
               <button
                 type="button"
                 onClick={onOpenBooklet}
-                className="px-2 py-1 rounded-full text-[10px] bg-white/10 hover:bg-white/15 inline-flex items-center gap-1 transition"
+                className="hit-expand px-2.5 py-1.5 rounded-full text-[11px] bg-white/10 hover:bg-white/15 inline-flex items-center gap-1 transition"
               >
                 <BookOpen className="w-3 h-3" />
                 <span>册子</span>
@@ -638,7 +638,7 @@ export function MobileDominoGallery({
                 type="button"
                 onClick={onEditPlan}
                 aria-label="编辑计划"
-                className="p-1 rounded-full bg-white/10 hover:bg-white/15 transition"
+                className="hit-expand w-7 h-7 rounded-full bg-white/10 hover:bg-white/15 inline-flex items-center justify-center transition"
               >
                 <Pencil className="w-3 h-3" />
               </button>

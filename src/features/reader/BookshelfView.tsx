@@ -423,21 +423,23 @@ export function BookshelfView() {
         </div>
       ) : (
         <Shelf3DErrorBoundary onOpenCatalog={() => setShelfCatalogOpen(true)}>
-          {/* Floating 1-Tap Import / Catalog Pill (Zero-Discovery 10yo UX × Warm Editorial) */}
-          <div
-            className="pointer-events-none fixed top-4 right-4 z-20 flex items-center gap-2"
-            style={{ paddingTop: 'var(--safe-top)' }}
-          >
-            <button
-              type="button"
-              onClick={() => setShelfCatalogOpen(true)}
-              aria-label="管理书架或导入新书"
-              className="pointer-events-auto btn-brand px-3.5 py-2 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 shadow-lg active:scale-95 transition"
+          {/* Floating 1-Tap Import / Catalog Pill (hidden while catalog drawer is already open) */}
+          {!shelfCatalogOpen && (
+            <div
+              className="pointer-events-none fixed top-4 right-4 z-20 flex items-center gap-2"
+              style={{ paddingTop: 'var(--safe-top)' }}
             >
-              <Plus className="w-3.5 h-3.5" />
-              <span>导入 / 找书</span>
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => setShelfCatalogOpen(true)}
+                aria-label="管理书架或导入新书"
+                className="pointer-events-auto btn-brand px-3.5 py-2 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 shadow-lg active:scale-95 transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>导入 / 找书</span>
+              </button>
+            </div>
+          )}
           <Suspense
             fallback={
               <div

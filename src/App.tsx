@@ -567,77 +567,84 @@ export default function App() {
         </Suspense>
       )}
 
-      {/* T3: Non-silent Over-Budget Banner with 1-tap "清理大图片" action */}
-      {cloudOverBudget && (
+      {/* Unified Top Notification Stack (safe-area aware, auto-spaced, zero overlaps) */}
+      {(cloudOverBudget ||
+        (cloudHasConflict && !activeConflict && !cloudOverBudget) ||
+        indexingStatus?.active ||
+        toastMessage) && (
         <div
-          className="fixed top-4 left-1/2 -translate-x-1/2 z-[55] max-w-[92vw] px-4 py-2.5 rounded-2xl border flex items-center gap-3 shadow-xl pop-reward"
-          style={{
-            marginTop: 'var(--safe-top)',
-            backgroundColor: 'var(--surface)',
-            borderColor: 'var(--brand)',
-          }}
+          className="fixed inset-x-0 z-[60] flex flex-col items-center gap-2 px-3 pointer-events-none"
+          style={{ top: 'max(var(--safe-top), 12px)' }}
         >
-          <AlertTriangle className="w-4 h-4 shrink-0" style={{ color: 'var(--brand)' }} />
-          <span className="text-xs font-medium">这次内容太多，没能上传</span>
-          <button
-            type="button"
-            disabled={cleaningImages}
-            onClick={() => void handleCleanupLargeImages()}
-            className="btn-brand px-3 py-1.5 rounded-xl text-[11px] font-semibold inline-flex items-center gap-1 shrink-0"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span>{cleaningImages ? '清理中…' : '清理大图片'}</span>
-          </button>
-        </div>
-      )}
+          {/* T3: Non-silent Over-Budget Banner with 1-tap "清理大图片" action */}
+          {cloudOverBudget && (
+            <div
+              className="pointer-events-auto max-w-[92vw] px-4 py-2.5 rounded-2xl border flex items-center gap-3 shadow-xl pop-reward"
+              style={{
+                backgroundColor: 'var(--surface)',
+                borderColor: 'var(--brand)',
+              }}
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0" style={{ color: 'var(--brand)' }} />
+              <span className="text-xs font-medium">这次内容太多，没能上传</span>
+              <button
+                type="button"
+                disabled={cleaningImages}
+                onClick={() => void handleCleanupLargeImages()}
+                className="btn-brand px-3 py-1.5 rounded-xl text-[11px] font-semibold inline-flex items-center gap-1 shrink-0"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{cleaningImages ? '清理中…' : '清理大图片'}</span>
+              </button>
+            </div>
+          )}
 
-      {/* T1/T2: Persistent clickable conflict reminder if user dismissed modal */}
-      {cloudHasConflict && !activeConflict && !cloudOverBudget && (
-        <button
-          type="button"
-          onClick={() => void openConflictModal()}
-          className="fixed top-4 left-1/2 -translate-x-1/2 z-[55] max-w-[92vw] px-4 py-2 rounded-full border flex items-center gap-2 text-xs font-semibold shadow-lg pop-reward"
-          style={{
-            marginTop: 'var(--safe-top)',
-            backgroundColor: 'var(--brand)',
-            color: 'var(--brand-ink)',
-            borderColor: 'transparent',
-          }}
-        >
-          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          <span>云端和本机内容不一样 · 点这里二选一</span>
-        </button>
-      )}
+          {/* T1/T2: Persistent clickable conflict reminder if user dismissed modal */}
+          {cloudHasConflict && !activeConflict && !cloudOverBudget && (
+            <button
+              type="button"
+              onClick={() => void openConflictModal()}
+              className="pointer-events-auto max-w-[92vw] px-4 py-2 rounded-full border flex items-center gap-2 text-xs font-semibold shadow-lg pop-reward"
+              style={{
+                backgroundColor: 'var(--brand)',
+                color: 'var(--brand-ink)',
+                borderColor: 'transparent',
+              }}
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>云端和本机内容不一样 · 点这里二选一</span>
+            </button>
+          )}
 
-      {/* T9: Background search index progress pill */}
-      {indexingStatus?.active && (
-        <div
-          className="fixed top-16 left-1/2 -translate-x-1/2 z-[52] px-3.5 py-1.5 rounded-full text-[11px] font-medium border backdrop-blur-md flex items-center gap-2"
-          style={{
-            marginTop: 'var(--safe-top)',
-            backgroundColor: 'color-mix(in srgb, var(--surface) 92%, transparent)',
-            borderColor: 'var(--border-strong)',
-            color: 'var(--text-muted)',
-          }}
-        >
-          <Sparkles className="w-3.5 h-3.5 animate-pulse" style={{ color: 'var(--brand)' }} />
-          <span>
-            正在整理书内搜索 ({indexingStatus.done}/{indexingStatus.total})…
-          </span>
-        </div>
-      )}
+          {/* T9: Background search index progress pill */}
+          {indexingStatus?.active && (
+            <div
+              className="pointer-events-auto max-w-[92vw] px-3.5 py-1.5 rounded-full text-[11px] font-medium border backdrop-blur-md flex items-center gap-2"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--surface) 92%, transparent)',
+                borderColor: 'var(--border-strong)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              <Sparkles className="w-3.5 h-3.5 animate-pulse" style={{ color: 'var(--brand)' }} />
+              <span>
+                正在整理书内搜索 ({indexingStatus.done}/{indexingStatus.total})…
+              </span>
+            </div>
+          )}
 
-      {toastMessage && (
-        <div
-          className="fixed top-6 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-full text-xs font-medium backdrop-blur-xl pop-reward"
-          style={{
-            marginTop: 'var(--safe-top)',
-            backgroundColor: 'color-mix(in srgb, var(--text) 92%, transparent)',
-            color: 'var(--surface)',
-            boxShadow: '0 8px 24px -6px rgba(24, 24, 27, 0.25)',
-          }}
-        >
-          {toastMessage}
+          {toastMessage && (
+            <div
+              className="pointer-events-auto max-w-[92vw] px-4 py-2 rounded-full text-xs font-medium backdrop-blur-xl pop-reward text-center"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--text) 92%, transparent)',
+                color: 'var(--surface)',
+                boxShadow: '0 8px 24px -6px rgba(24, 24, 27, 0.25)',
+              }}
+            >
+              {toastMessage}
+            </div>
+          )}
         </div>
       )}
     </>
@@ -979,9 +986,13 @@ export default function App() {
         hidden={isImmersive || tab === 'reader'}
       />
 
-      {ready && usageMode === 'local' && !cloudLoggedIn && !localBannerDismissed && tab !== 'reader' && (
+      {ready &&
+        usageMode === 'local' &&
+        !cloudLoggedIn &&
+        !localBannerDismissed &&
+        !isFullViewportSpace && (
         <div
-          className="fixed left-1/2 -translate-x-1/2 z-40 max-w-[92vw] px-3.5 py-2 rounded-full text-[11px] flex items-center gap-2.5 backdrop-blur-md"
+          className="fixed left-1/2 -translate-x-1/2 z-20 max-w-[92vw] px-3.5 py-2 rounded-full text-[11px] flex items-center gap-2.5 backdrop-blur-md"
           style={{
             bottom: 'var(--dock-clearance)',
             backgroundColor: 'color-mix(in srgb, var(--surface) 94%, transparent)',

@@ -1572,10 +1572,10 @@ export default function Bookshelf3DCarousel({
       {/* Naoshima Museum Natural Clerestory Window Sunlight Projection */}
       <div className="gallery-window-light" aria-hidden="true" />
 
-      {/* Editorial Top Horizontal Title Rail (left faded · center crisp serif · right faded) */}
+      {/* Editorial Top Horizontal Title Rail (clears floating Import pill on mobile/Split View) */}
       <div
-        className="absolute top-0 inset-x-0 z-20 px-4 sm:px-10 flex items-baseline justify-between gap-4 sm:gap-6 pointer-events-none"
-        style={{ paddingTop: 'max(var(--safe-top), 18px)' }}
+        className="absolute top-[52px] md:top-0 inset-x-0 z-20 px-5 sm:px-10 md:px-12 flex items-baseline justify-between gap-4 sm:gap-6 pointer-events-none"
+        style={{ paddingTop: 'max(var(--safe-top), 14px)' }}
       >
         <button
           type="button"

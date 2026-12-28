@@ -3271,23 +3271,16 @@ export const InspirationCanvas = forwardRef<
         >
           <Compass className="w-3.5 h-3.5" />
         </button>
-        {isPhonePortrait && (
+        {isPhonePortrait && !landscapeActive && (
           <button
             type="button"
             onClick={toggleLandscape}
             className="hit-expand h-7 px-2 rounded-full hover:bg-[var(--surface-2)] inline-flex items-center justify-center gap-1"
-            title={landscapeActive ? '退出横屏' : '横屏浏览'}
-            aria-label={landscapeActive ? '退出横屏' : '横屏浏览'}
-            style={
-              landscapeActive ? { backgroundColor: 'var(--text)', color: 'var(--surface)' } : undefined
-            }
+            title="横屏浏览"
+            aria-label="横屏浏览"
           >
-            {landscapeActive ? (
-              <Minimize2 className="w-3.5 h-3.5" />
-            ) : (
-              <Smartphone className="w-3.5 h-3.5" />
-            )}
-            <span className="text-[10px]">{landscapeActive ? '退出' : '横屏'}</span>
+            <Smartphone className="w-3.5 h-3.5" />
+            <span className="text-[10px]">横屏</span>
           </button>
         )}
       </div>

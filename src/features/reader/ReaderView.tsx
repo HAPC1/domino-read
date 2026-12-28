@@ -2999,7 +2999,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
       {/* ==================================================================== */}
       {/* Crisp 1-Row Floating Highlight Capsule (on text selection)           */}
       {/* ==================================================================== */}
-      {selectedQuote && !showNoteComposer && (
+      {selectedQuote && !showNoteComposer && !showHud && (
         <div
           className="fixed bottom-8 left-1/2 -translate-x-1/2 z-40 px-2.5 py-2 rounded-full border backdrop-blur-2xl flex items-center gap-1.5 shadow-xl max-w-[calc(100vw-20px)] overflow-x-auto no-scrollbar"
           style={{
@@ -3305,13 +3305,13 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
               {book.title}
             </span>
 
-            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <button
                 type="button"
                 onClick={() => void handleToggleBookmark()}
                 aria-label={existingPageBookmark ? '移除书签' : '添加书签'}
                 title={existingPageBookmark ? '移除当前页书签' : '为当前页添加书签'}
-                className="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0 hover:bg-[var(--surface-2)] transition"
+                className="hit-expand w-9 h-9 rounded-full inline-flex items-center justify-center shrink-0 hover:bg-[var(--surface-2)] transition"
                 style={{
                   color: existingPageBookmark ? 'var(--tint-butter-ink)' : 'var(--text)',
                   backgroundColor: existingPageBookmark
@@ -3333,7 +3333,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
                   playDominoClack(2);
                 }}
                 aria-label="触屏批注模式"
-                className="px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1 transition whitespace-nowrap shrink-0"
+                className="min-h-[36px] px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1 transition whitespace-nowrap shrink-0"
                 style={{
                   backgroundColor: annotateMode
                     ? 'var(--tint-matcha-soft)'
@@ -3351,23 +3351,9 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
                   setShowHud(false);
                 }}
                 aria-label="书内搜索"
-                className="w-8 h-8 rounded-full inline-flex items-center justify-center shrink-0 hover:bg-[var(--surface-2)] transition"
+                className="hit-expand w-9 h-9 rounded-full inline-flex items-center justify-center shrink-0 hover:bg-[var(--surface-2)] transition"
               >
                 <Search className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => openSmartAI(undefined, 'right')}
-                aria-label="打开 AI 伴读"
-                className="px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0"
-                style={{
-                  backgroundColor: 'var(--tint-lilac-soft)',
-                  color: 'var(--tint-lilac-ink)',
-                }}
-              >
-                <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden sm:inline">AI 伴读</span>
-                <span className="sm:hidden">AI</span>
               </button>
             </div>
           </div>
