@@ -529,9 +529,15 @@ export function Domino3DStage({
     startReset: () => void;
     setPreset: (preset: 'iso' | 'overhead') => void;
   } | null>(null);
+  const lastHandledToppleRef = useRef(0);
+  const toppleTriggerRef = useRef(toppleTrigger);
+  toppleTriggerRef.current = toppleTrigger;
 
   useEffect(() => {
-    if (toppleTrigger > 0) controllerRef.current?.startTopple();
+    if (toppleTrigger > 0 && toppleTrigger !== lastHandledToppleRef.current && controllerRef.current) {
+      lastHandledToppleRef.current = toppleTrigger;
+      controllerRef.current.startTopple();
+    }
   }, [toppleTrigger]);
 
   useEffect(() => {
@@ -1025,6 +1031,7 @@ export function Domino3DStage({
         wakeLoop();
       },
       setPreset: (preset) => {
+        if (animMode === 'toppling') return;
         animMode = 'idle';
         activePreset = preset;
         onCameraModeChangeRef.current?.(preset);
@@ -1046,6 +1053,12 @@ export function Domino3DStage({
         wakeLoop();
       },
     };
+
+    // If topple was triggered right as lazy Domino3DStage mounted, start it now that WebGL is ready
+    if (toppleTriggerRef.current > 0 && toppleTriggerRef.current !== lastHandledToppleRef.current) {
+      lastHandledToppleRef.current = toppleTriggerRef.current;
+      controllerRef.current.startTopple();
+    }
 
     // Locked-angle interaction (hover elevation + click tile; NO free dragging/zooming)
     const raycaster = new THREE.Raycaster();

@@ -47,7 +47,6 @@ export function CloudConflictModal({
     markCloudSynced,
     resetCloudState,
     setCloudOverBudget,
-    setIndexingStatus,
     applySyncedSettings,
   } = useAppStore();
   const [busyAction, setBusyAction] = useState<'pull' | 'push' | null>(null);
@@ -103,9 +102,8 @@ export function CloudConflictModal({
           (done, total, title) => {
             setHydrateHint(`正在下载正文 (${done}/${total})《${title}》`);
           },
-          (done, total, title) => {
-            setIndexingStatus(done < total ? { active: true, done, total, title } : null);
-          },
+          undefined,
+          { skipIndex: true },
         );
         markCloudSynced({
           cloud_rev: snap.cloud_rev,

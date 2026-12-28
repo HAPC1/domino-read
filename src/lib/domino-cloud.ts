@@ -71,11 +71,16 @@ export function createAITurnId(prefix = "chat"): string {
 }
 
 const memoryStorage = new Map<string, string>();
+let localStorageWritable = true;
 
 function safeStorageGet(key: string): string | null {
+  if (!localStorageWritable) {
+    return memoryStorage.get(key) ?? null;
+  }
   try {
     return typeof localStorage !== "undefined" ? localStorage.getItem(key) : (memoryStorage.get(key) ?? null);
   } catch {
+    localStorageWritable = false;
     return memoryStorage.get(key) ?? null;
   }
 }
@@ -83,9 +88,13 @@ function safeStorageGet(key: string): string | null {
 function safeStorageSet(key: string, value: string): void {
   memoryStorage.set(key, value);
   try {
-    if (typeof localStorage !== "undefined") localStorage.setItem(key, value);
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(key, value);
+      localStorageWritable = true;
+    }
   } catch {
-    // Restricted WebView / private mode storage fallback
+    // Restricted WebView / private mode / quota-full fallback: read from memoryStorage afterwards
+    localStorageWritable = false;
   }
 }
 
@@ -407,9 +416,12 @@ export class DominoCloud {
     const res = await fetch(this.base + path, { ...init, headers: this.auth(init.headers as Record<string, string>) });
     if (!res.ok) {
       const e = await readError(res);
-      // 登录的 401 是「凭据不对」，不是「登录态过期」，不能顺手清掉已有 token
-      const isAuthEndpoint = path === "/auth/login";
-      if (res.status === 401 && !isAuthEndpoint) this.clearToken();
+      // 登录和注销确认密码错误返回的 401 是「凭据不对」，不是「登录态过期」，不能顺手清掉已有 token
+      const isCredentialCheck =
+        path === "/auth/login" ||
+        path === "/user/delete-account" ||
+        e.code === "INVALID_CREDENTIALS";
+      if (res.status === 401 && !isCredentialCheck) this.clearToken();
       throw new CloudError(res.status, e.code, e.message, e.cloud, e.extra);
     }
     return expectJson ? res.json() : res;
@@ -520,8 +532,9 @@ export class DominoCloud {
     });
 
     let j: { cloud_rev: number; updated_at: number };
-    const gz = rawJson.length > 8192 ? await tryGzipCompress(rawJson) : null;
-    if (gz && gz.byteLength < rawJson.length * 0.92) {
+    const rawUtf8Bytes = new TextEncoder().encode(rawJson).byteLength;
+    const gz = rawUtf8Bytes > 8192 ? await tryGzipCompress(rawJson) : null;
+    if (gz && gz.byteLength < rawUtf8Bytes * 0.92) {
       try {
         j = await this.call("/cloud/snapshot", {
           method: "POST",
@@ -586,8 +599,9 @@ export class DominoCloud {
     const sha = await sha256Hex(text);
     if (await this.hasContent(bookId, sha)) return { uploaded: false, sha256: sha };
     const url = `/books/${encodeURIComponent(bookId)}/content`;
-    const gz = text.length > 16384 ? await tryGzipCompress(text) : null;
-    if (gz && gz.byteLength < text.length * 0.92) {
+    const textUtf8Bytes = new TextEncoder().encode(text).byteLength;
+    const gz = textUtf8Bytes > 16384 ? await tryGzipCompress(text) : null;
+    if (gz && gz.byteLength < textUtf8Bytes * 0.92) {
       try {
         await this.call(url, {
           method: "PUT",
@@ -837,10 +851,12 @@ export class DominoCloud {
       return false;
     };
 
+    let finished = false;
     try {
       for (;;) {
         const { value, done } = await reader.read();
         if (done) {
+          finished = true;
           buffer += decoder.decode();
           if (buffer.trim()) {
             for (const tailLine of buffer.split("\n")) {
@@ -860,6 +876,13 @@ export class DominoCloud {
       }
       return full;
     } finally {
+      if (!finished) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore cancel errors on closed stream
+        }
+      }
       try {
         reader.releaseLock();
       } catch {

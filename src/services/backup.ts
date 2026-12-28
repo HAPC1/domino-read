@@ -217,6 +217,7 @@ export async function importLocalBackup(
           sanitizedBooks.push({
             ...meta,
             chapters: keepLocalChapters ? prev!.chapters : incomingChapters,
+            ragStatus: keepLocalChapters ? prev?.ragStatus : 'pending',
             coverDataUrl:
               sanitizeImageDataUrl(meta.coverDataUrl) ??
               safeCloudCover ??

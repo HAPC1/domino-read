@@ -952,12 +952,18 @@ export default function Bookshelf3DCarousel({
     [books],
   );
 
-  // Keyboard navigation
+  // Keyboard navigation (ignore when any dialog is open or focus is inside an interactive control)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('[role="dialog"]')) {
+        return;
+      }
+      const activeEl = document.activeElement as HTMLElement | null;
       if (
-        document.activeElement &&
-        ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
+        activeEl &&
+        (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(activeEl.tagName) ||
+          activeEl.isContentEditable ||
+          activeEl.getAttribute('role') === 'button')
       ) {
         return;
       }
@@ -1531,9 +1537,10 @@ export default function Bookshelf3DCarousel({
     };
   }, [books, darkMode, goTo, triggerOpenBook, useCssFallback]);
 
-  const activeBook = books[focusedIndex];
-  const prevBook = focusedIndex > 0 ? books[focusedIndex - 1] : null;
-  const nextBook = focusedIndex < books.length - 1 ? books[focusedIndex + 1] : null;
+  const safeIndex = books.length > 0 ? Math.min(Math.max(0, focusedIndex), books.length - 1) : 0;
+  const activeBook = books[safeIndex];
+  const prevBook = safeIndex > 0 ? books[safeIndex - 1] : null;
+  const nextBook = safeIndex < books.length - 1 ? books[safeIndex + 1] : null;
   const isCloudTextPending = Boolean(
     activeBook &&
       (!activeBook.chapters || activeBook.chapters.length === 0) &&
@@ -1550,7 +1557,7 @@ export default function Bookshelf3DCarousel({
       : 0;
 
   if (!activeBook) return null;
-  const activePalette = getBookPalette(activeBook.id, focusedIndex);
+  const activePalette = getBookPalette(activeBook.id, safeIndex);
 
   return (
     <div

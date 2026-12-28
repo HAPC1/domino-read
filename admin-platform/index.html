@@ -549,6 +549,8 @@
         return;
       }
       state.me = { id: caps.user_id, username: caps.username, role: caps.role };
+      state.view = 'stats';
+      document.querySelectorAll('.tab-btn').forEach((x) => x.classList.toggle('active', x.dataset.view === 'stats'));
       $('#loginPass').value = '';
       showApp();
       await loadView('stats');
@@ -580,29 +582,43 @@
   });
 
   /* ---------------- views ---------------- */
+  let viewReqSeq = 0;
   async function loadView(view, silent = false) {
+    const seq = ++viewReqSeq;
     const root = $('#viewRoot');
     if (!silent) root.innerHTML = `<div class="card empty">加载中…</div>`;
     try {
       if (view === 'stats') {
         const s = await api('/admin/stats');
+        if (seq !== viewReqSeq || state.view !== view) return;
         state.stats = s;
         renderStats();
       } else if (view === 'users') {
         const res = await api('/admin/users?' + new URLSearchParams({ q: state.query, limit: String(state.usersPageSize), offset: String(state.usersOffset) }).toString());
-        state.users = res.users || [];
-        state.usersTotal = res.total || 0;
+        if (seq !== viewReqSeq || state.view !== view) return;
+        const users = res.users || [];
+        const total = res.total || 0;
+        // If deleting the last item on page 2+ leaves an empty page, snap back to the last valid page
+        if (state.usersOffset > 0 && users.length === 0 && total > 0) {
+          state.usersOffset = Math.max(0, Math.floor((total - 1) / state.usersPageSize) * state.usersPageSize);
+          return loadView('users', silent);
+        }
+        state.users = users;
+        state.usersTotal = total;
         renderUsers();
       } else if (view === 'settings') {
         const cfg = await api('/admin/settings');
+        if (seq !== viewReqSeq || state.view !== view) return;
         state.settings = cfg;
         renderSettings();
       } else if (view === 'audit') {
         const res = await api('/admin/audit-logs?limit=100');
+        if (seq !== viewReqSeq || state.view !== view) return;
         state.logs = res.logs || [];
         renderAudit();
       }
     } catch (err) {
+      if (seq !== viewReqSeq || state.view !== view) return;
       if (err.status === 401) return;
       root.innerHTML = `<div class="card error-box" style="padding:14px">加载失败：${esc(err.message || '未知错误')}</div>`;
     }
@@ -644,8 +660,8 @@
             <div class="user-actions" data-user-id="${esc(u.id)}">
               <button class="btn btn-sm" data-act="quota" type="button">调整配额</button>
               <button class="btn btn-sm" data-act="resetpw" type="button">重置密码</button>
-              <button class="btn btn-sm" data-act="role" type="button">${u.role === 'admin' ? '设为普通用户' : '设为管理员'}</button>
-              <button class="btn btn-sm ${u.is_active ? 'btn-danger' : ''}" data-act="active" type="button">${u.is_active ? '停用' : '启用'}</button>
+              ${isSelf ? '' : `<button class="btn btn-sm" data-act="role" type="button">${u.role === 'admin' ? '设为普通用户' : '设为管理员'}</button>`}
+              ${isSelf ? '' : `<button class="btn btn-sm ${u.is_active ? 'btn-danger' : ''}" data-act="active" type="button">${u.is_active ? '停用' : '启用'}</button>`}
               ${isSelf ? '' : `<button class="btn btn-sm btn-danger" data-act="delete" type="button">删除</button>`}
             </div>
           </div>
@@ -716,19 +732,21 @@
       const act = btn.dataset.act;
       if (act === 'quota') openQuotaModal(user);
       else if (act === 'resetpw') openResetPwModal(user);
-      else if (act === 'role') void patchUser(user, { role: user.role === 'admin' ? 'user' : 'admin' }, `已将 ${user.username} 设为 ${user.role === 'admin' ? '普通用户' : '管理员'}`);
-      else if (act === 'active') void patchUser(user, { is_active: !user.is_active }, user.is_active ? `已停用 ${user.username}` : `已启用 ${user.username}`);
+      else if (act === 'role') void patchUser(user, { role: user.role === 'admin' ? 'user' : 'admin' }, `已将 ${user.username} 设为 ${user.role === 'admin' ? '普通用户' : '管理员'}`, btn);
+      else if (act === 'active') void patchUser(user, { is_active: !user.is_active }, user.is_active ? `已停用 ${user.username}` : `已启用 ${user.username}`, btn);
       else if (act === 'delete') openDeleteModal(user);
     });
   }
 
-  async function patchUser(user, patch, okMsg) {
+  async function patchUser(user, patch, okMsg, btn) {
+    if (btn) btn.disabled = true;
     try {
       await api('/admin/users/' + encodeURIComponent(user.id), { method: 'PATCH', body: patch });
       if (okMsg) toast(okMsg);
       await loadView('users', true);
     } catch (err) {
       toast(err.message || '操作失败');
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -789,9 +807,9 @@
           body: {
             register_enabled: $('#cfg_register').checked,
             allow_byok: $('#cfg_byok').checked,
-            max_users: Math.max(0, Number($('#cfg_max_users').value) || 0),
-            default_ai_daily_limit: Math.max(0, Number($('#cfg_ai_limit').value) || 0),
-            default_max_content_bytes: Math.max(0, Number($('#cfg_storage_mb').value) || 0) * 1024 * 1024,
+            max_users: Math.max(0, Math.round(Number($('#cfg_max_users').value) || 0)),
+            default_ai_daily_limit: Math.max(0, Math.round(Number($('#cfg_ai_limit').value) || 0)),
+            default_max_content_bytes: Math.max(0, Math.round((Number($('#cfg_storage_mb').value) || 0) * 1024 * 1024)),
             default_ai_model: $('#cfg_default_model').value.trim(),
             allowed_models: models,
           },
@@ -833,6 +851,9 @@
 
   function renderAudit() {
     const actions = Array.from(new Set(state.logs.map((l) => l.action)));
+    if (state.auditFilterAction !== 'all' && !actions.includes(state.auditFilterAction)) {
+      state.auditFilterAction = 'all';
+    }
     const opts = ['<option value="all">全部操作</option>']
       .concat(actions.map((a) => `<option value="${esc(a)}" ${state.auditFilterAction === a ? 'selected' : ''}>${esc(actionLabel(a))}</option>`))
       .join('');
@@ -883,20 +904,27 @@
       </div>`);
     $('#mCancel').addEventListener('click', closeModal);
     $('#mSave').addEventListener('click', async () => {
+      const btn = $('#mSave');
+      const errEl = $('#mErr');
+      errEl.classList.add('hidden');
       const quotaRaw = $('#mQuota').value.trim();
       const aiRaw = $('#mAi').value.trim();
       const maxBytes = quotaRaw === '' ? null : Math.max(0, Math.round(Number(quotaRaw) * 1024 * 1024));
       const aiLimit = aiRaw === '' ? null : Math.max(0, Math.round(Number(aiRaw)));
       if (Number.isNaN(maxBytes) || Number.isNaN(aiLimit)) {
-        const errEl = $('#mErr'); errEl.textContent = '请输入有效数字（留空表示沿用全局默认）'; errEl.classList.remove('hidden');
+        errEl.textContent = '请输入有效数字（留空表示沿用全局默认）'; errEl.classList.remove('hidden');
         return;
       }
+      btn.disabled = true; btn.textContent = '保存中…';
       try {
         await api('/admin/users/' + encodeURIComponent(user.id), { method: 'PATCH', body: { max_content_bytes: maxBytes, ai_daily_limit: aiLimit } });
         closeModal();
         toast(`已更新 ${user.username} 的配额`);
         await loadView('users', true);
-      } catch (err) { toast(err.message || '更新配额失败'); }
+      } catch (err) {
+        errEl.textContent = err.message || '更新配额失败'; errEl.classList.remove('hidden');
+        btn.disabled = false; btn.textContent = '保存';
+      }
     });
   }
 
@@ -917,16 +945,23 @@
       </div>`);
     $('#mCancel').addEventListener('click', closeModal);
     $('#mSave').addEventListener('click', async () => {
+      const btn = $('#mSave');
+      const errEl = $('#mErr');
+      errEl.classList.add('hidden');
       const pw = $('#mPw').value;
       if (pw.length < 8 || pw.length > 128) {
-        const errEl = $('#mErr'); errEl.textContent = '新密码长度需 8-128 位'; errEl.classList.remove('hidden');
+        errEl.textContent = '新密码长度需 8-128 位'; errEl.classList.remove('hidden');
         return;
       }
+      btn.disabled = true; btn.textContent = '重置中…';
       try {
         await api('/admin/users/' + encodeURIComponent(user.id) + '/reset-password', { method: 'POST', body: { password: pw } });
         closeModal();
         toast(`已重置 ${user.username} 的密码并吊销旧登录态`);
-      } catch (err) { toast(err.message || '重置失败'); }
+      } catch (err) {
+        errEl.textContent = err.message || '重置失败'; errEl.classList.remove('hidden');
+        btn.disabled = false; btn.textContent = '确认重置';
+      }
     });
   }
 
@@ -1006,11 +1041,15 @@
       </div>`);
     $('#mCancel').addEventListener('click', closeModal);
     $('#mSave').addEventListener('click', async () => {
+      const btn = $('#mSave');
+      const errEl = $('#mErr');
+      errEl.classList.add('hidden');
       const pw = $('#myPw').value;
       if (pw.length < 8 || pw.length > 128) {
-        const errEl = $('#mErr'); errEl.textContent = '新密码长度需 8-128 位'; errEl.classList.remove('hidden');
+        errEl.textContent = '新密码长度需 8-128 位'; errEl.classList.remove('hidden');
         return;
       }
+      btn.disabled = true; btn.textContent = '修改中…';
       try {
         await api('/admin/users/' + encodeURIComponent(state.me.id) + '/reset-password', { method: 'POST', body: { password: pw } });
         closeModal();
@@ -1019,7 +1058,10 @@
         state.me = null;
         showLogin('密码已修改，请用新密码重新登录');
         toast('密码已修改');
-      } catch (err) { toast(err.message || '修改失败'); }
+      } catch (err) {
+        errEl.textContent = err.message || '修改失败'; errEl.classList.remove('hidden');
+        btn.disabled = false; btn.textContent = '确认修改';
+      }
     });
   }
 

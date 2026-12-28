@@ -118,10 +118,13 @@ export function buildReadingNotesMarkdown(input: MarkdownExportInput): string {
     arr.push(h);
     highlightsByDate.set(h.dateKey, arr);
   }
+  const hasStandaloneHighlights = Array.isArray(input.highlights);
   if (snapshots.length > 0) {
     const nonEmpty = snapshots
       .filter((s) => {
-        const dayHl = highlightsByDate.get(s.dateKey) ?? s.highlights ?? [];
+        const dayHl = hasStandaloneHighlights
+          ? (highlightsByDate.get(s.dateKey) ?? [])
+          : (s.highlights ?? []);
         return Boolean(s.headline || dayHl.length > 0 || s.readingWords > 0);
       })
       .sort((a, b) => b.dateKey.localeCompare(a.dateKey));
@@ -129,7 +132,9 @@ export function buildReadingNotesMarkdown(input: MarkdownExportInput): string {
     if (nonEmpty.length > 0) {
       lines.push('## 每日思考卡片档案', '');
       for (const snap of nonEmpty) {
-        const dayHl = highlightsByDate.get(snap.dateKey) ?? snap.highlights ?? [];
+        const dayHl = hasStandaloneHighlights
+          ? (highlightsByDate.get(snap.dateKey) ?? [])
+          : (snap.highlights ?? []);
         lines.push(`### ${snap.dateKey} · ${escapeYaml(snap.headline || '当日阅读记录')}`);
         lines.push(`- 当日阅读：${snap.readingWords} 字`);
         for (const h of dayHl) {

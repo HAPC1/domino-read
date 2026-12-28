@@ -182,16 +182,32 @@ function createCombinedSignal(
   };
 }
 
-export function canUseAI(config: AIConfig): boolean {
+class AIRequestError extends Error {
+  status?: number;
+  code?: string;
+  nonRetryable: boolean;
+  constructor(message: string, opts?: { status?: number; code?: string; nonRetryable?: boolean }) {
+    super(message);
+    this.name = 'AIRequestError';
+    this.status = opts?.status;
+    this.code = opts?.code;
+    this.nonRetryable = Boolean(opts?.nonRetryable);
+  }
+}
+
+function hasCompleteByokConfig(config: AIConfig, useFastModel = false): boolean {
   return Boolean(
-    (config.apiKey?.trim() && config.baseUrl?.trim() && config.model?.trim()) ||
-      cloud.loggedIn,
+    config.apiKey?.trim() && config.baseUrl?.trim() && resolveTaskModel(config, useFastModel),
   );
+}
+
+export function canUseAI(config: AIConfig): boolean {
+  return hasCompleteByokConfig(config, false) || cloud.loggedIn;
 }
 
 function mapCloudAIError(err: unknown, timedOut: boolean, userAborted: boolean): Error {
   if (userAborted) {
-    return new Error('已停止生成。');
+    return new AIRequestError('已停止生成。', { nonRetryable: true });
   }
   if (timedOut) {
     return new Error('请求超时：云端内置 AI 响应过慢，请稍后重试。');
@@ -199,22 +215,35 @@ function mapCloudAIError(err: unknown, timedOut: boolean, userAborted: boolean):
   if (err instanceof CloudError) {
     if (err.status === 401) {
       aiAuthContext.onUnauthorized();
-      return new Error('登录过期了，请到「设置」重新登录。');
+      return new AIRequestError('登录过期了，请到「设置」重新登录。', {
+        status: 401,
+        code: err.code,
+        nonRetryable: true,
+      });
     }
     if (err.code === 'AI_RATE_LIMIT') {
-      return new Error('问得太快啦，稍等几秒再试。');
+      return new AIRequestError('问得太快啦，稍等几秒再试。', {
+        status: 429,
+        code: err.code,
+        nonRetryable: true,
+      });
     }
     if (err.code === 'AI_DAILY_LIMIT') {
       const caps = aiAuthContext.getCapabilities();
       const canByok = Boolean(caps?.features?.allow_byok || caps?.features?.is_admin);
-      return new Error(
+      return new AIRequestError(
         canByok
           ? '今天的 AI 次数用完啦，明天 00:00 会恢复，也可以在设置里填自己的模型接口。'
           : '今天的 AI 次数用完啦，明天 00:00 会自动恢复；需要更多可以找管理员。',
+        { status: 429, code: err.code, nonRetryable: true },
       );
     }
     if (err.status === 429) {
-      return new Error(err.message || '问得太快啦，稍后再试。');
+      return new AIRequestError(err.message || '问得太快啦，稍后再试。', {
+        status: 429,
+        code: err.code,
+        nonRetryable: true,
+      });
     }
     if (err.code === 'AI_EMPTY' || err.code === 'AI_TRUNCATED') {
       return new Error('AI 刚刚走神没说出话，再点一次试试吧。');
@@ -222,16 +251,21 @@ function mapCloudAIError(err: unknown, timedOut: boolean, userAborted: boolean):
     if (err.code === 'AI_NOT_CONFIGURED') {
       const caps = aiAuthContext.getCapabilities();
       const canByok = Boolean(caps?.features?.allow_byok || caps?.features?.is_admin);
-      return new Error(
+      return new AIRequestError(
         canByok
           ? '云端 AI 还没配好，你可以在设置里填自己的模型接口。'
           : '云端 AI 还没配好，请联系管理员开启。',
+        { status: 503, code: err.code, nonRetryable: true },
       );
     }
     if (err.code === 'AI_UPSTREAM' || err.status >= 500) {
       return new Error('云端内置 AI 服务暂时繁忙，请稍后再试。');
     }
-    return new Error(err.message || `云端内置 AI 返回异常 (${err.status})`);
+    return new AIRequestError(err.message || `云端内置 AI 返回异常 (${err.status})`, {
+      status: err.status,
+      code: err.code,
+      nonRetryable: err.status >= 400 && err.status < 500,
+    });
   }
   if (err instanceof Error && err.name === 'AbortError') {
     return new Error('请求已取消或超时。');
@@ -263,7 +297,7 @@ export async function requestChatCompletion(
   externalSignal?: AbortSignal,
   extra?: CompletionExtraOptions,
 ): Promise<string | null> {
-  if (!config.apiKey?.trim()) {
+  if (!hasCompleteByokConfig(config, extra?.useFastModel)) {
     if (!cloud.loggedIn) return null;
     const { signal, cleanup, isTimedOut, isUserAborted } = createCombinedSignal(
       externalSignal,
@@ -307,7 +341,7 @@ export async function requestChatCompletion(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.apiKey}`,
+        Authorization: `Bearer ${config.apiKey.trim()}`,
       },
       body: JSON.stringify({
         model: targetModel,
@@ -325,7 +359,10 @@ export async function requestChatCompletion(
   try {
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      throw new Error(formatHttpError(res.status, errText, collectConfigSecrets(config)));
+      throw new AIRequestError(formatHttpError(res.status, errText, collectConfigSecrets(config)), {
+        status: res.status,
+        nonRetryable: res.status >= 400 && res.status < 500 && res.status !== 408,
+      });
     }
 
     const data = (await res.json()) as {
@@ -384,7 +421,7 @@ export async function requestChatCompletionStream(
     });
   };
 
-  if (!config.apiKey?.trim()) {
+  if (!hasCompleteByokConfig(config, false)) {
     if (!cloud.loggedIn) return null;
     const { signal, cleanup, isTimedOut, isUserAborted } = createCombinedSignal(
       options.signal,
@@ -443,7 +480,7 @@ export async function requestChatCompletionStream(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.apiKey}`,
+        Authorization: `Bearer ${config.apiKey.trim()}`,
       },
       body: JSON.stringify({
         model: targetModel,
@@ -459,9 +496,15 @@ export async function requestChatCompletionStream(
   }
 
   if (!res.ok) {
-    cleanup();
-    const errText = await res.text().catch(() => '');
-    throw new Error(formatHttpError(res.status, errText, collectConfigSecrets(config)));
+    try {
+      const errText = await res.text().catch(() => '');
+      throw new AIRequestError(formatHttpError(res.status, errText, collectConfigSecrets(config)), {
+        status: res.status,
+        nonRetryable: res.status >= 400 && res.status < 500 && res.status !== 408,
+      });
+    } finally {
+      cleanup();
+    }
   }
 
   const contentType = res.headers.get('content-type') || '';
@@ -650,7 +693,8 @@ async function requestStructuredJsonWithRepair<T>(
         } catch (err) {
           if (
             signal?.aborted ||
-            (err instanceof CloudError && (err.status === 401 || err.status === 403 || err.status === 400))
+            (err instanceof AIRequestError && err.nonRetryable) ||
+            (err instanceof CloudError && (err.status === 401 || err.status === 403 || err.status === 400 || err.status === 429))
           ) {
             throw new AbortError(err instanceof Error ? err : new Error(String(err)));
           }
@@ -1140,7 +1184,7 @@ export async function requestEmbeddings(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.apiKey}`,
+        Authorization: `Bearer ${config.apiKey.trim()}`,
       },
       body: JSON.stringify({
         model: config.embeddingModel.trim(),
@@ -1175,6 +1219,7 @@ export async function generateChapterOutline(
   chapterTitle: string,
   paragraphs: string[],
   signal?: AbortSignal,
+  turnId?: string,
 ): Promise<ChapterOutlineResult> {
   const cleanParas = paragraphs.map((p) => p.trim()).filter(Boolean);
   const fullText = cleanParas.join('\n');
@@ -1220,7 +1265,7 @@ export async function generateChapterOutline(
     ChapterOutlineSchema,
     35000,
     signal,
-    createAITurnId('outline'),
+    turnId || createAITurnId('outline'),
   );
 
   if (parsed && (parsed.summary || (Array.isArray(parsed.keyPoints) && parsed.keyPoints.length > 0))) {

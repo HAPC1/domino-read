@@ -411,7 +411,14 @@ export const useAppStore = create<AppState>((set) => ({
   setCanvasLandscape: (canvasLandscape) => set({ canvasLandscape }),
   setAIConfig: (aiConfig) => {
     safeSetLocalStorage(AI_CONFIG_KEY, JSON.stringify(aiConfig), 'store.aiConfig');
-    set({ aiConfig });
+    set((s) => {
+      const goalChanged = s.aiConfig.dailyGoal !== aiConfig.dailyGoal;
+      if (goalChanged && cloud.loggedIn) {
+        safeSetLocalStorage(CLOUD_PENDING_KEY, '1', 'store.cloudPending');
+        return { aiConfig, cloudPending: true };
+      }
+      return { aiConfig };
+    });
   },
   addReadingSkill: (skill) =>
     set((s) => {
@@ -427,6 +434,10 @@ export const useAppStore = create<AppState>((set) => ({
         },
       ];
       persistSkills(next);
+      if (cloud.loggedIn) {
+        safeSetLocalStorage(CLOUD_PENDING_KEY, '1', 'store.cloudPending');
+        return { readingSkills: next, cloudPending: true };
+      }
       return { readingSkills: next };
     }),
   toggleCuratedSkill: (skill) => {
@@ -440,11 +451,19 @@ export const useAppStore = create<AppState>((set) => ({
         const next = s.readingSkills.filter((item) => item.id !== skill.id);
         persistSkills(next);
         added = false;
+        if (cloud.loggedIn) {
+          safeSetLocalStorage(CLOUD_PENDING_KEY, '1', 'store.cloudPending');
+          return { readingSkills: next, cloudPending: true };
+        }
         return { readingSkills: next };
       }
       const next = [...s.readingSkills, { ...skill, isBuiltin: true }];
       persistSkills(next);
       added = true;
+      if (cloud.loggedIn) {
+        safeSetLocalStorage(CLOUD_PENDING_KEY, '1', 'store.cloudPending');
+        return { readingSkills: next, cloudPending: true };
+      }
       return { readingSkills: next };
     });
     return added;
@@ -454,11 +473,20 @@ export const useAppStore = create<AppState>((set) => ({
       const next = s.readingSkills.filter((item) => item.id !== id);
       const safeNext = next.length > 0 ? next : DEFAULT_READING_SKILLS;
       persistSkills(safeNext);
+      if (cloud.loggedIn) {
+        safeSetLocalStorage(CLOUD_PENDING_KEY, '1', 'store.cloudPending');
+        return { readingSkills: safeNext, cloudPending: true };
+      }
       return { readingSkills: safeNext };
     }),
   setReadingSkills: (skills) => {
     const safeNext = skills.length > 0 ? skills : DEFAULT_READING_SKILLS;
     persistSkills(safeNext);
+    if (cloud.loggedIn) {
+      safeSetLocalStorage(CLOUD_PENDING_KEY, '1', 'store.cloudPending');
+      set({ readingSkills: safeNext, cloudPending: true });
+      return;
+    }
     set({ readingSkills: safeNext });
   },
   resetLocalPreferences: () => {

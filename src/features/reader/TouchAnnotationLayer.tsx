@@ -242,6 +242,10 @@ export const TouchAnnotationLayer = memo(function TouchAnnotationLayer({
 
   useEffect(() => {
     if (!active) {
+      if (redrawRafRef.current !== null) {
+        window.cancelAnimationFrame(redrawRafRef.current);
+        redrawRafRef.current = null;
+      }
       activePointerIdRef.current = null;
       drawingRef.current = null;
       canvasRectRef.current = null;
@@ -294,6 +298,10 @@ export const TouchAnnotationLayer = memo(function TouchAnnotationLayer({
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (activePointerIdRef.current !== e.pointerId) return;
+    if (redrawRafRef.current !== null) {
+      window.cancelAnimationFrame(redrawRafRef.current);
+      redrawRafRef.current = null;
+    }
     activePointerIdRef.current = null;
     const finished = drawingRef.current;
     drawingRef.current = null;

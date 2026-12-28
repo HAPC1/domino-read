@@ -50,7 +50,7 @@ def check(name, cond, detail=""):
 print("== 1. health & 单人模式注册关闭（免鉴权）==")
 s, b, _ = call("GET", "/health")
 j = json.loads(b)
-check("200 + wal + v1.6.0", s == 200 and j["db"] == "wal" and j["version"] == "v1.6.0", f"{s} {b[:120]}")
+check("200 + wal + v2.0.0", s == 200 and j["db"] == "wal" and j["version"] == "v2.0.0", f"{s} {b[:120]}")
 s, b, _ = call("GET", "/auth/config")
 j = json.loads(b)
 check("auth/config 关闭公开注册", s == 200 and j.get("register_enabled") is False and j.get("max_users") == 1, f"{s} {b[:120]}")

@@ -190,7 +190,10 @@ export function CardsView() {
   const [puzzleLayout, setPuzzleLayout] = useState<'canvas' | 'latest' | 'chapter' | 'topic'>(() =>
     typeof window !== 'undefined' && window.innerWidth < 768 ? 'latest' : 'canvas',
   );
-  const [activePopover, setActivePopover] = useState<'none' | 'add' | 'books' | 'tags' | 'search'>('none');
+  const [activePopover, setActivePopover] = useState<'none' | 'add' | 'books' | 'tags' | 'search' | 'export'>('none');
+  const [savingCard, setSavingCard] = useState(false);
+  const selectedIdRef = useRef<string | null>(null);
+  const filterBookIdRef = useRef<string>('all');
   const [assetPickerOpen, setAssetPickerOpen] = useState(false);
   const [assetPickerTab, setAssetPickerTab] = useState<AssetPickerTab>('books');
 
@@ -209,7 +212,6 @@ export function CardsView() {
       return false;
     }
   });
-  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [selectedPuzzle, setSelectedPuzzle] = useState<Puzzle | null>(null);
   const [editingPuzzle, setEditingPuzzle] = useState(false);
   const [editPuzzleTitle, setEditPuzzleTitle] = useState('');
@@ -778,27 +780,33 @@ export function CardsView() {
     setReflection(card.userReflection);
   }
 
+  selectedIdRef.current = selected?.id ?? null;
+  filterBookIdRef.current = filterBookId;
+
   async function handleDigest() {
     if (!selected || selected.sealed) return;
     const targetCardId = selected.id;
+    const snapWords = selected.readingWords;
+    const snapHighlights = selected.highlights;
+    const snapChat = selected.aiChatSnapshot;
     setDigesting(true);
     try {
       const res = await summarizeDailyThought(
         aiConfig,
-        selected.highlights.map((h) => h.text),
-        selected.aiChatSnapshot,
+        snapHighlights.map((h) => h.text),
+        snapChat,
         createAITurnId('digest'),
       );
-      if (selected?.id !== targetCardId) return;
+      if (selectedIdRef.current !== targetCardId) return;
       if (res) {
         setHeadline(res.headline);
         setSummary(res.summary);
       } else {
         setHeadline(
-          selected.highlights[0]?.text.slice(0, 18) || '今日精读与对话复盘',
+          snapHighlights[0]?.text.slice(0, 18) || '今日精读与对话复盘',
         );
         setSummary(
-          `• 今日累计阅读 ${selected.readingWords} 字，记录 ${selected.highlights.length} 条摘录\n• 与 AI 完成 ${Math.floor(selected.aiChatSnapshot.length / 2)} 轮深度对话`,
+          `• 今日累计阅读 ${snapWords} 字，记录 ${snapHighlights.length} 条摘录\n• 与 AI 完成 ${Math.floor(snapChat.length / 2)} 轮深度对话`,
         );
       }
       showToast('提炼完成，微调后点「保存并封存」就行');
@@ -810,11 +818,12 @@ export function CardsView() {
   }
 
   async function handleSave() {
-    if (!selected) return;
+    if (!selected || savingCard) return;
     if (selected.sealed) {
       showToast('这张卡片已经封存啦，标题、摘要和感想已锁定');
       return;
     }
+    setSavingCard(true);
     const snapCopy = selected;
     const savedHeadline = headline.trim() || `${selected.dateKey} 思考卡片`;
     try {
@@ -826,10 +835,12 @@ export function CardsView() {
       });
     } catch (err) {
       showToast(err instanceof Error ? err.message : '保存失败');
+      setSavingCard(false);
       return;
     }
     setSelected(null);
     await loadAll();
+    setSavingCard(false);
     showToast('今日思考卡片已封存');
 
     // Async User RAG preference distillation on daily settlement (with single turn_id)
@@ -924,7 +935,7 @@ export function CardsView() {
         book.title,
         bookPuzzles,
       );
-      if (filterBookId !== targetBookId) return;
+      if (filterBookIdRef.current !== targetBookId) return;
       setBookSummaryDraft(res);
       showToast('已聚类生成书末大总结，可编辑后保存');
     } catch (err) {
@@ -2082,6 +2093,91 @@ export function CardsView() {
           </div>
         )}
 
+        {/* Export Popover rendered outside overflow-x-auto console bar so it never clips on tablet/desktop */}
+        {viewMode === 'puzzles' && puzzleLayout !== 'canvas' && activePopover === 'export' && (
+          <div
+            className="pointer-events-auto w-56 rounded-2xl border p-1.5 space-y-0.5 backdrop-blur-2xl"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--surface) 96%, transparent)',
+              borderColor: 'var(--border-strong)',
+              boxShadow: 'var(--panel-shadow), var(--rim)',
+            }}
+          >
+            <button
+              type="button"
+              disabled={!bookSummaryDraft.trim()}
+              onClick={() => {
+                const b = books.find((item) => item.id === filterBookId);
+                if (!bookSummaryDraft.trim()) return;
+                downloadMarkdownFile(
+                  `${b?.title || 'book'}-summary.md`,
+                  bookSummaryDraft,
+                );
+                showToast('已导出书末总结 Markdown');
+                setActivePopover('none');
+              }}
+              className="w-full text-left px-2.5 py-2 rounded-xl text-[11.5px] hover:bg-[var(--surface-2)] disabled:opacity-40"
+            >
+              导出书末总结 Markdown
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const allHighlights = cards.flatMap((c) =>
+                  c.highlights
+                    .filter((h) => filterBookId === 'all' || h.bookId === filterBookId)
+                    .map((h) => ({ ...h, dateKey: c.dateKey })),
+                );
+                if (allHighlights.length === 0) {
+                  showToast('当前筛选下没有划线可导出');
+                  return;
+                }
+                const activeBook = books.find((item) => item.id === filterBookId);
+                const md = [
+                  `# 《${activeBook?.title || '全部书籍'}》划线摘录`,
+                  '',
+                  ...allHighlights.map(
+                    (h) => `> ${h.text}\n> —— ${h.dateKey}\n`,
+                  ),
+                ].join('\n');
+                downloadMarkdownFile(
+                  `${activeBook?.title || 'all-books'}-highlights.md`,
+                  md,
+                );
+                showToast(`已导出 ${allHighlights.length} 条划线`);
+                setActivePopover('none');
+              }}
+              className="w-full text-left px-2.5 py-2 rounded-xl text-[11.5px] hover:bg-[var(--surface-2)]"
+            >
+              导出划线 Markdown
+            </button>
+            <button
+              type="button"
+              disabled={filterBookId === 'all'}
+              onClick={() => {
+                const b = books.find((item) => item.id === filterBookId);
+                if (!b) return;
+                const bookPuzzles = puzzles.filter((item) => item.bookId === b.id);
+                const tags = Array.from(new Set(bookPuzzles.flatMap((item) => item.tags)));
+                const exported = exportBookEpiloguePoster({
+                  title: b.title,
+                  author: b.author,
+                  totalChars: b.totalChars,
+                  puzzleCount: bookPuzzles.length,
+                  tags,
+                  summary: bookSummaryDraft,
+                });
+                if (exported) downloadPosterDataUrl(exported.dataUrl, exported.filename);
+                showToast('已生成并下载书籍尾页插画海报 PNG');
+                setActivePopover('none');
+              }}
+              className="w-full text-left px-2.5 py-2 rounded-xl text-[11.5px] hover:bg-[var(--surface-2)] disabled:opacity-40"
+            >
+              导出尾页海报 PNG（先选一本书）
+            </button>
+          </div>
+        )}
+
         {/* Responsive Console Bar: 2 tidy wrapped rows on narrow phones (zero clipping), single fused pill on tablet/desktop */}
         <div
           className="pointer-events-auto flex flex-wrap sm:flex-nowrap items-center justify-center gap-1 px-2 py-1.5 rounded-[22px] sm:rounded-full border backdrop-blur-xl max-w-[96vw] sm:max-w-full sm:overflow-x-auto no-scrollbar"
@@ -2514,96 +2610,19 @@ export function CardsView() {
                 {compactDensity ? '紧凑' : '宽松'}
               </button>
 
-              <div className="relative shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setExportMenuOpen((v) => !v)}
-                  className="px-2 py-1 rounded-full text-[11px] border inline-flex items-center gap-1"
-                  style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-                >
-                  <Download className="w-3 h-3" />
-                  <span>导出</span>
-                </button>
-                {exportMenuOpen && (
-                  <div
-                    className="absolute right-0 bottom-full mb-2 z-50 w-52 rounded-2xl border p-1.5 space-y-0.5 shadow-xl"
-                    style={{ backgroundColor: 'var(--surface)', borderColor: 'var(--border)' }}
-                  >
-                    <button
-                      type="button"
-                      disabled={!bookSummaryDraft.trim()}
-                      onClick={() => {
-                        const b = books.find((item) => item.id === filterBookId);
-                        if (!bookSummaryDraft.trim()) return;
-                        downloadMarkdownFile(
-                          `${b?.title || 'book'}-summary.md`,
-                          bookSummaryDraft,
-                        );
-                        showToast('已导出书末总结 Markdown');
-                        setExportMenuOpen(false);
-                      }}
-                      className="w-full text-left px-2.5 py-2 rounded-xl text-[11.5px] hover:bg-[var(--surface-2)] disabled:opacity-40"
-                    >
-                      导出书末总结 Markdown
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const allHighlights = cards.flatMap((c) =>
-                          c.highlights
-                            .filter((h) => filterBookId === 'all' || h.bookId === filterBookId)
-                            .map((h) => ({ ...h, dateKey: c.dateKey })),
-                        );
-                        if (allHighlights.length === 0) {
-                          showToast('当前筛选下没有划线可导出');
-                          return;
-                        }
-                        const activeBook = books.find((item) => item.id === filterBookId);
-                        const md = [
-                          `# 《${activeBook?.title || '全部书籍'}》划线摘录`,
-                          '',
-                          ...allHighlights.map(
-                            (h) => `> ${h.text}\n> —— ${h.dateKey}\n`,
-                          ),
-                        ].join('\n');
-                        downloadMarkdownFile(
-                          `${activeBook?.title || 'all-books'}-highlights.md`,
-                          md,
-                        );
-                        showToast(`已导出 ${allHighlights.length} 条划线`);
-                        setExportMenuOpen(false);
-                      }}
-                      className="w-full text-left px-2.5 py-2 rounded-xl text-[11.5px] hover:bg-[var(--surface-2)]"
-                    >
-                      导出划线 Markdown
-                    </button>
-                    <button
-                      type="button"
-                      disabled={filterBookId === 'all'}
-                      onClick={() => {
-                        const b = books.find((item) => item.id === filterBookId);
-                        if (!b) return;
-                        const bookPuzzles = puzzles.filter((item) => item.bookId === b.id);
-                        const tags = Array.from(new Set(bookPuzzles.flatMap((item) => item.tags)));
-                        const exported = exportBookEpiloguePoster({
-                          title: b.title,
-                          author: b.author,
-                          totalChars: b.totalChars,
-                          puzzleCount: bookPuzzles.length,
-                          tags,
-                          summary: bookSummaryDraft,
-                        });
-                        if (exported) downloadPosterDataUrl(exported.dataUrl, exported.filename);
-                        showToast('已生成并下载书籍尾页插画海报 PNG');
-                        setExportMenuOpen(false);
-                      }}
-                      className="w-full text-left px-2.5 py-2 rounded-xl text-[11.5px] hover:bg-[var(--surface-2)] disabled:opacity-40"
-                    >
-                      导出尾页海报 PNG（先选一本书）
-                    </button>
-                  </div>
-                )}
-              </div>
+              <button
+                type="button"
+                onClick={() => setActivePopover((p) => (p === 'export' ? 'none' : 'export'))}
+                className="px-2 py-1 rounded-full text-[11px] border inline-flex items-center gap-1 shrink-0"
+                style={{
+                  borderColor: 'var(--border)',
+                  backgroundColor: activePopover === 'export' ? 'var(--surface-2)' : 'transparent',
+                  color: activePopover === 'export' ? 'var(--text)' : 'var(--text-muted)',
+                }}
+              >
+                <Download className="w-3 h-3" />
+                <span>导出</span>
+              </button>
             </>
           ) : null}
 

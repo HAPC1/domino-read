@@ -48,7 +48,14 @@ interface PaperBookAIViewProps {
  * save discussions straight into Puzzles & today's Domino tile.
  */
 export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
-  const { aiConfig, readingSkills, setTab, showToast } = useAppStore();
+  const {
+    aiConfig,
+    readingSkills,
+    setTab,
+    showToast,
+    continuationQuote,
+    setContinuationQuote,
+  } = useAppStore();
   const keyboardOpen = useVirtualKeyboardOpen();
   const [bookTitle, setBookTitle] = useState('');
   const [recentBooks, setRecentBooks] = useState<BookRecord[]>([]);
@@ -71,8 +78,18 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
 
   const abortRef = useRef<AbortController | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
+  const recentBooksRef = useRef<BookRecord[]>([]);
+  recentBooksRef.current = recentBooks;
 
   const activePaperKey = `paper_title:${(bookTitle.trim() || '实体书随记').toLowerCase()}`;
+
+  // Consume cross-view continuationQuote (e.g. "续聊" from canvas ai_chat card)
+  useEffect(() => {
+    if (continuationQuote) {
+      setInput((prev) => (prev ? `${prev}\n${continuationQuote}` : continuationQuote));
+      setContinuationQuote(null);
+    }
+  }, [continuationQuote, setContinuationQuote]);
 
   useEffect(() => {
     void (async () => {
@@ -84,9 +101,11 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
 
   // Isolate active paper chat per book title and exclude already-sealed puzzle turns
   useEffect(() => {
+    let cancelled = false;
     void (async () => {
       const snap = await getOrCreateTodaySnapshot();
-      const matchedBook = recentBooks.find(
+      if (cancelled) return;
+      const matchedBook = recentBooksRef.current.find(
         (b) => b.title.toLowerCase() === (bookTitle.trim() || '实体书随记').toLowerCase(),
       );
       const validBookIds = new Set(
@@ -97,7 +116,10 @@ export function PaperBookAIView({ onWordsUpdated }: PaperBookAIViewProps) {
       );
       setChatHistory(filtered.slice(-16));
     })();
-  }, [activePaperKey, bookTitle, recentBooks]);
+    return () => {
+      cancelled = true;
+    };
+  }, [activePaperKey, bookTitle]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: streamingContent ? 'auto' : 'smooth' });

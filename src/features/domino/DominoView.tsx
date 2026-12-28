@@ -324,11 +324,23 @@ export function DominoView() {
 
     const [linkedById, sameDayPuzzles, snapshot, allBooks] = await Promise.all([
       tile.puzzleIds?.length
-        ? db.puzzles.where('id').anyOf(tile.puzzleIds).toArray()
+        ? db.puzzles
+            .where('id')
+            .anyOf(tile.puzzleIds)
+            .filter((p) => !p.deletedAt)
+            .toArray()
         : Promise.resolve([] as Puzzle[]),
-      db.puzzles.where('dateKey').equals(tile.dateKey).toArray(),
-      db.dailyThoughtSnapshots.where('dateKey').equals(tile.dateKey).first(),
-      db.books.toArray(),
+      db.puzzles
+        .where('dateKey')
+        .equals(tile.dateKey)
+        .filter((p) => !p.deletedAt)
+        .toArray(),
+      db.dailyThoughtSnapshots
+        .where('dateKey')
+        .equals(tile.dateKey)
+        .filter((s) => !s.deletedAt)
+        .first(),
+      db.books.filter((b) => !b.deletedAt).toArray(),
     ]);
 
     const puzzleMap = new Map<string, Puzzle>();
@@ -445,11 +457,21 @@ export function DominoView() {
     const dateKeys = Array.from(new Set(planTiles.map((t) => t.dateKey)));
 
     const [pList, sList, allBooks] = await Promise.all([
-      ids.length > 0 ? db.puzzles.where('id').anyOf(ids).toArray() : Promise.resolve([]),
-      dateKeys.length > 0
-        ? db.dailyThoughtSnapshots.where('dateKey').anyOf(dateKeys).toArray()
+      ids.length > 0
+        ? db.puzzles
+            .where('id')
+            .anyOf(ids)
+            .filter((p) => !p.deletedAt)
+            .toArray()
         : Promise.resolve([]),
-      db.books.toArray(),
+      dateKeys.length > 0
+        ? db.dailyThoughtSnapshots
+            .where('dateKey')
+            .anyOf(dateKeys)
+            .filter((s) => !s.deletedAt)
+            .toArray()
+        : Promise.resolve([]),
+      db.books.filter((b) => !b.deletedAt).toArray(),
     ]);
 
     const pMap = new Map<string, Puzzle>();
@@ -481,7 +503,7 @@ export function DominoView() {
     if (!activePlan || tiles.length === 0 || toppling) return;
     setToppling(true);
 
-    if (stageMode === '3d') {
+    if (stageMode === '3d' && !lowPowerMode) {
       // Launch uninterrupted 3-stage Three.js cinematic camera + physical gravity cascade!
       topplePlanIdRef.current = activePlan.id;
       setHasToppled3D(true);
@@ -659,6 +681,7 @@ export function DominoView() {
             onSelectTile={(t) => void openTileDetail(t)}
             onToppleComplete={() => void handle3DToppleComplete()}
             onWebGLUnavailable={() => {
+              setToppling(false);
               setStageMode('2d');
               showToast('当前设备 WebGL 受限，已自动切换至 2D 骨牌墙');
             }}

@@ -86,8 +86,12 @@ import {
   computeLocalCloudSummary,
   type ConflictState,
   deviceName,
+  downloadAndApplyCloudSnapshot,
+  evaluateSyncResolution,
   formatCloudErrorMessage,
   formatCloudTimestamp,
+  hydrateCloudBooksAfterPull,
+  isLocalDatabaseEmpty,
   syncPendingBookContents,
 } from '../../services/cloudSync';
 import {
@@ -300,12 +304,22 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
     let active = true;
     void cloud
       .status()
-      .then((meta) => {
+      .then(async (meta) => {
         if (!active) return;
         setCloudLoggedIn(true);
         setCloudMeta(meta);
         if (meta.cloud_rev !== cloud.syncedRev) {
-          setCloudHasConflict(true);
+          const localEmpty = await isLocalDatabaseEmpty();
+          if (!active) return;
+          const decision = evaluateSyncResolution({
+            remoteRev: meta.cloud_rev,
+            syncedRev: cloud.syncedRev,
+            localEmpty,
+            cloudPending: useAppStore.getState().cloudPending,
+          });
+          if (decision === 'conflict') {
+            setCloudHasConflict(true);
+          }
         }
       })
       .catch((err) => {
@@ -467,9 +481,29 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
     try {
       const meta = await cloud.status();
       setCloudMeta(meta);
-      if (meta.cloud_rev !== cloud.syncedRev) {
+      const localEmpty = await isLocalDatabaseEmpty();
+      const decision = evaluateSyncResolution({
+        remoteRev: meta.cloud_rev,
+        syncedRev: cloud.syncedRev,
+        localEmpty,
+        cloudPending: useAppStore.getState().cloudPending,
+      });
+      if (decision === 'conflict') {
         setCloudHasConflict(true);
         showToast('发现云端和本机内容不一样，请点「处理冲突」二选一');
+      } else if (decision === 'auto_pull') {
+        showToast('本机为空，正在从云端同步你的书和笔记…');
+        const pulled = await downloadAndApplyCloudSnapshot();
+        if (pulled) {
+          if (pulled.syncedSettings) {
+            useAppStore.getState().applySyncedSettings(pulled.syncedSettings);
+          }
+          markCloudSynced(pulled);
+          void hydrateCloudBooksAfterPull().catch(() => undefined);
+          await onDataChanged();
+          await refreshStats();
+          showToast('已从云端同步最新书架与笔记');
+        }
       } else {
         setCloudHasConflict(false);
         showToast('两边已经是同步的最新状态啦');
@@ -496,10 +530,31 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
         const remote = await cloud.status();
         setCloudMeta(remote);
 
-        if (remote.cloud_rev !== cloud.syncedRev) {
+        const localEmpty = await isLocalDatabaseEmpty();
+        const decision = evaluateSyncResolution({
+          remoteRev: remote.cloud_rev,
+          syncedRev: cloud.syncedRev,
+          localEmpty,
+          cloudPending: useAppStore.getState().cloudPending,
+        });
+        if (decision === 'conflict') {
           setCloudHasConflict(true);
           setConflictState({ local: localSummary, remote });
           return { status: 'conflict' as const };
+        }
+        if (decision === 'auto_pull') {
+          const pulled = await downloadAndApplyCloudSnapshot();
+          if (pulled) {
+            if (pulled.syncedSettings) {
+              useAppStore.getState().applySyncedSettings(pulled.syncedSettings);
+            }
+            markCloudSynced(pulled);
+            void hydrateCloudBooksAfterPull().catch(() => undefined);
+            await onDataChanged();
+            await refreshStats();
+            showToast('已从云端同步最新书架与笔记');
+          }
+          return { status: 'pulled' as const };
         }
 
         const contentRes = await syncPendingBookContents();
@@ -664,6 +719,8 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
       await onDataChanged();
       await refreshStats();
       showToast(`已恢复「${label}」`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '恢复失败，请重试');
     } finally {
       setTrashBusy(false);
     }
@@ -692,6 +749,8 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
       await onDataChanged();
       await refreshStats();
       showToast(`已彻底清理「${label}」`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '彻底清理失败，请重试');
     } finally {
       setTrashBusy(false);
     }
@@ -715,6 +774,8 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
       await onDataChanged();
       await refreshStats();
       showToast(`已清空回收站（彻底清理 ${res.purgedCount} 项）`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '清空回收站失败，请重试');
     } finally {
       setTrashBusy(false);
     }

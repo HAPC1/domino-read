@@ -212,9 +212,13 @@ async function compressIllustrationDataUrl(
     ctx.fillRect(0, 0, w, h);
     ctx.drawImage(img, 0, 0, w, h);
     const out = canvas.toDataURL('image/jpeg', 0.78);
-    return out.startsWith('data:image/jpeg') && out.length <= 220_000
-      ? out
-      : canvas.toDataURL('image/jpeg', 0.58);
+    const result =
+      out.startsWith('data:image/jpeg') && out.length <= 220_000
+        ? out
+        : canvas.toDataURL('image/jpeg', 0.58);
+    canvas.width = 0;
+    canvas.height = 0;
+    return result;
   } catch {
     return undefined;
   }
@@ -269,10 +273,17 @@ async function injectChapterInlineImages(
     const marker = doc.createElement('p');
     marker.textContent = alt ? `[[IMG:${imgId}|${alt}]]` : `[[IMG:${imgId}]]`;
 
-    // Replace SVG wrapper or img element in-place so reading order is preserved
+    // Replace SVG wrapper or img element; if nested inside a block (<p>/<li>/<blockquote>),
+    // insert marker immediately AFTER the enclosing block so surrounding text is never dropped.
     const targetToReplace =
       el.tagName.toLowerCase() === 'image' ? el.closest('svg') || el : el;
-    targetToReplace.replaceWith(marker);
+    const enclosingBlock = targetToReplace.parentElement?.closest(BLOCK_SELECTOR);
+    if (enclosingBlock) {
+      targetToReplace.remove();
+      enclosingBlock.insertAdjacentElement('afterend', marker);
+    } else {
+      targetToReplace.replaceWith(marker);
+    }
   }
 
   return images;
@@ -359,7 +370,7 @@ export async function parseBookFile(file: File): Promise<ParsedBookResult> {
   if (lower.endsWith('.epub')) {
     const { default: JSZip } = await import('jszip');
     const zip = await JSZip.loadAsync(await file.arrayBuffer());
-    const containerXml = await zip.file('META-INF/container.xml')?.async('string');
+    const containerXml = await getZipEntry(zip, 'META-INF/container.xml')?.async('string');
     const opfPath = containerXml?.match(/full-path=["']([^"']+)["']/)?.[1] ?? '';
     const opfDir = opfPath.includes('/')
       ? opfPath.slice(0, opfPath.lastIndexOf('/') + 1)

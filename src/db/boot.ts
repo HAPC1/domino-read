@@ -1,4 +1,4 @@
-import { db } from './schema.ts';
+import { db, runWithoutDirtyTracking } from './schema.ts';
 import { recordDiagnostic } from '../services/storageGuard.ts';
 import type { DailyThoughtSnapshot } from '../types/domino';
 import { createId, formatDateKey } from '../utils/date.ts';
@@ -50,7 +50,19 @@ export async function seedPublicDomainBooks(force = false): Promise<number> {
  * 避免新设备登录云存档同步前混入多余书籍。需要公版书可在「设置」手动恢复。
  */
 export async function ensureSeedData(): Promise<void> {
-  return;
+  // Recover any books left stuck in `ragStatus === 'indexing'` from an interrupted reload/tab close
+  try {
+    const stuck = await db.books.filter((b) => b.ragStatus === 'indexing').toArray();
+    if (stuck.length > 0) {
+      await runWithoutDirtyTracking(async () => {
+        for (const b of stuck) {
+          await db.books.update(b.id, { ragStatus: 'pending' });
+        }
+      });
+    }
+  } catch {
+    // Non-fatal recovery
+  }
 }
 
 export async function getOrCreateTodaySnapshotInTx(): Promise<DailyThoughtSnapshot> {
@@ -58,6 +70,7 @@ export async function getOrCreateTodaySnapshotInTx(): Promise<DailyThoughtSnapsh
   const existing = await db.dailyThoughtSnapshots
     .where('dateKey')
     .equals(today)
+    .filter((s) => !s.deletedAt)
     .first();
   if (existing) return existing;
 
@@ -88,6 +101,7 @@ export async function getOrCreateTodaySnapshot(): Promise<DailyThoughtSnapshot> 
   const existing = await db.dailyThoughtSnapshots
     .where('dateKey')
     .equals(today)
+    .filter((s) => !s.deletedAt)
     .first();
   if (existing) return existing;
   return db.transaction('rw', db.dailyThoughtSnapshots, async () =>

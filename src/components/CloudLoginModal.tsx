@@ -62,8 +62,11 @@ export function CloudLoginModal({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const dialogRef = useModalA11y<HTMLDivElement>(true, onClose);
   const [busy, setBusy] = useState(false);
+  const handleSafeClose = () => {
+    if (!busy) onClose();
+  };
+  const dialogRef = useModalA11y<HTMLDivElement>(open, handleSafeClose);
   const [countdown, startCountdown] = useCountdown();
 
   useEffect(() => {
@@ -143,10 +146,9 @@ export function CloudLoginModal({
               await new Promise((r) => setTimeout(r, 250));
             }
             if (!acquired) {
-              uploadResult = await autoFirstUploadIfCloudEmpty(meta, {
-                readingSkills,
-                dailyGoal: aiConfig.dailyGoal,
-              });
+              // Another tab/foreground sync holds the lock; defer cleanly instead of bypassing lock
+              useAppStore.getState().setCloudPending(true);
+              firstUploadDone = true;
             }
             if (uploadResult?.overBudget) {
               setCloudOverBudget(true);
@@ -224,7 +226,7 @@ export function CloudLoginModal({
         paddingTop: 'max(var(--safe-top), 16px)',
         paddingBottom: 'max(var(--safe-bottom), 16px)',
       }}
-      onClick={onClose}
+      onClick={handleSafeClose}
     >
       <div
         className="w-full max-w-md rounded-[28px] p-5 sm:p-6 space-y-5 shadow-2xl max-h-[92dvh] overflow-y-auto modal-sheet-in"
@@ -262,8 +264,9 @@ export function CloudLoginModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
-            className="w-8 h-8 rounded-full flex items-center justify-center transition-opacity hover:opacity-80"
+            disabled={busy}
+            onClick={handleSafeClose}
+            className="w-8 h-8 rounded-full flex items-center justify-center transition-opacity hover:opacity-80 disabled:opacity-40"
             style={{
               backgroundColor: 'var(--surface-2)',
               color: 'var(--text-muted)',

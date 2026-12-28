@@ -73,7 +73,6 @@ def hash_password(password: str, salt: bytes | None = None) -> str:
 def conn() -> sqlite3.Connection:
     c = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
     c.row_factory = sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA busy_timeout=15000")
     c.execute("PRAGMA foreign_keys=ON")
     return c
@@ -103,6 +102,7 @@ def new_invite() -> str:
 def cmd_init(_args) -> None:
     c = conn()
     try:
+        c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
         for stmt in MIGRATIONS:
             try:
@@ -169,7 +169,7 @@ def cmd_set_password(args) -> None:
     c = conn()
     try:
         c.execute("BEGIN IMMEDIATE")
-        cur = c.execute("UPDATE users SET password_hash = ? WHERE username = ?",
+        cur = c.execute("UPDATE users SET password_hash = ?, invite_code = '' WHERE username = ?",
                         (hash_password(new_pw), name))
         if cur.rowcount == 0:
             c.execute("ROLLBACK")
@@ -247,14 +247,33 @@ def cmd_list_users(_args) -> None:
 
 def cmd_rotate_invite(args) -> None:
     invite = new_invite()
+    name = args.username.strip().lower()
     c = conn()
-    cur = c.execute("UPDATE users SET invite_code = ? WHERE username = ?",
-                    (invite, args.username.strip().lower()))
-    c.close()
-    if cur.rowcount == 0:
-        print("没有这个用户", file=sys.stderr)
-        sys.exit(1)
-    print(f"新邀请码 = {invite}")
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        cur = c.execute(
+            "UPDATE users SET invite_code = ?, password_hash = NULL WHERE username = ?",
+            (invite, name),
+        )
+        if cur.rowcount == 0:
+            c.execute("ROLLBACK")
+            print("没有这个用户", file=sys.stderr)
+            sys.exit(1)
+        c.execute(
+            "UPDATE api_tokens SET revoked_at = ? WHERE revoked_at IS NULL AND user_id ="
+            " (SELECT id FROM users WHERE username = ?)",
+            (int(time.time()), name),
+        )
+        c.execute("COMMIT")
+    except SystemExit:
+        raise
+    except Exception:
+        if c.in_transaction:
+            c.execute("ROLLBACK")
+        raise
+    finally:
+        c.close()
+    print(f"新邀请码 = {invite}（已重置密码并吊销旧登录态）")
 
 
 def cmd_revoke_tokens(args) -> None:

@@ -743,10 +743,35 @@ export async function purgeBookPermanently(
 }
 
 export async function purgePlanPermanently(planId: string): Promise<void> {
-  await db.transaction('rw', [db.readingPlans, db.dominoTiles], async () => {
-    await db.readingPlans.delete(planId);
-    await db.dominoTiles.where('planId').equals(planId).delete();
-  });
+  await db.transaction(
+    'rw',
+    [db.readingPlans, db.dominoTiles, db.canvasNodes, db.canvasEdges],
+    async () => {
+      const tiles = await db.dominoTiles.where('planId').equals(planId).toArray();
+      const tileIds = new Set(tiles.map((t) => t.id));
+      await db.readingPlans.delete(planId);
+      await db.dominoTiles.where('planId').equals(planId).delete();
+
+      if (tileIds.size > 0) {
+        const nodes = await db.canvasNodes.toArray();
+        const orphanNodeIds = new Set(
+          nodes
+            .filter((n) => n.type === 'domino' && n.tileId && tileIds.has(n.tileId))
+            .map((n) => n.id),
+        );
+        if (orphanNodeIds.size > 0) {
+          await db.canvasNodes.bulkDelete(Array.from(orphanNodeIds));
+          const edges = await db.canvasEdges.toArray();
+          const orphanEdgeIds = edges
+            .filter((e) => orphanNodeIds.has(e.fromNodeId) || orphanNodeIds.has(e.toNodeId))
+            .map((e) => e.id);
+          if (orphanEdgeIds.length > 0) {
+            await db.canvasEdges.bulkDelete(orphanEdgeIds);
+          }
+        }
+      }
+    },
+  );
 }
 
 export async function purgeSnapshotPermanently(snapshotId: string): Promise<void> {
@@ -754,7 +779,18 @@ export async function purgeSnapshotPermanently(snapshotId: string): Promise<void
 }
 
 export async function purgeHighlightPermanently(highlightId: string): Promise<void> {
-  await db.highlights.delete(highlightId);
+  await db.transaction('rw', [db.highlights, db.dailyThoughtSnapshots], async () => {
+    await db.highlights.delete(highlightId);
+    // Also scrub from legacy embedded snapshot.highlights arrays so purged highlights never resurrect
+    const snapshots = await db.dailyThoughtSnapshots.toArray();
+    for (const snap of snapshots) {
+      if (Array.isArray(snap.highlights) && snap.highlights.some((h) => h?.id === highlightId)) {
+        await db.dailyThoughtSnapshots.update(snap.id, {
+          highlights: snap.highlights.filter((h) => h?.id !== highlightId),
+        });
+      }
+    }
+  });
 }
 
 export async function emptyTrash(opts?: {
@@ -797,7 +833,11 @@ export async function appendHighlight(
   await db.transaction('rw', [db.dailyThoughtSnapshots, db.highlights], async () => {
     const snap =
       dateKeyOverride && dateKeyOverride !== formatDateKey()
-        ? await db.dailyThoughtSnapshots.where('dateKey').equals(targetDateKey).first()
+        ? await db.dailyThoughtSnapshots
+            .where('dateKey')
+            .equals(targetDateKey)
+            .filter((s) => !s.deletedAt)
+            .first()
         : await getOrCreateTodaySnapshotInTx();
     if (snap && !snap.bookIds.includes(highlight.bookId)) {
       await db.dailyThoughtSnapshots.update(snap.id, {
@@ -968,7 +1008,11 @@ export interface BookHighlightEntry extends HighlightItem {
 export async function getHighlightsByDate(dateKey: string): Promise<HighlightRecord[]> {
   const [tableRows, snap] = await Promise.all([
     db.highlights.where('dateKey').equals(dateKey).toArray(),
-    db.dailyThoughtSnapshots.where('dateKey').equals(dateKey).first(),
+    db.dailyThoughtSnapshots
+      .where('dateKey')
+      .equals(dateKey)
+      .filter((s) => !s.deletedAt)
+      .first(),
   ]);
   const map = new Map<string, HighlightRecord>();
   for (const row of tableRows) {
@@ -1030,6 +1074,7 @@ export async function getHighlightsByBook(
     seen.set(row.id, row);
   }
   for (const snap of snapshots) {
+    if (snap.deletedAt) continue;
     for (const h of snap.highlights ?? []) {
       if (h.bookId === bookId && !seen.has(h.id)) {
         seen.set(h.id, {

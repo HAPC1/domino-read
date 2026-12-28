@@ -119,9 +119,9 @@ export async function parsePdfFile(file: File): Promise<ParsedBookResult> {
   const baseName = file.name.replace(/\.pdf$/i, '');
   const buffer = await file.arrayBuffer();
   const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
-  const pdf = await loadingTask.promise;
 
   try {
+    const pdf = await loadingTask.promise;
     let title = baseName;
   let author = '本地 PDF';
   try {

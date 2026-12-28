@@ -1,3 +1,4 @@
+import { createAITurnId } from '../lib/domino-cloud';
 import { canUseAI, requestChatCompletion } from './ai';
 import { findRelatedCrossBookPuzzles } from './rag';
 import type {
@@ -490,6 +491,8 @@ export async function generateCanvasCollageSuggestions(input: {
           },
         ],
         16000,
+        undefined,
+        { turnId: createAITurnId('canvas') },
       )) ?? '';
     const jsonMatch = rawText.match(/\{[\s\S]*\}/);
     if (!jsonMatch) return { usedAI: false, ...local };

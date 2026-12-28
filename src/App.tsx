@@ -131,6 +131,8 @@ export default function App() {
   const [conflictDismissedForRev, setConflictDismissedForRev] = useState<number | null>(null);
   const [cleaningImages, setCleaningImages] = useState(false);
   const bgSyncRunningRef = useRef(false);
+  const localMutationSeqRef = useRef(0);
+  const refreshStatsRef = useRef<(() => Promise<void>) | null>(null);
 
   const openConflictModal = useCallback(async () => {
     const store = useAppStore.getState();
@@ -202,6 +204,7 @@ export default function App() {
               useAppStore.getState().applySyncedSettings(pulled.syncedSettings);
             }
             useAppStore.getState().markCloudSynced(pulled);
+            void refreshStatsRef.current?.();
             void hydrateCloudBooksAfterPull(undefined, (done, total, title) => {
               useAppStore
                 .getState()
@@ -217,6 +220,7 @@ export default function App() {
           return;
         }
 
+        const seqAtUploadStart = localMutationSeqRef.current;
         const { syncPendingBookContents, buildPreparedCloudSnapshot } = await import(
           './services/cloudSync'
         );
@@ -248,17 +252,23 @@ export default function App() {
           updated_at: res.updated_at,
           summary: prepared.summary,
         });
+        // Preserve cloudPending if the user made new local edits while upload was in flight
+        if (localMutationSeqRef.current !== seqAtUploadStart) {
+          useAppStore.getState().setCloudPending(true);
+        }
         broadcastTabEvent('cloud_synced', { cloudRev: res.cloud_rev });
       });
     } catch (err) {
       if (err instanceof CloudError && err.code === 'CONFLICT_REV') {
         if (err.cloud) useAppStore.getState().setCloudMeta(err.cloud);
         useAppStore.getState().setCloudHasConflict(true);
-      } else if (err instanceof CloudError && err.status === 413) {
+      } else if (err instanceof CloudError && err.status === 413 && err.code !== 'USER_QUOTA_EXCEEDED') {
         useAppStore.getState().setCloudOverBudget(true);
         useAppStore
           .getState()
           .showToast('这次内容太多，没能上传，点「清理大图片」再试试');
+      } else if (err instanceof CloudError && err.code === 'USER_QUOTA_EXCEEDED') {
+        useAppStore.getState().showToast(err.message || '云端空间已满，请先清理不用的书');
       } else if (err instanceof CloudError && err.status === 401) {
         useAppStore.getState().resetCloudState();
       } else {
@@ -271,6 +281,11 @@ export default function App() {
       }
     } finally {
       bgSyncRunningRef.current = false;
+      if (cloud.loggedIn && useAppStore.getState().cloudPending && !useAppStore.getState().cloudHasConflict && !useAppStore.getState().cloudOverBudget) {
+        window.setTimeout(() => {
+          void runForegroundCloudSync(true);
+        }, 600);
+      }
     }
   }, []);
 
@@ -290,6 +305,7 @@ export default function App() {
   useEffect(() => {
     let debounceTimer: number | null = null;
     const unsubscribeMutations = subscribeLocalMutations(() => {
+      localMutationSeqRef.current += 1;
       if (cloud.loggedIn) {
         useAppStore.getState().setCloudPending(true);
         if (debounceTimer !== null) {
@@ -429,6 +445,10 @@ export default function App() {
       setRecentBook(null);
     }
   }, []);
+
+  refreshStatsRef.current = async () => {
+    await Promise.all([refreshTodayWords(), refreshRecentBook()]);
+  };
 
   const triggerThreePreload = useCallback(() => {
     if (useAppStore.getState().lowPowerMode) return;

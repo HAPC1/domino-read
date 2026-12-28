@@ -261,6 +261,8 @@ export const InspirationCanvas = forwardRef<
     dx: number;
     dy: number;
   } | null>(null);
+  const liveStrokeDeltaRef = useRef(liveStrokeDelta);
+  liveStrokeDeltaRef.current = liveStrokeDelta;
 
   useEffect(() => {
     if (!editMode) {
@@ -1509,15 +1511,16 @@ export const InspirationCanvas = forwardRef<
       }
 
       if (act.kind === 'drag_stroke') {
-        if (act.moved && liveStrokeDelta) {
+        const delta = liveStrokeDeltaRef.current;
+        if (act.moved && delta) {
           const orig = strokes.find((s) => s.id === act.strokeId);
           if (orig) {
             onUpsertStroke({
               ...orig,
               points: orig.points.map((pt) => ({
                 ...pt,
-                x: Math.round((pt.x + liveStrokeDelta.dx) * 10) / 10,
-                y: Math.round((pt.y + liveStrokeDelta.dy) * 10) / 10,
+                x: Math.round((pt.x + delta.dx) * 10) / 10,
+                y: Math.round((pt.y + delta.dy) * 10) / 10,
               })),
             });
           }
@@ -2673,8 +2676,7 @@ export const InspirationCanvas = forwardRef<
                 {(selectedNode.type === 'note' ||
                   selectedNode.type === 'quote' ||
                   selectedNode.type === 'puzzle' ||
-                  selectedNode.type === 'frame' ||
-                  selectedNode.type === 'ai_chat') && (
+                  selectedNode.type === 'frame') && (
                   <button
                     type="button"
                     onClick={() =>
@@ -2683,7 +2685,7 @@ export const InspirationCanvas = forwardRef<
                     className="px-2 py-0.5 rounded-full text-[11px] font-medium inline-flex items-center gap-1 hover:bg-[var(--surface-2)] shrink-0"
                     style={
                       isEditingThis
-                        ? { backgroundColor: '#e85d2a', color: '#fff' }
+                        ? { backgroundColor: 'var(--brand)', color: 'var(--brand-ink)' }
                         : undefined
                     }
                     title={isEditingThis ? '完成文字编辑' : '原位编辑文字'}

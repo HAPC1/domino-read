@@ -51,7 +51,7 @@ import {
   type SealedPuzzleCeremony,
 } from '../../components/PuzzleDropSealOverlay';
 import { useVoiceInput } from '../../hooks/useVoiceInput';
-import { db } from '../../db/schema';
+import { db, runWithoutDirtyTracking } from '../../db/schema';
 import {
   appendChatTurns,
   appendHighlight,
@@ -82,7 +82,6 @@ import { cloud, CloudError, rebuildChaptersFromText } from '../../services/cloud
 import { indexBookInBackground, routeAndRetrieve } from '../../services/rag';
 import { playDominoClack, playPageTurnSound } from '../../services/sound';
 import { copyTextSafely } from '../../utils/clipboard';
-import { buildBookChunks } from '../../workers/ragWorker';
 import {
   type PageMode,
   type PaperTheme,
@@ -641,21 +640,16 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
             if (text) {
               const chapters = rebuildChaptersFromText(text, target.cloudChapterManifest);
               const now = Date.now();
+              const targetId = target.id;
               target = { ...target, chapters, ragStatus: 'pending', updatedAt: now };
-              await db.books.update(target.id, {
-                chapters,
-                ragStatus: 'pending',
-                updatedAt: now,
+              await runWithoutDirtyTracking(async () => {
+                await db.books.update(targetId, {
+                  chapters,
+                  ragStatus: 'pending',
+                  updatedAt: now,
+                });
               });
               setBook(target);
-              const targetId = target.id;
-              const chunks = buildBookChunks(targetId, target.chapters);
-              await db.transaction('rw', db.bookChunks, async () => {
-                await db.bookChunks.where('bookId').equals(targetId).delete();
-                if (chunks.length > 0) {
-                  await db.bookChunks.bulkPut(chunks);
-                }
-              });
             } else {
               showToast('这本书云端没有正文，请重新导入文件');
             }
@@ -676,7 +670,12 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
 
       const [hls, pzs] = await Promise.all([
         getHighlightsByBook(target.id),
-        db.puzzles.where('bookId').equals(target.id).reverse().toArray(),
+        db.puzzles
+          .where('bookId')
+          .equals(target.id)
+          .filter((p) => !p.deletedAt)
+          .reverse()
+          .toArray(),
       ]);
       if (useAppStore.getState().activeBookId !== target.id) return;
       setBookHighlights(hls);
@@ -1332,6 +1331,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
         }
         hasRestoredInitialPosRef.current = true;
       } else {
+        container.scrollTop = 0;
         hasRestoredInitialPosRef.current = true;
       }
     });
@@ -1594,6 +1594,9 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
     instantJumpRef.current = true;
     visibleParaAnchorRef.current = null;
     pendingRestoreParaRef.current = null;
+    if (pageMode === 'scroll' && scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+    }
     if (typeof opts?.targetPageIndex === 'number') {
       pendingRestorePageRef.current = targetPage;
       hasRestoredInitialPosRef.current = false;
@@ -2526,6 +2529,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
     };
     let generatedCount = 0;
 
+    const batchTurnId = createAITurnId('outlines');
     try {
       for (let i = 0; i < targets.length; i++) {
         if (controller.signal.aborted) break;
@@ -2540,6 +2544,7 @@ export const ReaderView = memo(function ReaderView({ onWordsUpdated }: ReaderVie
             ch.title,
             ch.paragraphs,
             controller.signal,
+            batchTurnId,
           );
           const outline: BookChapterOutline = {
             chapterId: ch.id,

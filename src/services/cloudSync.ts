@@ -358,7 +358,17 @@ export async function syncPendingBookContents(): Promise<{
     if (!text) continue;
     const prevKey = book.contentKey;
     const prevManifestLen = book.cloudChapterManifest?.length ?? 0;
-    const res = await attachBookTextIfWithinLimit(book, text);
+    let res: { attached: boolean; tooLarge: boolean; byteLength: number };
+    try {
+      res = await attachBookTextIfWithinLimit(book, text);
+    } catch (err) {
+      if (err instanceof CloudError && err.code === 'USER_QUOTA_EXCEEDED') {
+        skippedTooLarge += 1;
+        recordDiagnostic('warn', 'cloud.content', `Book ${book.id} skipped: cloud storage quota exceeded`);
+        continue;
+      }
+      throw err;
+    }
     if (res.tooLarge) {
       skippedTooLarge += 1;
       continue;
@@ -388,12 +398,13 @@ export async function syncPendingBookContents(): Promise<{
  * (books, puzzles, plans, highlights, canvas nodes/edges/strokes, memories).
  */
 export async function isLocalDatabaseEmpty(): Promise<boolean> {
-  const [books, puzzles, plans, highlights, nodes, edges, strokes, memories] =
+  const [books, puzzles, plans, highlights, snapshots, nodes, edges, strokes, memories] =
     await Promise.all([
       db.books.toArray(),
       db.puzzles.toArray(),
       db.readingPlans.toArray(),
       db.highlights.toArray(),
+      db.dailyThoughtSnapshots.toArray(),
       db.canvasNodes.toArray(),
       db.canvasEdges.toArray(),
       db.canvasStrokes.toArray(),
@@ -403,6 +414,15 @@ export async function isLocalDatabaseEmpty(): Promise<boolean> {
   const activePuzzles = puzzles.filter((p) => !p.deletedAt).length;
   const activePlans = plans.filter((p) => !p.deletedAt).length;
   const activeHighlights = highlights.filter((h) => !h.deletedAt).length;
+  const activeSnapshots = snapshots.filter(
+    (s) =>
+      !s.deletedAt &&
+      (s.readingWords > 0 ||
+        (s.aiChatSnapshot?.length ?? 0) > 0 ||
+        Boolean(s.userReflection?.trim()) ||
+        Boolean(s.aiSummary?.trim()) ||
+        (s.highlights?.length ?? 0) > 0),
+  ).length;
   const activeCanvas =
     nodes.filter((n) => !n.deletedAt).length +
     edges.filter((e) => !e.deletedAt).length +
@@ -412,6 +432,7 @@ export async function isLocalDatabaseEmpty(): Promise<boolean> {
     activePuzzles === 0 &&
     activePlans === 0 &&
     activeHighlights === 0 &&
+    activeSnapshots === 0 &&
     activeCanvas === 0 &&
     memories === 0
   );
@@ -577,8 +598,16 @@ export async function buildPreparedCloudSnapshot(
         // Text is stored separately in cloud book_contents; omit full chapter paragraphs in snapshot
         copy.chapters = [];
       } else if (Array.isArray(copy.chapters) && copy.chapters.length > 0) {
-        // Strip local-only EPUB inline illustrations so they never bloat the cloud snapshot
-        copy.chapters = (copy.chapters as BookChapter[]).map(({ images: _omit, ...rest }) => rest);
+        // Strip local-only EPUB inline illustrations; if chapter text is too large for inline snapshot (>512KB),
+        // omit chapters so one oversized/unattached book never bricks cloud metadata & progress sync.
+        const strippedChapters = (copy.chapters as BookChapter[]).map(
+          ({ images: _omit, ...rest }) => rest,
+        );
+        if (utf8ByteLength(JSON.stringify(strippedChapters)) > 512 * 1024) {
+          copy.chapters = [];
+        } else {
+          copy.chapters = strippedChapters;
+        }
       }
       if (
         typeof copy.epilogueImageDataUrl === 'string' &&
@@ -639,6 +668,10 @@ export async function buildPreparedCloudSnapshot(
         if (item.inkAnnotations) {
           delete item.inkAnnotations;
           stripped.push(`book:${String(item.id ?? '?')}:inkAnnotations`);
+        }
+        if (Array.isArray(item.chapters) && item.chapters.length > 0) {
+          item.chapters = [];
+          stripped.push(`book:${String(item.id ?? '?')}:chapters`);
         }
       }
       for (const item of (finalPayload.puzzles as Array<Record<string, unknown>>) ?? []) {
@@ -817,6 +850,7 @@ export async function downloadAndApplyCloudSnapshot(): Promise<DownloadedCloudSn
             sanitizedBooks.push({
               ...b,
               chapters: canKeepLocalChapters ? prev!.chapters : incomingChapters,
+              ragStatus: canKeepLocalChapters ? prev?.ragStatus : 'pending',
               coverDataUrl: safeCover,
               cloudCoverDataUrl:
                 safeCloudCover ?? sanitizeImageDataUrl(prev?.cloudCoverDataUrl),
@@ -1097,12 +1131,18 @@ export async function rebuildMissingBookIndexes(
  * from the cloud snapshot (`chapters.length === 0 && contentKey`), then automatically
  * schedules background book search indexing (T9, concurrency <= 2).
  */
+let activeHydrationPromise: Promise<{ hydrated: number; failed: number; total: number }> | null =
+  null;
+
 export async function hydrateCloudBooksAfterPull(
   onProgress?: (done: number, total: number, title: string) => void,
   onIndexProgress?: (done: number, total: number, title: string) => void,
+  opts?: { skipIndex?: boolean },
 ): Promise<{ hydrated: number; failed: number; total: number }> {
   if (!cloud.loggedIn) return { hydrated: 0, failed: 0, total: 0 };
+  if (activeHydrationPromise) return activeHydrationPromise;
 
+  activeHydrationPromise = (async () => {
   const allBooks = await db.books.toArray();
   const pending = allBooks.filter(
     (b) =>
@@ -1143,6 +1183,7 @@ export async function hydrateCloudBooksAfterPull(
               chapters: rebuilt,
               totalChars,
               lastChapterIndex,
+              ragStatus: 'pending',
             });
           });
           hydrated += 1;
@@ -1165,9 +1206,18 @@ export async function hydrateCloudBooksAfterPull(
   }
 
   // T9: Non-blocking automatic index rebuild for synced books missing bookChunks
-  void rebuildMissingBookIndexes(onIndexProgress).catch(() => undefined);
+  if (!opts?.skipIndex) {
+    void rebuildMissingBookIndexes(onIndexProgress).catch(() => undefined);
+  }
 
   return { hydrated, failed, total };
+  })();
+
+  try {
+    return await activeHydrationPromise;
+  } finally {
+    activeHydrationPromise = null;
+  }
 }
 
 export function formatCloudTimestamp(unixSeconds: number | null | undefined): string {

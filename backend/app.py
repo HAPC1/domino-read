@@ -10,6 +10,7 @@ read.hapc.store /api/v1  ← Caddy reverse_proxy 127.0.0.1:18300
 """
 
 import asyncio
+from collections import OrderedDict
 import gzip
 import hashlib
 import hmac
@@ -69,6 +70,7 @@ AUTH_LOGIN_MAX_PER_WINDOW = int(os.environ.get("AUTH_LOGIN_MAX_PER_WINDOW", "10"
 AUTH_LOGIN_IP_MAX_PER_WINDOW = int(os.environ.get("AUTH_LOGIN_IP_MAX_PER_WINDOW", "60"))
 AUTH_REGISTER_MAX_PER_WINDOW = int(os.environ.get("AUTH_REGISTER_MAX_PER_WINDOW", "3"))
 AUTH_BUCKETS_MAX = 10_000
+TRUST_CF_HEADERS = os.environ.get("TRUST_CF_HEADERS", "0").strip().lower() in ("1", "true", "yes", "on")
 # v2.0：token 可选过期（天）。0 = 永不过期（默认，保持旧行为）。
 TOKEN_TTL_DAYS = int(os.environ.get("TOKEN_TTL_DAYS", "0"))
 
@@ -83,7 +85,6 @@ from schema import MIGRATIONS, SCHEMA
 def db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=15000")
     conn.execute("PRAGMA foreign_keys=ON")
@@ -93,6 +94,7 @@ def db() -> sqlite3.Connection:
 def init_db() -> None:
     conn = db()
     try:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
         # 老库补列。重复执行拋 "duplicate column name"，说明已迁移过，忽略。
         for stmt in MIGRATIONS:
@@ -137,43 +139,45 @@ def verify_password(password: str, stored: str | None) -> bool:
 
 
 _auth_rate_lock = threading.Lock()
-_auth_rate: dict[str, list[float]] = {}
+_auth_rate: OrderedDict[str, list[float]] = OrderedDict()
 
 
 def _client_ip(request: Request) -> str:
     """取限速用的客户端 IP。
 
-    实际链路：浏览器 → Cloudflare → cloudflared → Caddy(:80) → 127.0.0.1:18300。
-
-    1) CF-Connecting-IP：Cloudflare 边缘写入，且会覆盖客户端传来的同名头，不可伪造。
-       只要流量走了 CF，这是最准的。
-    2) 退回 X-Forwarded-For 最右一跳。Caddy 是追加语义，最左边由客户端自填不可信；
-       最右是 Caddy 看到的直连对端。注意：Caddyfile 没配 trusted_proxies 时，
-       经 cloudflared 进来的请求最右会是隧道地址（全员相同）——这是部署层要修的，
-       见 deploy/Caddyfile 的 trusted_proxies 说明。配好后最右一跳 = 真实客户端。
+    仅当直连对端为本机反代（127.0.0.1 / ::1）时采信转发头；
+    CF-Connecting-IP 需显式开启 TRUST_CF_HEADERS=1（防止非 Cloudflare 校内网部署被伪造头绕过限速）。
     """
-    cf = request.headers.get("cf-connecting-ip", "").strip()
-    if cf:
-        return cf[:64]
-    fwd = request.headers.get("x-forwarded-for", "")
-    if fwd:
-        return fwd.split(",")[-1].strip()[:64] or "?"
-    return (request.client.host if request.client else "?")[:64]
+    peer = (request.client.host if request.client else "?")[:64]
+    if peer in ("127.0.0.1", "::1"):
+        if TRUST_CF_HEADERS:
+            cf = request.headers.get("cf-connecting-ip", "").strip()
+            if cf:
+                return cf[:64]
+        fwd = request.headers.get("x-forwarded-for", "")
+        if fwd:
+            return fwd.split(",")[-1].strip()[:64] or peer
+    return peer
 
 
 def auth_rate_limit(request: Request, kind: str, limit: int, scope: str = "") -> None:
     """滑动窗口限速（v2.0 支持加 scope，如用户名）。超限返回 429 + Retry-After。"""
+    if limit <= 0:
+        return
     key = f"{kind}|{scope}|{_client_ip(request)}"
     now = time.monotonic()
     with _auth_rate_lock:
         bucket = _auth_rate.get(key)
         if bucket is None:
             if len(_auth_rate) >= AUTH_BUCKETS_MAX:
-                # 桶满了：整体清扫过期项，防内存被伪造 IP 撑爆
-                for k in [k for k, v in _auth_rate.items() if v[-1] < now - AUTH_WINDOW_SEC]:
+                for k in [k for k, v in _auth_rate.items() if not v or v[-1] < now - AUTH_WINDOW_SEC]:
                     _auth_rate.pop(k, None)
+                while len(_auth_rate) >= AUTH_BUCKETS_MAX:
+                    _auth_rate.popitem(last=False)
             bucket = []
             _auth_rate[key] = bucket
+        else:
+            _auth_rate.move_to_end(key)
         bucket[:] = [ts for ts in bucket if ts > now - AUTH_WINDOW_SEC]
         if len(bucket) >= limit:
             retry = int(bucket[0] + AUTH_WINDOW_SEC - now) + 1
@@ -478,16 +482,23 @@ def _maybe_gunzip(raw: bytes, request: Request, max_out_bytes: int) -> bytes:
 
 async def _json_body(request: Request, limit: int) -> dict:
     raw = await _read_limited(request, limit)
-    raw = _maybe_gunzip(raw, request, limit)
-    if not raw:
-        raise ApiError(400, "BAD_JSON", "请求体为空")
-    try:
-        body = json.loads(raw)
-    except Exception:
-        raise ApiError(400, "BAD_JSON", "请求体不是合法 JSON")
-    if not isinstance(body, dict):
-        raise ApiError(400, "BAD_JSON", "请求体必须是 JSON 对象")
-    return body
+    enc = (request.headers.get("content-encoding") or "").strip().lower()
+
+    def _decode_json() -> dict:
+        data = _maybe_gunzip(raw, request, limit) if enc == "gzip" else raw
+        if not data:
+            raise ApiError(400, "BAD_JSON", "请求体为空")
+        try:
+            body = json.loads(data)
+        except Exception:
+            raise ApiError(400, "BAD_JSON", "请求体不是合法 JSON")
+        if not isinstance(body, dict):
+            raise ApiError(400, "BAD_JSON", "请求体必须是 JSON 对象")
+        return body
+
+    if len(raw) > 65536 or enc == "gzip":
+        return await run_in_threadpool(_decode_json)
+    return _decode_json()
 
 
 # 大请求体串行化：把同一时刻的内存峰值钉在「一份 15MB」而不是 N 份
@@ -612,7 +623,7 @@ def auth_config():
             "limits": {
                 "max_book_bytes": MAX_CONTENT_BYTES,
                 "max_snapshot_bytes": MAX_SNAPSHOT_BYTES,
-                "max_user_content_bytes": MAX_USER_CONTENT_BYTES,
+                "max_user_content_bytes": int(cfg["default_max_content_bytes"]),
                 "ai_max_tokens_cap": AI_MAX_TOKENS_CAP,
             }}
 
@@ -621,9 +632,12 @@ def auth_config():
 async def login(request: Request):
     body = await _json_body(request, 8 * 1024)
     username = str(body.get("username") or "").strip().lower()
-    # 新前端传 password；老前端/老账号传 invite_code。两者都当「凭据」收下，
-    # 由 _login_db 决定用哪种方式校验，这样旧版 PWA 不会被这次升级打断。
-    credential = str(body.get("password") or body.get("invite_code") or "").strip()
+    # 新前端传 password（原样保留首尾空格，与注册/改密一致）；老账号 invite_code 允许 strip。
+    raw_password = body.get("password")
+    if raw_password is not None and raw_password != "":
+        credential = str(raw_password)
+    else:
+        credential = str(body.get("invite_code") or "").strip()
     device = str(body.get("device_name") or "unknown").strip()[:64] or "unknown"
 
     if not username or not credential:
@@ -672,7 +686,7 @@ def _login_db(username: str, credential: str, device: str) -> dict:
 
         conn.execute("BEGIN IMMEDIATE")
         if upgrade_hash:
-            conn.execute("UPDATE users SET password_hash = ? WHERE id = ?",
+            conn.execute("UPDATE users SET password_hash = ?, invite_code = '' WHERE id = ?",
                          (upgrade_hash, user["id"]))
         token = _issue_token(conn, user["id"], device)
         conn.execute("COMMIT")
@@ -720,6 +734,20 @@ def _cloud_event_unsubscribe(user_id: str, q: asyncio.Queue) -> None:
         subs.discard(q)
         if not subs:
             _cloud_event_subs.pop(user_id, None)
+
+
+def _disconnect_user_events(user_id: str) -> None:
+    """停用/重置密码/删号后立即断开该用户所有在线 SSE 连接。"""
+    subs = _cloud_event_subs.get(user_id)
+    if not subs:
+        return
+    for q in list(subs):
+        try:
+            while q.full():
+                q.get_nowait()
+            q.put_nowait(None)
+        except Exception:
+            pass
 
 
 def _notify_cloud_change(
@@ -773,11 +801,14 @@ async def cloud_events(request: Request):
     """SSE：订阅本账号云端存档版本变化。上传成功后由 cloud_snapshot_upload 推送。"""
     user = await require_user_async(request)
     user_id = user["id"]
-    q = _cloud_event_subscribe(user_id)
-    if q is None:
+    existing = _cloud_event_subs.get(user_id)
+    if existing is not None and len(existing) >= _CLOUD_EVENT_MAX_SUBS_PER_USER:
         raise ApiError(429, "TOO_MANY_EVENT_STREAMS", "该账号的实时同步连接数已达上限")
 
     async def event_stream():
+        q = _cloud_event_subscribe(user_id)
+        if q is None:
+            return
         try:
             # 连接建立先补发当前 rev，客户端据此补收断线期间错过的变更
             cur = await run_in_threadpool(_current_cloud_rev, user_id)
@@ -790,6 +821,8 @@ async def cloud_events(request: Request):
                 except asyncio.TimeoutError:
                     yield ": ping\n\n"
                     continue
+                if ev is None:
+                    break
                 yield _sse(ev)
         except asyncio.CancelledError:
             raise
@@ -932,6 +965,10 @@ def _upload_snapshot(user_id: str, expected, force: bool, device: str,
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+    except sqlite3.IntegrityError:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise ApiError(401, "AUTH_INVALID", "登录态无效，请重新登录")
     except Exception:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
@@ -1049,6 +1086,10 @@ def _content_put(user_id: str, book_id: str, digest: str, text: str, size: int) 
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+    except sqlite3.IntegrityError:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise ApiError(401, "AUTH_INVALID", "登录态无效，请重新登录")
     except Exception:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
@@ -1083,37 +1124,37 @@ async def content_put(book_id: str, request: Request, sha256: str | None = None)
         raise ApiError(400, "BAD_REQUEST", "book_id 非法")
 
     async with _HEAVY:
-        raw = await _read_limited(request, MAX_CONTENT_BYTES)
-        raw = _maybe_gunzip(raw, request, MAX_CONTENT_BYTES)
+        raw_in = await _read_limited(request, MAX_CONTENT_BYTES)
 
-    # 二进制文档直接挡掉：塞进 TEXT 列只会变成乱码。
-    # 用黑名单而不是白名单 —— curl --data-binary 默认发 form-urlencoded，
-    # 白名单会误伤合法调用。判定放在读体之后，避免大包体提前响应变成 RST。
-    ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
-    if ctype.startswith(("image/", "audio/", "video/")) or ctype in (
-        "application/epub+zip", "application/pdf", "application/zip",
-        "application/x-zip-compressed", "application/msword",
-    ):
-        raise ApiError(415, "UNSUPPORTED_MEDIA_TYPE",
-                       f"正文只接受纯文本（当前 Content-Type: {ctype}）；"
-                       "EPUB/PDF 请先抽取纯文本再上传")
+        # 二进制文档直接挡掉：塞进 TEXT 列只会变成乱码。
+        ctype = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+        if ctype.startswith(("image/", "audio/", "video/")) or ctype in (
+            "application/epub+zip", "application/pdf", "application/zip",
+            "application/x-zip-compressed", "application/msword",
+        ):
+            raise ApiError(415, "UNSUPPORTED_MEDIA_TYPE",
+                           f"正文只接受纯文本（当前 Content-Type: {ctype}）；"
+                           "EPUB/PDF 请先抽取纯文本再上传")
 
-    if not raw:
-        raise ApiError(400, "EMPTY_CONTENT", "正文为空")
+        def _process_and_store() -> tuple[str, int]:
+            raw = _maybe_gunzip(raw_in, request, MAX_CONTENT_BYTES)
+            if not raw:
+                raise ApiError(400, "EMPTY_CONTENT", "正文为空")
+            digest = hashlib.sha256(raw).hexdigest()
+            if sha256 and sha256.lower() != digest:
+                raise ApiError(400, "SHA_MISMATCH", "正文与声明的 sha256 不一致")
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ApiError(400, "INVALID_ENCODING",
+                               "正文必须是 UTF-8：GBK/GB18030 请先用 TextDecoder('gbk') 转码，"
+                               "EPUB 请先抽取纯文本（二进制不要走这个接口）")
+            size = len(raw)
+            _content_put(user["id"], book_id, digest, text, size)
+            return digest, size
 
-    digest = hashlib.sha256(raw).hexdigest()
-    if sha256 and sha256.lower() != digest:
-        raise ApiError(400, "SHA_MISMATCH", "正文与声明的 sha256 不一致")
-
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        # errors="replace" 会把 GBK 等编码静默改坏，且下载后 sha256 对不上客户端声明值
-        raise ApiError(400, "INVALID_ENCODING",
-                       "正文必须是 UTF-8：GBK/GB18030 请先用 TextDecoder('gbk') 转码，"
-                       "EPUB 请先抽取纯文本（二进制不要走这个接口）")
-    await run_in_threadpool(_content_put, user["id"], book_id, digest, text, len(raw))
-    return {"book_id": book_id, "sha256": digest, "size_bytes": len(raw), "stored": True}
+        digest, size = await run_in_threadpool(_process_and_store)
+    return {"book_id": book_id, "sha256": digest, "size_bytes": size, "stored": True}
 
 
 @app.get("/api/v1/books/{book_id}/content")
@@ -1168,9 +1209,11 @@ async def content_delete(book_id: str, request: Request):
 
 _ai_lock = threading.Lock()
 _ai_usage: dict[str, dict] = {}
-# v2.0：按「提问轮次」去重计费（turn_id -> 首次计费时间戳）
-_ai_turn_seen: dict[str, float] = {}
+# v2.0：按「提问轮次」去重计费（turn_key -> (首次计费时间戳, 本轮已调用次数)），短 TTL + 次数封顶防刷
+_ai_turn_seen: OrderedDict[str, tuple[float, int]] = OrderedDict()
 AI_TURN_CACHE_MAX = 4096
+AI_TURN_TTL_SEC = 600
+AI_MAX_CALLS_PER_TURN = 8
 
 
 def _ai_turn_key(user_id: str, turn_id: str | None) -> str | None:
@@ -1179,29 +1222,19 @@ def _ai_turn_key(user_id: str, turn_id: str | None) -> str | None:
     return f"{user_id}|{_today_key()}|{turn_id}"
 
 
-def _ai_check_quota(user: sqlite3.Row, turn_id: str | None = None) -> None:
-    """v2.0：额度按「提问轮次」计——同一 turn_id 的附带调用（格式修复/提炼/分批总结）不重复扣次数。
-
-    turn_id 为空（旧客户端）时退化为按请求计。
+def _ai_check_quota(user: sqlite3.Row, turn_id: str | None = None) -> bool:
+    """v2.0：额度按「提问轮次」计——同一 turn_id 在短窗口内（10 分钟、最多 8 次附带调用）不重复扣日额度，
+    但每分钟突发限速始终生效。返回 True 表示本次实际扣减了日额度（失败时才可退还）。
     """
     user_id = user["id"]
     is_admin = user["role"] == "admin"
     turn_key = _ai_turn_key(user_id, turn_id)
+    now_ts = time.time()
 
-    if turn_key:
-        with _ai_lock:
-            now_ts = time.time()
-            if len(_ai_turn_seen) > AI_TURN_CACHE_MAX:
-                cutoff = now_ts - 86400
-                for k in [k for k, v in _ai_turn_seen.items() if v < cutoff]:
-                    _ai_turn_seen.pop(k, None)
-            if turn_key in _ai_turn_seen:
-                return  # 同一轮已计过，附带调用直接放行
-
+    # 1) 无论是否复用 turn_id，每分钟突发限速始终生效（防单 turn_id 无限并发刷爆上游）
     if not is_admin and AI_BURST_PER_MIN > 0:
-        now = time.time()
-        day = int(now // 86400)
-        minute = int(now // 60)
+        day = int(now_ts // 86400)
+        minute = int(now_ts // 60)
         with _ai_lock:
             if len(_ai_usage) > 512:
                 for uid in [u for u, v in _ai_usage.items() if v["day"] != day]:
@@ -1216,6 +1249,26 @@ def _ai_check_quota(user: sqlite3.Row, turn_id: str | None = None) -> None:
             if st["min_count"] >= AI_BURST_PER_MIN:
                 raise ApiError(429, "AI_RATE_LIMIT", "请求过于频繁，请稍后再试")
             st["min_count"] += 1
+
+    # 2) 原子预占 turn_key，防止同 turn_id 并发双扣及超窗/超次滥用
+    reserved_new_turn = False
+    if turn_key:
+        with _ai_lock:
+            if len(_ai_turn_seen) >= AI_TURN_CACHE_MAX:
+                cutoff = now_ts - AI_TURN_TTL_SEC
+                for k in [k for k, v in _ai_turn_seen.items() if v[0] < cutoff]:
+                    _ai_turn_seen.pop(k, None)
+                while len(_ai_turn_seen) >= AI_TURN_CACHE_MAX:
+                    _ai_turn_seen.popitem(last=False)
+            prev = _ai_turn_seen.get(turn_key)
+            if prev is not None and (now_ts - prev[0]) <= AI_TURN_TTL_SEC and (is_admin or prev[1] < AI_MAX_CALLS_PER_TURN):
+                _ai_turn_seen[turn_key] = (prev[0], prev[1] + 1)
+                _ai_turn_seen.move_to_end(turn_key)
+                return False  # 同一轮附带调用直接放行，不扣日额度
+            # 新轮次（或超出单轮上限/过期）：先占位，后续若 DB 失败在 except 中释放
+            _ai_turn_seen[turn_key] = (now_ts, 1)
+            _ai_turn_seen.move_to_end(turn_key)
+            reserved_new_turn = True
 
     conn = db()
     try:
@@ -1244,20 +1297,30 @@ def _ai_check_quota(user: sqlite3.Row, turn_id: str | None = None) -> None:
             (user_id, dk, int(time.time())),
         )
         conn.execute("COMMIT")
+        return True
     except ApiError:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
+        if reserved_new_turn and turn_key:
+            with _ai_lock:
+                _ai_turn_seen.pop(turn_key, None)
         raise
+    except sqlite3.IntegrityError:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        if reserved_new_turn and turn_key:
+            with _ai_lock:
+                _ai_turn_seen.pop(turn_key, None)
+        raise ApiError(401, "AUTH_INVALID", "登录态无效，请重新登录")
     except Exception:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
+        if reserved_new_turn and turn_key:
+            with _ai_lock:
+                _ai_turn_seen.pop(turn_key, None)
         raise
     finally:
         conn.close()
-
-    if turn_key:
-        with _ai_lock:
-            _ai_turn_seen[turn_key] = time.time()
 
 
 def _ai_refund(user_id: str, turn_id: str | None = None) -> None:
@@ -1390,7 +1453,7 @@ async def ai_chat(request: Request):
         raise ApiError(400, "BAD_REQUEST", "max_tokens 必须是整数")
     try:
         max_tokens = int(max_tokens) if max_tokens is not None else 2048
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ApiError(400, "BAD_REQUEST", "max_tokens 必须是整数")
     max_tokens = max(1, min(max_tokens, AI_MAX_TOKENS_CAP))
 
@@ -1405,7 +1468,14 @@ async def ai_chat(request: Request):
         # 必须在扣额度之前：否则未配置时每调一次就白扣一次次数
         raise ApiError(503, "AI_NOT_CONFIGURED", "云端 AI 服务未配置")
 
-    await run_in_threadpool(_ai_check_quota, user, turn_id)
+    charged = await run_in_threadpool(_ai_check_quota, user, turn_id)
+    refunded = False
+
+    async def _maybe_refund() -> None:
+        nonlocal refunded
+        if charged and not refunded:
+            refunded = True
+            await run_in_threadpool(_ai_refund, user["id"], turn_id)
 
     payload = {"model": target_model, "messages": messages,
                "max_tokens": max_tokens, "stream": stream}
@@ -1419,34 +1489,40 @@ async def ai_chat(request: Request):
             async with httpx.AsyncClient(timeout=timeout) as client:
                 resp = await client.post(url, json=p, headers=headers)
         except httpx.HTTPError:
-            _ai_refund(user["id"], turn_id)
+            await _maybe_refund()
             raise ApiError(502, "AI_UPSTREAM", "云端 AI 服务暂时不可用")
         if resp.status_code != 200:
-            _ai_refund(user["id"], turn_id)
+            await _maybe_refund()
             raise ApiError(502, "AI_UPSTREAM", "云端 AI 服务暂时不可用")
         try:
-            return resp.json()
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise ValueError("non-dict")
+            return data
         except Exception:
-            _ai_refund(user["id"], turn_id)
+            await _maybe_refund()
             raise ApiError(502, "AI_UPSTREAM", "云端 AI 服务返回异常")
+
+    def _extract_choice(obj: dict) -> tuple[dict, dict, dict]:
+        choices = obj.get("choices")
+        first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        msg = first.get("message") if isinstance(first.get("message"), dict) else {}
+        usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+        return first, msg, usage
 
     if not stream:
         obj = await _call(max_tokens)
-        choice = (obj.get("choices") or [{}])[0]
-        message = choice.get("message") or {}
-        usage = obj.get("usage") or {}
+        choice, message, usage = _extract_choice(obj)
 
         # 推理模型会把预算耗在 reasoning 上导致正文为空：自动放大一次预算重试
         if not (message.get("content") or "") and choice.get("finish_reason") == "length":
             bigger = min(max_tokens * 3, AI_MAX_TOKENS_CAP)
             if bigger > max_tokens:
                 obj = await _call(bigger)
-                choice = (obj.get("choices") or [{}])[0]
-                message = choice.get("message") or {}
-                usage = obj.get("usage") or {}
+                choice, message, usage = _extract_choice(obj)
 
         if not (message.get("content") or "") and choice.get("finish_reason") == "length":
-            _ai_refund(user["id"], turn_id)
+            await _maybe_refund()
             raise ApiError(502, "AI_TRUNCATED",
                            "模型未产出正文（token 预算被推理占用），请重试或调大 max_tokens")
         return {
@@ -1493,7 +1569,7 @@ async def ai_chat(request: Request):
                 if kind == "error":
                     failed = True
                     if not produced:
-                        _ai_refund(user["id"], turn_id)
+                        await _maybe_refund()
                     yield _sse({"error": {"code": "AI_UPSTREAM",
                                           "message": "云端 AI 服务暂时不可用"}})
                     break
@@ -1509,18 +1585,21 @@ async def ai_chat(request: Request):
                     obj = json.loads(data)
                 except Exception:
                     continue
+                if not isinstance(obj, dict):
+                    continue
 
                 # 上游可能把错误塞进 200 的流里：以前会被静默吞掉，客户端只看到空回复
-                if isinstance(obj, dict) and obj.get("error"):
+                if obj.get("error"):
                     failed = True
                     if not produced:
-                        _ai_refund(user["id"], turn_id)
+                        await _maybe_refund()
                     yield _sse({"error": {"code": "AI_UPSTREAM",
                                           "message": "云端 AI 服务暂时不可用"}})
                     break
 
-                choice = (obj.get("choices") or [{}])[0]
-                delta = choice.get("delta") or {}
+                choices = obj.get("choices")
+                choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
                 content = delta.get("content")
                 finish = choice.get("finish_reason")
                 if not content and finish is None:
@@ -1530,7 +1609,7 @@ async def ai_chat(request: Request):
                 elif finish == "length" and not produced:
                     # 全是 reasoning、正文 0 字：明确告诉前端，而不是回一个空气泡
                     failed = True
-                    _ai_refund(user["id"], turn_id)
+                    await _maybe_refund()
                     yield _sse({"error": {"code": "AI_TRUNCATED",
                                           "message": "模型未产出正文（token 预算被推理占用），请重试"}})
                     break
@@ -1553,7 +1632,7 @@ async def ai_chat(request: Request):
         if not produced and not failed:
             # 上游"正常"结束（eof / [DONE]）却一个字正文都没有：
             # 不能默默回一个空气泡，额度也要退回去
-            _ai_refund(user["id"], turn_id)
+            await _maybe_refund()
             yield _sse({"error": {"code": "AI_EMPTY",
                                   "message": "模型没有返回正文，请重试"}})
 
@@ -1661,11 +1740,12 @@ def admin_list_users(request: Request, q: str = "", limit: int = 50, offset: int
     limit = max(1, min(limit, 200))
     offset = max(0, offset)
     dk = _today_key()
-    like = f"%{q.strip().lower()}%" if q.strip() else "%"
+    q_clean = q.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    like = f"%{q_clean}%" if q_clean else "%"
     conn = db()
     try:
         total = conn.execute(
-            "SELECT COUNT(*) FROM users WHERE username LIKE ?",
+            "SELECT COUNT(*) FROM users WHERE username LIKE ? ESCAPE '\\'",
             (like,),
         ).fetchone()[0]
         rows = conn.execute(
@@ -1674,8 +1754,8 @@ def admin_list_users(request: Request, q: str = "", limit: int = 50, offset: int
             "       COALESCE((SELECT SUM(size_bytes) FROM book_contents bc WHERE bc.user_id = u.id), 0) AS used_bytes,"
             "       COALESCE((SELECT count FROM ai_usage_daily ad WHERE ad.user_id = u.id AND ad.date_key = ?), 0) AS ai_today"
             " FROM users u"
-            " WHERE u.username LIKE ?"
-            " ORDER BY u.created_at DESC"
+            " WHERE u.username LIKE ? ESCAPE '\\'"
+            " ORDER BY u.created_at DESC, u.id DESC"
             " LIMIT ? OFFSET ?",
             (dk, like, limit, offset),
         ).fetchall()
@@ -1766,6 +1846,12 @@ async def admin_update_user(user_id: str, request: Request):
         conn = db()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            caller = conn.execute(
+                "SELECT role, is_active FROM users WHERE id = ?", (admin["id"],)
+            ).fetchone()
+            if caller is None or caller["role"] != "admin" or not caller["is_active"]:
+                conn.execute("ROLLBACK")
+                raise ApiError(403, "FORBIDDEN", "当前账号已不具备管理员权限")
             target = conn.execute(
                 "SELECT id, username, role, is_active, max_content_bytes, ai_daily_limit FROM users WHERE id = ?",
                 (user_id,),
@@ -1809,6 +1895,15 @@ async def admin_update_user(user_id: str, request: Request):
                     conn.execute("ROLLBACK")
                     raise ApiError(400, "BAD_REQUEST", "ai_daily_limit 必须是非负整数或 null")
                 new_ai_limit = v
+
+            if target["role"] == "admin" and int(target["is_active"]) == 1 and (new_role != "admin" or new_active == 0):
+                other_admins = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
+                    (user_id,),
+                ).fetchone()[0]
+                if other_admins < 1:
+                    conn.execute("ROLLBACK")
+                    raise ApiError(400, "LAST_ADMIN_PROTECTED", "至少需要保留一位启用中的管理员")
 
             conn.execute(
                 "UPDATE users SET role = ?, is_active = ?, max_content_bytes = ?, ai_daily_limit = ?"
@@ -1858,7 +1953,10 @@ async def admin_update_user(user_id: str, request: Request):
         finally:
             conn.close()
 
-    return await run_in_threadpool(_update)
+    res = await run_in_threadpool(_update)
+    if not res["is_active"]:
+        _disconnect_user_events(user_id)
+    return res
 
 
 @app.post("/api/v1/admin/users/{user_id}/reset-password")
@@ -1881,7 +1979,7 @@ async def admin_reset_password(user_id: str, request: Request):
                 conn.execute("ROLLBACK")
                 raise ApiError(404, "USER_NOT_FOUND", "用户不存在")
             conn.execute(
-                "UPDATE users SET password_hash = ? WHERE id = ?",
+                "UPDATE users SET password_hash = ?, invite_code = '' WHERE id = ?",
                 (pw_hash, user_id),
             )
             conn.execute(
@@ -1902,11 +2000,17 @@ async def admin_reset_password(user_id: str, request: Request):
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
         finally:
             conn.close()
         return {"ok": True}
 
-    return await run_in_threadpool(_reset)
+    res = await run_in_threadpool(_reset)
+    _disconnect_user_events(user_id)
+    return res
 
 
 @app.get("/api/v1/admin/settings")
@@ -2043,8 +2147,14 @@ async def admin_delete_user(user_id: str, request: Request):
         conn = db()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            caller = conn.execute(
+                "SELECT role, is_active FROM users WHERE id = ?", (admin["id"],)
+            ).fetchone()
+            if caller is None or caller["role"] != "admin" or not caller["is_active"]:
+                conn.execute("ROLLBACK")
+                raise ApiError(403, "FORBIDDEN", "当前账号已不具备管理员权限")
             target = conn.execute(
-                "SELECT id, username FROM users WHERE id = ?", (user_id,)
+                "SELECT id, username, role, is_active FROM users WHERE id = ?", (user_id,)
             ).fetchone()
             if target is None:
                 conn.execute("ROLLBACK")
@@ -2052,6 +2162,14 @@ async def admin_delete_user(user_id: str, request: Request):
             if user_id == admin["id"]:
                 conn.execute("ROLLBACK")
                 raise ApiError(400, "CANNOT_DELETE_SELF", "不能删除当前登录的管理员账号")
+            if target["role"] == "admin" and int(target["is_active"]) == 1:
+                other_admins = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
+                    (user_id,),
+                ).fetchone()[0]
+                if other_admins < 1:
+                    conn.execute("ROLLBACK")
+                    raise ApiError(400, "LAST_ADMIN_PROTECTED", "至少需要保留一位启用中的管理员")
             counts = _delete_user_cascade(conn, user_id)
             _audit_log(
                 conn,
@@ -2078,7 +2196,9 @@ async def admin_delete_user(user_id: str, request: Request):
         finally:
             conn.close()
 
-    return await run_in_threadpool(_delete)
+    res = await run_in_threadpool(_delete)
+    _disconnect_user_events(user_id)
+    return res
 
 
 @app.post("/api/v1/user/delete-account")
@@ -2089,18 +2209,20 @@ async def user_delete_account(request: Request):
     password = str(body.get("password") or "")
     if not password:
         raise ApiError(400, "BAD_REQUEST", "需要输入当前密码确认注销")
+    auth_rate_limit(request, "delete_account", AUTH_LOGIN_MAX_PER_WINDOW, scope=user["id"])
 
     def _verify_and_delete():
         conn = db()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            # 在开启写锁之前完成 PBKDF2 校验，避免 24 万轮哈希长时间占用 SQLite 写锁
             row = conn.execute(
-                "SELECT id, username, invite_code, password_hash FROM users WHERE id = ?",
+                "SELECT id, username, role, invite_code, password_hash FROM users WHERE id = ?",
                 (user["id"],),
             ).fetchone()
             if row is None:
-                conn.execute("ROLLBACK")
                 raise ApiError(401, "AUTH_INVALID", "登录态无效")
+            if row["role"] == "admin":
+                raise ApiError(400, "CANNOT_DELETE_SELF", "管理员账号不能自助注销，请先移交权限")
             if row["password_hash"]:
                 matched = verify_password(password, row["password_hash"])
             else:
@@ -2108,8 +2230,18 @@ async def user_delete_account(request: Request):
                     str(row["invite_code"]).encode("utf-8"), password.encode("utf-8")
                 )
             if not matched:
-                conn.execute("ROLLBACK")
                 raise ApiError(401, "INVALID_CREDENTIALS", "密码不正确")
+
+            conn.execute("BEGIN IMMEDIATE")
+            fresh = conn.execute(
+                "SELECT id, role FROM users WHERE id = ?", (user["id"],)
+            ).fetchone()
+            if fresh is None:
+                conn.execute("ROLLBACK")
+                raise ApiError(401, "AUTH_INVALID", "登录态无效")
+            if fresh["role"] == "admin":
+                conn.execute("ROLLBACK")
+                raise ApiError(400, "CANNOT_DELETE_SELF", "管理员账号不能自助注销，请先移交权限")
             counts = _delete_user_cascade(conn, user["id"])
             _audit_log(
                 conn,
@@ -2136,4 +2268,6 @@ async def user_delete_account(request: Request):
         finally:
             conn.close()
 
-    return await run_in_threadpool(_verify_and_delete)
+    res = await run_in_threadpool(_verify_and_delete)
+    _disconnect_user_events(user["id"])
+    return res
