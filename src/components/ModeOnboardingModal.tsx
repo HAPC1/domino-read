@@ -90,6 +90,11 @@ export function ModeOnboardingModal({
                 <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
                   换手机、平板或电脑都能接着读，自带云端 AI 陪你聊书。
                 </p>
+                <ul className="pt-1 space-y-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  <li>· 书架、划线、拼图、画布和打卡自动跨设备同步</li>
+                  <li>· 登录即可直接问 AI，不用自己找密钥</li>
+                  <li>· 两台设备内容不同时，弹出二选一绝不偷偷覆盖</li>
+                </ul>
               </div>
             </div>
           </button>
@@ -118,6 +123,11 @@ export function ModeOnboardingModal({
                 <p className="text-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
                   不用注册，打开就能看书和记笔记；资料只存在当前这台设备里。
                 </p>
+                <ul className="pt-1 space-y-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  <li>· 离线可用全部阅读、划线、画布与打卡功能</li>
+                  <li>· 记得偶尔去「设置」导出备份，换设备也能导入</li>
+                  <li>· 以后再登录云端时，本机内容会安全保留给你选</li>
+                </ul>
               </div>
             </div>
           </button>

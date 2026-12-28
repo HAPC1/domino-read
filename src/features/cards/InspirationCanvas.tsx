@@ -16,6 +16,7 @@ import {
   Copy,
   Eraser,
   ExternalLink,
+  HelpCircle,
   Highlighter,
   Link2,
   MessageSquarePlus,
@@ -221,6 +222,7 @@ export const InspirationCanvas = forwardRef<
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [selectedStrokeId, setSelectedStrokeId] = useState<string | null>(null);
   const [showMoreEditTools, setShowMoreEditTools] = useState(false);
+  const [coachOpen, setCoachOpen] = useState(false);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
   const [pulseNodeId, setPulseNodeId] = useState<string | null>(null);
@@ -1875,7 +1877,7 @@ export const InspirationCanvas = forwardRef<
         transition: 'background-color 0.3s ease',
       }}
     >
-      <CanvasCoach />
+      <CanvasCoach forceOpen={coachOpen} onCloseForce={() => setCoachOpen(false)} />
       {/* GPU-composited infinite dot grid (translate3d instead of full-viewport backgroundPosition repaint) */}
       <div
         aria-hidden="true"
@@ -3281,6 +3283,15 @@ export const InspirationCanvas = forwardRef<
         >
           <Compass className="w-3.5 h-3.5" />
         </button>
+        <button
+          type="button"
+          onClick={() => setCoachOpen(true)}
+          className="hit-expand w-7 h-7 rounded-full hover:bg-[var(--surface-2)] inline-flex items-center justify-center"
+          title="画布怎么玩"
+          aria-label="查看画布使用指引"
+        >
+          <HelpCircle className="w-3.5 h-3.5" />
+        </button>
         {isPhonePortrait && !landscapeActive && (
           <button
             type="button"
@@ -3295,20 +3306,49 @@ export const InspirationCanvas = forwardRef<
         )}
       </div>
 
-      {/* Empty Canvas Gentle Invitation */}
+      {/* Empty Canvas Gentle Invitation with 1-Tap Quick Starters */}
       {nodes.length === 0 && (
         <div
           className={`pointer-events-none fixed inset-0 flex flex-col items-center justify-center text-center px-6 ${
             landscapeActive ? 'pb-6' : 'pb-24'
           }`}
         >
-          <p className="text-sm font-medium opacity-75">全局无限灵感画幕已就绪</p>
+          <p className="font-editorial text-base font-semibold tracking-tight">
+            灵感画布已就绪
+          </p>
           <p
             className="text-xs max-w-xs mt-1.5 leading-relaxed"
             style={{ color: 'var(--text-muted)' }}
           >
-            双击空白处新建便签、直接拖入本地图片作为贴纸，或点击下方「+ 元件」放入拼图、书封、AI 聊天记录与骨牌卡。
+            像贴便利贴一样把读书便签、金句、书封和 AI 思考拼图摆在一起。
           </p>
+          <div
+            className="pointer-events-auto mt-4 flex flex-wrap items-center justify-center gap-2"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                const c = getViewportCenterWorld();
+                createNoteAt(c.x, c.y);
+              }}
+              className="btn-brand px-4 py-2 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 active:scale-95 transition"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>写第一张便签</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCoachOpen(true)}
+              className="btn-ghost px-3.5 py-2 rounded-full text-xs font-medium inline-flex items-center gap-1.5 active:scale-95 transition"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--surface) 88%, transparent)',
+              }}
+            >
+              <HelpCircle className="w-3.5 h-3.5" />
+              <span>画布怎么玩</span>
+            </button>
+          </div>
         </div>
       )}
     </div>

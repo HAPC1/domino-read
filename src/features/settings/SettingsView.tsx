@@ -1868,6 +1868,71 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
           )}
         </div>
 
+        {/* Plain-Language Local vs Cloud Sync Quick Guide (10yo UX clarity) */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] leading-relaxed">
+          {cloudLoggedIn ? (
+            <>
+              <div
+                className="rounded-xl p-2.5 space-y-0.5"
+                style={{ backgroundColor: 'var(--surface-2)' }}
+              >
+                <div className="font-semibold">会自动同步</div>
+                <p style={{ color: 'var(--text-muted)' }}>
+                  藏书、划线、拼图、骨牌、画布、每日目标与阅读技能
+                </p>
+              </div>
+              <div
+                className="rounded-xl p-2.5 space-y-0.5"
+                style={{ backgroundColor: 'var(--surface-2)' }}
+              >
+                <div className="font-semibold">只留在这台设备</div>
+                <p style={{ color: 'var(--text-muted)' }}>
+                  字号、行距、深浅外观与个人自定义接口
+                </p>
+              </div>
+              <div
+                className="rounded-xl p-2.5 space-y-0.5"
+                style={{ backgroundColor: 'var(--surface-2)' }}
+              >
+                <div className="font-semibold">两边不一样时</div>
+                <p style={{ color: 'var(--text-muted)' }}>
+                  绝不偷偷覆盖，会弹出二选一由你决定保留哪份
+                </p>
+              </div>
+            </>
+          ) : (
+            <>
+              <div
+                className="rounded-xl p-2.5 space-y-0.5"
+                style={{ backgroundColor: 'var(--surface-2)' }}
+              >
+                <div className="font-semibold">1. 离线直接用</div>
+                <p style={{ color: 'var(--text-muted)' }}>
+                  不登录也能正常读电子书、划线、做画布和打卡
+                </p>
+              </div>
+              <div
+                className="rounded-xl p-2.5 space-y-0.5"
+                style={{ backgroundColor: 'var(--surface-2)' }}
+              >
+                <div className="font-semibold">2. 偶尔导出备份</div>
+                <p style={{ color: 'var(--text-muted)' }}>
+                  数据只在本机，建议定期点下方导出备份防清理
+                </p>
+              </div>
+              <div
+                className="rounded-xl p-2.5 space-y-0.5"
+                style={{ backgroundColor: 'var(--surface-2)' }}
+              >
+                <div className="font-semibold">3. 随时升级云端</div>
+                <p style={{ color: 'var(--text-muted)' }}>
+                  以后登录云端账号时，本机书和笔记不会丢失
+                </p>
+              </div>
+            </>
+          )}
+        </div>
+
         {/* T11: Plain-language privacy notice */}
         <div
           className="rounded-2xl p-3 flex items-start gap-2 text-[11px] leading-relaxed"
@@ -2313,6 +2378,21 @@ export function SettingsView({ onDataChanged, onOpenCloudLogin }: SettingsViewPr
               className="btn-ghost px-3 py-1.5 rounded-xl text-xs"
             >
               恢复示例书
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                try {
+                  localStorage.removeItem('domino_read_reader_coach_v1');
+                  localStorage.removeItem('domino_read_canvas_coach_v1');
+                } catch {
+                  // ignore
+                }
+                showToast('已重置阅读与画布小贴士，下次打开时将重新引导');
+              }}
+              className="btn-ghost px-3 py-1.5 rounded-xl text-xs"
+            >
+              重看功能引导
             </button>
           </div>
         </div>

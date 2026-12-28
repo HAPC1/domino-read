@@ -8,6 +8,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { seedPublicDomainBooks } from '../../db/boot';
 import { deleteBookAndCleanup, getBookDeleteImpact } from '../../db/repository';
 import { db } from '../../db/schema';
 import {
@@ -359,18 +360,31 @@ export function BookshelfView() {
         <div className="w-full h-dvh flex flex-col items-center justify-center p-8 text-center space-y-4">
           <p className="font-editorial text-xl font-semibold tracking-tight">书架还是空的</p>
           <p className="text-xs max-w-xs leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-            导入一本 EPUB、TXT 或 PDF 电子书就能马上开始阅读，也可以去「设置」一键恢复内置经典书单。
+            导入一本 EPUB、TXT 或 PDF 电子书就能马上开始阅读，也可以先一键放几本内置经典书试读。
           </p>
-          <label className="btn-brand px-5 py-2.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer">
-            <Plus className="w-4 h-4" />
-            <span>导入第一本书</span>
-            <input
-              type="file"
-              accept=".epub,.txt,.pdf"
-              onChange={handleImportBook}
-              className="hidden"
-            />
-          </label>
+          <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+            <label className="btn-brand px-5 py-2.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer active:scale-95 transition">
+              <Plus className="w-4 h-4" />
+              <span>导入第一本书</span>
+              <input
+                type="file"
+                accept=".epub,.txt,.pdf"
+                onChange={handleImportBook}
+                className="hidden"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={async () => {
+                const added = await seedPublicDomainBooks(true);
+                await loadBooks();
+                showToast(added > 0 ? `已放好 ${added} 本经典书，挑一本开读吧` : '经典书单已在书架中');
+              }}
+              className="btn-ghost px-4 py-2.5 rounded-full text-xs font-medium active:scale-95 transition"
+            >
+              先试读内置经典书
+            </button>
+          </div>
         </div>
       ) : lowPowerMode ? (
         /* P2: Fast 2D grid shelf when Low Power Mode is enabled (skips Three.js 3D) */

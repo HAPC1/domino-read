@@ -1,20 +1,25 @@
 import { useEffect, useState } from 'react';
-import { Layers, Move, ZoomIn, X } from 'lucide-react';
+import { GitBranch, Layers, Pencil, Plus, ZoomIn, X } from 'lucide-react';
 import { useModalA11y } from '../hooks/useModalA11y';
 import { recordDiagnostic } from '../services/storageGuard';
 
 const COACH_KEY = 'domino_read_canvas_coach_v1';
 
+interface CanvasCoachProps {
+  forceOpen?: boolean;
+  onCloseForce?: () => void;
+}
+
 /**
- * 灵感画布首次使用手势说明（只出现一次，可跳过）。
+ * 灵感画布快速上手指引（首次自动弹出一次，也可随时点 ? 按钮重看）。
  */
-export function CanvasCoach() {
-  const [visible, setVisible] = useState(false);
+export function CanvasCoach({ forceOpen = false, onCloseForce }: CanvasCoachProps) {
+  const [autoVisible, setAutoVisible] = useState(false);
 
   useEffect(() => {
     try {
       if (localStorage.getItem(COACH_KEY) !== '1') {
-        const timer = window.setTimeout(() => setVisible(true), 700);
+        const timer = window.setTimeout(() => setAutoVisible(true), 700);
         return () => window.clearTimeout(timer);
       }
     } catch {
@@ -22,6 +27,8 @@ export function CanvasCoach() {
     }
     return undefined;
   }, []);
+
+  const visible = autoVisible || forceOpen;
 
   function close() {
     try {
@@ -33,7 +40,8 @@ export function CanvasCoach() {
         `Failed to dismiss canvas coach: ${err instanceof Error ? err.message : 'unknown'}`,
       );
     }
-    setVisible(false);
+    setAutoVisible(false);
+    onCloseForce?.();
   }
 
   const dialogRef = useModalA11y<HTMLDivElement>(visible, close);
@@ -77,24 +85,37 @@ export function CanvasCoach() {
         </div>
         <ul className="space-y-2.5 text-xs leading-relaxed">
           <li className="flex items-start gap-2.5">
-            <ZoomIn className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--brand)' }} />
+            <Plus className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--brand)' }} />
             <span>
-              <b>双指放大缩小</b>（电脑用滚轮，或点右下角 ± 按钮）。
+              <b>放卡片</b>：双击空白处建便签，或点下方「+ 元件」放入拼图、书封、贴纸和 AI 聊天。
             </span>
           </li>
           <li className="flex items-start gap-2.5">
-            <Move className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-matcha)' }} />
+            <Pencil className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-matcha)' }} />
             <span>
-              <b>拖空白处移动画布</b>；迷路了点右下角「归位」一键回到中间。
+              <b>防误触编辑</b>：默认浏览防碰乱，点下方「编辑」即可自由拖位、改尺寸和换颜色。
             </span>
           </li>
           <li className="flex items-start gap-2.5">
-            <Layers className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-sky)' }} />
+            <GitBranch className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-lilac)' }} />
             <span>
-              <b>点卡片</b>可以换颜色、改文字；拖边缘小圆点就能连线。
+              <b>画线串思路</b>：切「批注」手绘连两张卡自动变连线，切「思路」纯净看知识网。
+            </span>
+          </li>
+          <li className="flex items-start gap-2.5">
+            <ZoomIn className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--tint-sky)' }} />
+            <span>
+              <b>缩放与归位</b>：双指缩放（电脑用滚轮），迷路了点「归位」一键回到所有卡片中间。
             </span>
           </li>
         </ul>
+        <div
+          className="rounded-xl px-3 py-2 text-[11px] flex items-center gap-2"
+          style={{ backgroundColor: 'var(--surface-2)', color: 'var(--text-muted)' }}
+        >
+          <Layers className="w-3.5 h-3.5 shrink-0" />
+          <span>随时可以点缩放条上的「?」再看一遍这个小抄。</span>
+        </div>
         <button
           type="button"
           onClick={close}
